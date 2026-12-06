@@ -28,10 +28,16 @@ from .auth_types import SessionProfile
 from .errors import ConfigError, FpsError, LinkError, PlaylistError, service_error_hint
 from .identity import DeviceIdentity, identity_from_username
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
+from .media import TrackMetadata
 from .media_pipeline import segment_progress_context
 from .live import (
+    CatalogTrack,
+    DEFAULT_ARTWORK_SIZE,
     FPS_CERT_URL,
     download_and_decrypt,
+    extract_dispatch_metadata,
+    fetch_amp_lyrics,
+    fetch_artwork,
     fetch_fps_certificate,
     fetch_media_playlist,
     request_ckc,
@@ -39,6 +45,7 @@ from .live import (
     request_master_playlist,
     request_media_user_token,
     resolve_catalog_tracks,
+    resolve_song_metadata,
     select_variant,
     storefront_country_code,
 )
@@ -50,7 +57,16 @@ from .subplayback import (
     playlist_url as dispatch_playlist_url,
 )
 from .tokens import scrape_developer_token
-from .urls import StoreLink, parse_link, parse_track_selection, select_tracks
+from .urls import (
+    DEFAULT_NAME_TEMPLATE,
+    StoreLink,
+    format_track_filename,
+    parse_link,
+    parse_track_selection,
+    select_tracks,
+    validate_name_template,
+    validate_quality,
+)
 
 
 class _CallableClock:
@@ -489,6 +505,8 @@ class Runtime:
             'certificate': None,
             'cert_info': None,
             'developer_token': None,
+            'artwork_cache': {},
+            'media_user_token': None,
         }
 
     def _ensure_run_certificate(self, ctx: dict) -> tuple[bytes, dict]:
@@ -527,9 +545,137 @@ class Runtime:
             if saved_offset is not None and hasattr(clock, 'offset'):
                 clock.offset = saved_offset
 
-    def _execute_single_track(self, ctx: dict, *, link: StoreLink, adam_id: str,
-                              quality: str, target: Path, spck: bytes | None = None,
-                              seed: int | None = None, overwrite: bool = False) -> dict:
+    def _resolve_song_meta(self, ctx: dict, link: StoreLink, adam_id: str) -> CatalogTrack | None:
+        session = ctx['session']
+        storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
+        clock = getattr(self, 'clock', None)
+        saved_offset = getattr(clock, 'offset', None)
+
+        def _get_dev_token() -> str:
+            return scrape_developer_token(_LoggingHttpProxy(self.http))
+
+        try:
+            track, token = resolve_song_metadata(
+                ctx['traced_http'],
+                adam_id,
+                storefront,
+                developer_token=ctx.get('developer_token'),
+                get_developer_token=_get_dev_token,
+            )
+            if token:
+                ctx['developer_token'] = token
+            return track
+        except Exception as exc:  # noqa: BLE001
+            _log.debug('song metadata lookup skipped (id=%s): %s', adam_id, exc)
+            return None
+        finally:
+            if saved_offset is not None and hasattr(clock, 'offset'):
+                clock.offset = saved_offset
+
+    def _prepare_media_metadata(
+        self,
+        ctx: dict,
+        track: CatalogTrack | None,
+        *,
+        link: StoreLink,
+        adam_id: str,
+        embed_metadata: bool = True,
+        embed_artwork: bool = True,
+        artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        fetch_lyrics: bool = True,
+    ) -> tuple[TrackMetadata | None, dict]:
+        if not embed_metadata and not embed_artwork and not fetch_lyrics:
+            return None, {
+                'metadata_applied': False,
+                'artwork_embedded': False,
+                'lyrics_status': 'disabled',
+            }
+        artwork_bytes: bytes | None = None
+        artwork_mime = ''
+        if embed_artwork and track is not None and track.artwork_url:
+            cache_key = (track.artwork_url, int(artwork_size or DEFAULT_ARTWORK_SIZE))
+            cache = ctx.setdefault('artwork_cache', {})
+            if cache_key in cache:
+                cached = cache[cache_key]
+            else:
+                try:
+                    cached = fetch_artwork(
+                        ctx['traced_http'],
+                        track.artwork_url,
+                        size=artwork_size,
+                        max_width=track.artwork_width,
+                        max_height=track.artwork_height,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning('artwork fetch failed (id=%s): %s', adam_id, exc)
+                    cached = None
+                cache[cache_key] = cached
+            if cached is not None:
+                artwork_bytes, artwork_mime = cached
+
+        lyrics_text = ''
+        lyrics_status = 'disabled'
+        if fetch_lyrics:
+            mut = ctx.get('media_user_token')
+            dev_tok = ctx.get('developer_token')
+            if not mut:
+                lyrics_status = 'skipped: requires Media-User-Token (blocked by apiToken/createAmpToken)'
+                _log.debug('lyrics skipped (id=%s): %s', adam_id, lyrics_status)
+            elif not dev_tok:
+                lyrics_status = 'skipped: missing developer token'
+            else:
+                session = ctx['session']
+                storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
+                try:
+                    lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok, mut)
+                    if lyric_doc and lyric_doc.get('plain'):
+                        lyrics_text = lyric_doc['plain']
+                        lyrics_status = 'embedded'
+                    else:
+                        lyrics_status = 'unavailable'
+                except Exception as exc:  # noqa: BLE001
+                    lyrics_status = f'skipped: {exc}'
+                    _log.warning('lyrics fetch skipped (id=%s): %s', adam_id, exc)
+
+        media_meta: TrackMetadata | None = None
+        if embed_metadata and track is not None:
+            media_meta = track.to_track_metadata(
+                artwork=artwork_bytes,
+                artwork_mime=artwork_mime,
+                lyrics=lyrics_text,
+            )
+        elif artwork_bytes or lyrics_text:
+            media_meta = TrackMetadata(
+                artwork=artwork_bytes,
+                artwork_mime=artwork_mime,
+                lyrics=lyrics_text,
+            )
+        if media_meta is not None and media_meta.is_empty():
+            media_meta = None
+        return media_meta, {
+            'metadata_applied': bool(media_meta is not None and embed_metadata and track is not None),
+            'artwork_embedded': bool(artwork_bytes),
+            'lyrics_status': lyrics_status,
+        }
+
+    def _execute_single_track(
+        self,
+        ctx: dict,
+        *,
+        link: StoreLink,
+        adam_id: str,
+        quality: str,
+        target: Path,
+        spck: bytes | None = None,
+        seed: int | None = None,
+        overwrite: bool = False,
+        track_meta: CatalogTrack | None = None,
+        embed_metadata: bool = True,
+        embed_artwork: bool = True,
+        artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        fetch_lyrics: bool = True,
+        faststart: bool = True,
+    ) -> dict:
         normalized_source = ctx['normalized_source']
         store_profile = ctx['store_profile']
         traced_http = ctx['traced_http']
@@ -600,10 +746,26 @@ class Runtime:
                 ' (inline)' if (disp_ckc and len(unique_uris) == 1) else '',
             )
             primary = keys_by_uri[unique_uris[-1]]
+            dispatch_meta = extract_dispatch_metadata(doc, adam_id)
+            resolved_track = track_meta
+            if resolved_track is None and (embed_metadata or embed_artwork):
+                resolved_track = self._resolve_song_meta(ctx, link, adam_id)
+            merged_track = _merge_catalog_tracks(resolved_track, dispatch_meta)
+            media_meta, meta_info = self._prepare_media_metadata(
+                ctx,
+                merged_track,
+                link=link,
+                adam_id=adam_id,
+                embed_metadata=embed_metadata,
+                embed_artwork=embed_artwork,
+                artwork_size=artwork_size,
+                fetch_lyrics=fetch_lyrics,
+            )
             with segment_progress_context(part_count):
                 path = download_and_decrypt(
                     traced_http, media, primary.key, primary.iv, variant_url, target,
                     headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
+                    metadata=media_meta, faststart=faststart,
                 )
             out_bytes = path.stat().st_size
             _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
@@ -616,6 +778,10 @@ class Runtime:
                 'key_uris': list(keys_by_uri.keys()),
                 'output': str(path),
                 'bytes': out_bytes,
+                'metadata_applied': meta_info['metadata_applied'],
+                'artwork_embedded': meta_info['artwork_embedded'],
+                'lyrics_status': meta_info['lyrics_status'],
+                'faststart': bool(faststart),
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
@@ -626,6 +792,7 @@ class Runtime:
         )
         ctx['developer_token'] = developer_token
         media_token = request_media_user_token(client, session, developer_token, self.clock.now())
+        ctx['media_user_token'] = media_token
         _log.info('dispatch: developer/media tokens acquired (id=%s)', adam_id)
         master_url = request_master_playlist(
             traced_http, developer_token, media_token, adam_id, self.user_agent,
@@ -651,9 +818,25 @@ class Runtime:
             spck=spck, seed=seed,
         )
         _log.info('ckc: acquired 1 content key(s)')
+        resolved_track = track_meta
+        if resolved_track is None and (embed_metadata or embed_artwork):
+            resolved_track = self._resolve_song_meta(ctx, link, adam_id)
+        media_meta, meta_info = self._prepare_media_metadata(
+            ctx,
+            resolved_track,
+            link=link,
+            adam_id=adam_id,
+            embed_metadata=embed_metadata,
+            embed_artwork=embed_artwork,
+            artwork_size=artwork_size,
+            fetch_lyrics=fetch_lyrics,
+        )
         with segment_progress_context(part_count):
-            path = download_and_decrypt(traced_http, media, material.key, material.iv,
-                                        variant_url, target, overwrite=overwrite)
+            path = download_and_decrypt(
+                traced_http, media, material.key, material.iv,
+                variant_url, target, overwrite=overwrite,
+                metadata=media_meta, faststart=faststart,
+            )
         out_bytes = path.stat().st_size
         _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
@@ -665,6 +848,10 @@ class Runtime:
             'key_uris': [material.key_uri],
             'output': str(path),
             'bytes': out_bytes,
+            'metadata_applied': meta_info['metadata_applied'],
+            'artwork_embedded': meta_info['artwork_embedded'],
+            'lyrics_status': meta_info['lyrics_status'],
+            'faststart': bool(faststart),
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
@@ -674,11 +861,22 @@ class Runtime:
             spck: bytes | None = None, seed: int | None = None,
             store_state=None, source: str = 'subplayback',
             session_path=None, cert_path=None,
-            tracks: str | None = None, overwrite: bool = False) -> dict:
+            tracks: str | None = None, overwrite: bool = False,
+            name_template: str | None = None,
+            embed_metadata: bool = True, embed_artwork: bool = True,
+            artwork_size: int = DEFAULT_ARTWORK_SIZE,
+            fetch_lyrics: bool = True, media_user_token: str | None = None,
+            faststart: bool = True) -> dict:
+        quality = validate_quality(quality)
+        if name_template is not None:
+            validate_name_template(name_template)
+        effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state, source=source,
             session_path=session_path, cert_path=cert_path,
         )
+        if media_user_token:
+            ctx['media_user_token'] = media_user_token
         link = parse_link(url)
         if link.kind == 'artist':
             raise LinkError(
@@ -712,8 +910,9 @@ class Runtime:
             )
             succeeded: list[dict] = []
             failed: list[dict] = []
+            used_names: set[str] = set()
             for pos, track in enumerate(selected, 1):
-                target = out_dir / _track_filename(track.adam_id, track.kind)
+                target = _unique_batch_target(out_dir, track, effective_template, used_names)
                 _log.info(
                     'track %d/%d: id=%s%s -> %s',
                     pos,
@@ -733,7 +932,10 @@ class Runtime:
                     result = self._execute_single_track(
                         ctx, link=track_link, adam_id=track.adam_id,
                         quality=quality, target=target, spck=spck, seed=seed,
-                        overwrite=overwrite,
+                        overwrite=overwrite, track_meta=track,
+                        embed_metadata=embed_metadata, embed_artwork=embed_artwork,
+                        artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                        faststart=faststart,
                     )
                     succeeded.append({
                         'index': pos,
@@ -743,6 +945,10 @@ class Runtime:
                         'bytes': result['bytes'],
                         'variant': result['variant'],
                         'key_uri': result['key_uri'],
+                        'metadata_applied': result['metadata_applied'],
+                        'artwork_embedded': result['artwork_embedded'],
+                        'lyrics_status': result['lyrics_status'],
+                        'faststart': result['faststart'],
                     })
                 except Exception as exc:
                     _log.error(
@@ -776,6 +982,7 @@ class Runtime:
                     'selected_tracks': len(selected),
                 },
                 'quality': quality,
+                'name_template': effective_template,
                 'output_dir': str(out_dir),
                 'total': len(selected),
                 'succeeded_count': len(succeeded),
@@ -797,10 +1004,22 @@ class Runtime:
             quality,
             ctx['normalized_source'],
         )
-        target = _resolve_single_output(out, adam_id, link.kind)
+        single_meta: CatalogTrack | None = None
+        out_is_dir = _is_directory_output(out)
+        if out_is_dir or (out is None and name_template is not None):
+            single_meta = self._resolve_song_meta(ctx, link, adam_id)
+        target = _resolve_single_output(
+            out, adam_id, link.kind,
+            track=single_meta,
+            name_template=effective_template if (out_is_dir or name_template is not None) else None,
+        )
         return self._execute_single_track(
             ctx, link=link, adam_id=adam_id, quality=quality,
             target=target, spck=spck, seed=seed, overwrite=overwrite,
+            track_meta=single_meta,
+            embed_metadata=embed_metadata, embed_artwork=embed_artwork,
+            artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+            faststart=faststart,
         )
 
     def run_batch(self, urls: list[str] | tuple[str, ...], quality: str = 'alac',
@@ -808,7 +1027,15 @@ class Runtime:
                   seed: int | None = None, store_state=None,
                   source: str = 'subplayback', session_path=None,
                   cert_path=None, tracks: str | None = None,
-                  overwrite: bool = False) -> dict:
+                  overwrite: bool = False, name_template: str | None = None,
+                  embed_metadata: bool = True, embed_artwork: bool = True,
+                  artwork_size: int = DEFAULT_ARTWORK_SIZE,
+                  fetch_lyrics: bool = True, media_user_token: str | None = None,
+                  faststart: bool = True) -> dict:
+        quality = validate_quality(quality)
+        if name_template is not None:
+            validate_name_template(name_template)
+        effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         url_list = [u.strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
         if not url_list:
             raise ConfigError('at least one URL is required for batch run')
@@ -819,12 +1046,14 @@ class Runtime:
             store_state=store_state, source=source,
             session_path=session_path, cert_path=cert_path,
         )
+        if media_user_token:
+            ctx['media_user_token'] = media_user_token
         _, cert_info = self._ensure_run_certificate(ctx)
 
         succeeded: list[dict] = []
         failed: list[dict] = []
         collections: list[dict] = []
-        queue: list[tuple[StoreLink, str, str, str]] = []
+        queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
 
         for raw_url in url_list:
             try:
@@ -885,14 +1114,18 @@ class Runtime:
                         url=link.url,
                         track_id=track.adam_id,
                     )
-                    queue.append((track_link, track.adam_id, track.title, track.kind))
+                    queue.append((track_link, track.adam_id, track, track.kind))
             else:
                 adam_id = link.track_id or link.resource_id
-                queue.append((link, adam_id, '', link.kind))
+                single_meta = self._resolve_song_meta(ctx, link, adam_id)
+                queue.append((link, adam_id, single_meta, link.kind))
 
         total_items = len(queue) + len(failed)
-        for pos, (track_link, adam_id, title, kind) in enumerate(queue, 1):
-            target = out_dir / _track_filename(adam_id, kind)
+        used_names: set[str] = set()
+        for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
+            title = track_meta.title if track_meta is not None else ''
+            naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+            target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
             _log.info(
                 'track %d/%d: id=%s%s -> %s',
                 pos,
@@ -905,7 +1138,10 @@ class Runtime:
                 result = self._execute_single_track(
                     ctx, link=track_link, adam_id=adam_id,
                     quality=quality, target=target, spck=spck, seed=seed,
-                    overwrite=overwrite,
+                    overwrite=overwrite, track_meta=track_meta,
+                    embed_metadata=embed_metadata, embed_artwork=embed_artwork,
+                    artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                    faststart=faststart,
                 )
                 succeeded.append({
                     'index': pos,
@@ -916,6 +1152,10 @@ class Runtime:
                     'bytes': result['bytes'],
                     'variant': result['variant'],
                     'key_uri': result['key_uri'],
+                    'metadata_applied': result['metadata_applied'],
+                    'artwork_embedded': result['artwork_embedded'],
+                    'lyrics_status': result['lyrics_status'],
+                    'faststart': result['faststart'],
                 })
             except Exception as exc:
                 _log.error('track %d/%d failed (id=%s): %s', pos, len(queue), adam_id, exc)
@@ -942,6 +1182,7 @@ class Runtime:
             'inputs': url_list,
             'collections': collections,
             'quality': quality,
+            'name_template': effective_template,
             'output_dir': str(out_dir),
             'total': total_items,
             'succeeded_count': len(succeeded),
@@ -958,19 +1199,91 @@ def _is_collection_link(link: StoreLink) -> bool:
     return (link.kind == 'album' and link.track_id is None) or link.kind == 'playlist'
 
 
-def _track_filename(adam_id: str, kind: str = 'songs') -> str:
+def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack | None) -> CatalogTrack | None:
+    if primary is None:
+        return fallback
+    if fallback is None:
+        return primary
+    return CatalogTrack(
+        adam_id=primary.adam_id or fallback.adam_id,
+        title=primary.title or fallback.title,
+        track_number=primary.track_number if primary.track_number is not None else fallback.track_number,
+        disc_number=primary.disc_number if primary.disc_number is not None else fallback.disc_number,
+        kind=primary.kind or fallback.kind,
+        artist=primary.artist or fallback.artist,
+        album=primary.album or fallback.album,
+        album_artist=primary.album_artist or fallback.album_artist,
+        release_date=primary.release_date or fallback.release_date,
+        genre=primary.genre or fallback.genre,
+        composer=primary.composer or fallback.composer,
+        track_total=primary.track_total if primary.track_total is not None else fallback.track_total,
+        disc_total=primary.disc_total if primary.disc_total is not None else fallback.disc_total,
+        artwork_url=primary.artwork_url or fallback.artwork_url,
+        artwork_width=primary.artwork_width or fallback.artwork_width,
+        artwork_height=primary.artwork_height or fallback.artwork_height,
+        has_lyrics=primary.has_lyrics or fallback.has_lyrics,
+        isrc=primary.isrc or fallback.isrc,
+    )
+
+
+def _is_directory_output(out: str | None) -> bool:
+    if out is None:
+        return False
+    raw = str(out)
+    path = Path(raw).expanduser()
+    return raw.endswith(('/', '\\')) or path.is_dir()
+
+
+def _track_filename(
+    adam_id: str,
+    kind: str = 'songs',
+    *,
+    track: CatalogTrack | None = None,
+    name_template: str | None = None,
+) -> str:
     ext = '.mp4' if kind in ('music-video', 'music-videos') else '.m4a'
+    if name_template is not None:
+        target_track = track if track is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+        return format_track_filename(target_track, template=name_template, ext=ext)
     return f'{adam_id}{ext}'
 
 
-def _resolve_single_output(out: str | None, adam_id: str, kind: str) -> Path:
+def _unique_batch_target(
+    out_dir: Path,
+    track: CatalogTrack,
+    name_template: str,
+    used_names: set[str],
+) -> Path:
+    name = _track_filename(track.adam_id, track.kind, track=track, name_template=name_template)
+    key = name.lower()
+    if key in used_names:
+        stem, dot, ext = name.rpartition('.')
+        if dot:
+            name = f'{stem} ({track.adam_id}).{ext}'
+        else:
+            name = f'{name} ({track.adam_id})'
+        key = name.lower()
+    used_names.add(key)
+    return out_dir / name
+
+
+def _resolve_single_output(
+    out: str | None,
+    adam_id: str,
+    kind: str,
+    *,
+    track: CatalogTrack | None = None,
+    name_template: str | None = None,
+) -> Path:
     if out is None:
+        if name_template is not None:
+            return Path(_track_filename(adam_id, kind, track=track, name_template=name_template))
         return Path('out.mp4')
     raw = str(out)
     path = Path(raw).expanduser()
     if raw.endswith(('/', '\\')) or path.is_dir():
         path.mkdir(parents=True, exist_ok=True)
-        return path / _track_filename(adam_id, kind)
+        return path / _track_filename(adam_id, kind, track=track, name_template=name_template)
     return path
 
 

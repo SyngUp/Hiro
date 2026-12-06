@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
+import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
-from .errors import ConfigError
-
+from .errors import ConfigError, NetError, service_error_hint
 DEFAULT_SESSION_FILENAME = 'session.json'
 DEFAULT_COOKIE_DOMAIN = '.apple.com'
 DEFAULT_STOREFRONT = '143441'
@@ -203,3 +205,392 @@ def read_run_session_dict(
         default_agent=default_agent,
         default_storefront=default_storefront,
     )
+
+
+_HEX12_RE = re.compile(r"^[0-9a-fA-F]{12}$")
+_UUID36_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_GUID_LEN = 111
+_STORE_GUID_LEN = 12
+_DEVICE_ID_LEN = 36
+RELOGIN_GUIDANCE = (
+    "会话已过期或无效，请重新运行 `hiro login --email <email> --state <state> "
+    "--store-state <store_state>` 重新登录生成新的 session.json（自动重登为后续扩展）。"
+)
+INCOMPLETE_SESSION_GUIDANCE = (
+    "会话文件缺少必要字段（dsid 或 passwordToken），请重新运行 `hiro login --email <email> "
+    "--state <state> --store-state <store_state>` 生成有效会话。"
+)
+
+
+def classify_guid_shape(value: str | None) -> str:
+    """Classify GUID/device identifier shape without exposing its value."""
+    if not value:
+        return "absent"
+    if len(value) == _GUID_LEN and value.count(".") == 5:
+        return "wrapper-111"
+    if len(value) == _STORE_GUID_LEN and _HEX12_RE.match(value):
+        return "store-12hex"
+    if len(value) == _DEVICE_ID_LEN and _UUID36_RE.match(value):
+        return "device-id-36"
+    return f"unknown(len={len(value)})"
+
+
+def describe_guid(value: str | None) -> dict:
+    """Return non-secret GUID shape metadata."""
+    raw = str(value or "").strip()
+    return {
+        "present": bool(raw),
+        "length": len(raw),
+        "shape": classify_guid_shape(raw),
+    }
+
+
+def resolve_session_target(
+    path: str | Path | None = None,
+    *,
+    session: str | Path | None = None,
+    state: str | Path = "state",
+) -> Path:
+    """Resolve target session.json path from positional arg, --session, or --state."""
+    if path is not None and session is not None:
+        raise ConfigError("provide either positional path or --session, not both")
+    if session is not None:
+        return Path(session).expanduser()
+    if path is not None:
+        candidate = Path(path).expanduser()
+        if candidate.is_dir():
+            return candidate / DEFAULT_SESSION_FILENAME
+        return candidate
+    return Path(state).expanduser() / DEFAULT_SESSION_FILENAME
+
+
+def summarize_session_file(
+    path: Path | str,
+    *,
+    now: float | None = None,
+) -> dict:
+    """Summarize a local session JSON file with zero credential values."""
+    target = Path(path).expanduser()
+    if not target.exists():
+        raise ConfigError(
+            f"store session file does not exist: {target} — 请先运行 `hiro login` 生成 session.json"
+        )
+    if target.is_dir():
+        raise ConfigError(f"store session path is a directory, expected a file: {target}")
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise ConfigError(f"invalid store session file {target}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError("store session file must contain a JSON object")
+
+    if "account" in raw:
+        session_format = "store"
+        account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+        dsid = account.get("dsPersonId", "")
+        password_token = account.get("passwordToken", "")
+    elif any(k in raw for k in ("dsid", "passwordToken", "password_token")):
+        session_format = "flat"
+        dsid = raw.get("dsid", "")
+        password_token = (
+            raw.get("passwordToken")
+            if raw.get("passwordToken") is not None
+            else raw.get("password_token", "")
+        )
+    else:
+        session_format = "unknown"
+        dsid = ""
+        password_token = ""
+
+    guid = str(raw.get("guid") or "")
+    machine_id = str(raw.get("machine_id") or raw.get("machineId") or "")
+    storefront = str(raw.get("storefront") or DEFAULT_STOREFRONT)
+    user_agent = str(raw.get("userAgent") or raw.get("user_agent") or DEFAULT_AGENT)
+    raw_cookies = raw.get("cookies") if "cookies" in raw else raw.get("cookie")
+    cookies = normalize_cookies(raw_cookies)
+
+    current_time = time.time() if now is None else float(now)
+    domains: set[str] = set()
+    expired_count = 0
+    for item in cookies:
+        domain = str(item.get("domain") or "").strip()
+        if domain:
+            domains.add(domain)
+        expires = item.get("expires")
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+            if float(expires) <= current_time:
+                expired_count += 1
+
+    has_dsid = bool(str(dsid or "").strip())
+    has_password_token = bool(str(password_token or "").strip())
+    has_machine_id = bool(machine_id.strip())
+    cookie_count = len(cookies)
+    ready = bool(has_dsid and (has_password_token or cookie_count > 0))
+
+    return {
+        "path": str(target),
+        "exists": True,
+        "format": session_format,
+        "ready": ready,
+        "storefront": storefront,
+        "user_agent": user_agent,
+        "guid": describe_guid(guid),
+        "has_dsid": has_dsid,
+        "has_password_token": has_password_token,
+        "has_machine_id": has_machine_id,
+        "cookies": {
+            "count": cookie_count,
+            "domains": sorted(domains),
+            "expired_count": expired_count,
+        },
+    }
+
+
+def _resolve_optional_store_profile(
+    session_path: Path,
+    *,
+    store_state: str | Path | None = None,
+    state: str | Path = "state",
+):
+    from .backends.port import load_profile, validate_store_profile
+
+    if store_state is not None:
+        dev_file = Path(store_state).expanduser() / "device.json"
+        if not dev_file.is_file():
+            raise ConfigError(
+                "store 状态目录缺少 device.json，请先置备 store 档案或指定正确的 --store-state: "
+                + str(dev_file)
+            )
+        profile = load_profile(dev_file)
+        try:
+            validate_store_profile(profile)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        return profile
+
+    candidates = [session_path.parent / "device.json", Path(state).expanduser() / "device.json"]
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve() if candidate.exists() else candidate
+        if resolved in seen or not candidate.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            profile = load_profile(candidate)
+            validate_store_profile(profile)
+            return profile
+        except Exception:
+            continue
+    return None
+
+
+def _decode_probe_body(body: bytes) -> Any:
+    trimmed = body.lstrip()
+    if trimmed[:1] in (b"{", b"["):
+        return json.loads(trimmed.decode("utf-8"))
+    if trimmed[:1] == b"<":
+        return plistlib.loads(body)
+    raise ValueError("unrecognized store probe response")
+
+
+def _evaluate_probe_response(response: Any) -> tuple[bool, str, str | None]:
+    http_status = int(getattr(response, "status", 0) or 0)
+    if http_status in (401, 403):
+        return False, "expired", f"HTTP {http_status}"
+    if http_status != 200:
+        return False, "invalid", f"HTTP {http_status}"
+    body = getattr(response, "body", b"") or b""
+    if not body.strip():
+        return True, "valid", None
+    try:
+        doc = _decode_probe_body(body)
+    except Exception:
+        return False, "invalid", "unrecognized store probe response"
+    if not isinstance(doc, dict):
+        return False, "invalid", "unexpected non-dictionary store probe response"
+    failure = str(doc.get("failureType") or "").strip()
+    raw_code = doc.get("errorCode")
+    error_code = str(raw_code).strip() if raw_code is not None else ""
+    doc_status = doc.get("status")
+    if failure or (error_code and error_code != "0"):
+        reason = f"store rejected session (failure={failure or '-'}, errorCode={error_code or '-'})"
+        hint = service_error_hint(error_code, failure, doc_status)
+        if hint:
+            reason += f" — {hint}"
+        return False, "expired", reason
+    if doc_status is not None and not isinstance(doc_status, bool) and doc_status != 0:
+        reason = f"store rejected session (status={doc_status})"
+        hint = service_error_hint(doc_status)
+        if hint:
+            reason += f" — {hint}"
+        return False, "expired", reason
+    return True, "valid", None
+
+
+def check_session_online(
+    path: Path | str,
+    *,
+    store_state: str | Path | None = None,
+    state: str | Path = "state",
+    http: Any = None,
+    clock: Any = None,
+    proxy: str | None = None,
+    cafile: str | None = None,
+    insecure: bool = False,
+    timeout: float = 15.0,
+    retries: int = 2,
+    endpoint: str = "account-flags",
+    bag_url: str | None = None,
+    max_requests: int = 2,
+) -> dict:
+    """Perform a lightweight (<=2 requests) online check of session validity."""
+    from .auth_types import SessionProfile
+    from .backends.port import STORE_BAG_URL, StoreClient, StoreSession
+    from .errors import HiroError
+    from .log import get_logger, sanitize_url
+    from .net import Clock, HttpClient
+
+    target = Path(path).expanduser()
+    summary = summarize_session_file(target)
+    if not summary["has_dsid"] or not summary["has_password_token"]:
+        return {
+            "path": str(target),
+            "valid": False,
+            "status": "incomplete",
+            "endpoint": endpoint,
+            "requests": 0,
+            "http_status": None,
+            "storefront": summary["storefront"],
+            "guid_shape": summary["guid"]["shape"],
+            "used_device_profile": False,
+            "reason": "missing dsid or passwordToken in session",
+            "guidance": INCOMPLETE_SESSION_GUIDANCE,
+        }
+
+    raw_dict = read_run_session_dict(target)
+    if "guid" not in raw_dict:
+        raw_dict["guid"] = ""
+    store_session = StoreSession.from_dict(raw_dict)
+    profile = _resolve_optional_store_profile(target, store_state=store_state, state=state)
+
+    if clock is None:
+        clock_obj = Clock()
+        now_fn = clock_obj.now
+    elif callable(clock):
+        clock_obj = clock
+        now_fn = clock
+    else:
+        clock_obj = clock
+        now_fn = clock.now
+
+    if http is None:
+        http_client = HttpClient(
+            clock_obj,
+            timeout=timeout,
+            proxy=proxy,
+            cafile=cafile,
+            insecure=insecure,
+            retries=retries,
+        )
+        raw_http = lambda url, body=b"", headers=None, method="POST": http_client.request(
+            method, url, headers=headers, body=body or None
+        )
+    elif callable(http):
+        raw_http = http
+    else:
+        raw_http = lambda url, body=b"", headers=None, method="POST": http.request(
+            method, url, headers=headers, body=body or None
+        )
+
+    http_log = get_logger("http")
+    request_count = 0
+
+    def counted_http(url: str, body: bytes = b"", headers: dict | None = None, method: str = "POST"):
+        nonlocal request_count
+        if request_count >= max_requests:
+            raise NetError(f"session check exceeded request budget ({max_requests})")
+        request_count += 1
+        t0 = time.monotonic()
+        resp = raw_http(url, body, headers, method)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        http_log.debug(
+            "HTTP %s %s -> %s (%d B, %.0fms)",
+            str(method).upper(),
+            sanitize_url(str(url)),
+            getattr(resp, "status", None),
+            len(getattr(resp, "body", b"") or b""),
+            elapsed_ms,
+        )
+        return resp
+
+    resolved_bag = bag_url or STORE_BAG_URL
+    ua = store_session.user_agent or DEFAULT_AGENT
+    if profile is not None:
+        client = StoreClient(
+            counted_http,
+            profile=profile,
+            sap=None,
+            clock=now_fn,
+            user_agent=ua,
+            bag_url=resolved_bag,
+        )
+    else:
+        sp = SessionProfile(
+            guid=store_session.guid or "0",
+            machine_id=str(store_session.machine_id or ""),
+            storefront=store_session.storefront,
+            user_agent=ua,
+        )
+        client = StoreClient(
+            counted_http,
+            guid=sp.store_id or "0",
+            machine_id_header=sp.machine_id_header(),
+            otp_header=sp.otp_header,
+            sap=None,
+            clock=now_fn,
+            user_agent=ua,
+            bag_url=resolved_bag,
+        )
+
+    try:
+        response = client.request(
+            store_session,
+            endpoint,
+            b"",
+            "GET",
+            {"Accept": "application/json, text/xml, */*"},
+        )
+    except HiroError:
+        raise
+    except Exception as exc:
+        return {
+            "path": str(target),
+            "valid": False,
+            "status": "error",
+            "endpoint": endpoint,
+            "requests": request_count,
+            "http_status": None,
+            "storefront": store_session.storefront,
+            "guid_shape": summary["guid"]["shape"],
+            "used_device_profile": profile is not None,
+            "reason": str(exc),
+            "guidance": RELOGIN_GUIDANCE,
+        }
+
+    http_status = int(getattr(response, "status", 0) or 0)
+    valid, status_label, reason = _evaluate_probe_response(response)
+    return {
+        "path": str(target),
+        "valid": valid,
+        "status": status_label,
+        "endpoint": endpoint,
+        "requests": request_count,
+        "http_status": http_status,
+        "storefront": store_session.storefront,
+        "guid_shape": summary["guid"]["shape"],
+        "used_device_profile": profile is not None,
+        "reason": reason,
+        "guidance": None if valid else RELOGIN_GUIDANCE,
+    }

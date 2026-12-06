@@ -99,7 +99,11 @@ hiro run "<song-link>" --quality alac -o out.m4a
 
 **专辑、歌单与批量下载：** 支持直接传入专辑或歌单链接、多个 URL，或 `--batch-file <urls.txt>`
 清单文件（每行一个 URL，自动忽略空行与 `#` 注释）。使用 `-o <dir>` 指定输出目录（默认 `out/`，
-逐曲输出 `<adamId>.m4a`），并可通过 `--tracks` 选择 1-based 曲目子集。批量中单曲失败不会中断整批，
+默认按 `{artist} - {title}` 模板命名，元数据缺失时回退 `<adamId>.m4a`），并可通过 `--tracks` 选择 1-based 曲目子集。
+下载完成的 `.m4a` 文件会自动执行纯 Python MP4 标签写入（标题/艺人/专辑/曲目号/碟片号/发行日期/流派/作曲）、
+封面图片（JPEG/PNG）嵌入与 faststart 重封装（`moov` 前置至 `mdat` 之前）。`--quality` 仅接受枚举值
+`alac`、`hi-res`、`atmos`、`ac3`、`aac`、`auto`（非法档位在联网前即清晰报错；MV 视频流合流暂不支持）。
+TTML 歌词需有效 `Media-User-Token`，令牌不可用时自动跳过不阻塞主流程。批量中单曲失败不会中断整批，
 最终输出包含 `succeeded` / `failed` 清单的 JSON 汇总，并在存在失败项时返回非零退出码。
 
 ```bash
@@ -125,18 +129,19 @@ hiro run "<media-link>" \
 
 | 命令 | 用途 |
 |---|---|
-| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、缺证书时自动拉取缓存、获取密钥并输出解密媒体（`--quality`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
+| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、缺证书时自动拉取缓存、获取密钥并输出含 MP4 标签/封面与 faststart 的解密媒体（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
 | `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
 | `hiro device <subcmd>` | 管理设备目录：`new`、`import`、`list`、`show`、`verify`、`export`、`remove`。 |
+| `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
 | `hiro doctor` | 检查本地能力就绪状态；`--state <dir>` / `--cert <path>` 检查工作区就绪；`--net` 探测五个远端端点（bag、GSA lookup、AMP web、播放主机、证书 CDN；支持 `--timeout`、`--retries`）。 |
 | `hiro identity` | 根据 `--username` 或 `--android-id` 离线派生设备标识。 |
 | `hiro link <url>` | 解析媒体链接中的资源标识。 |
 | `hiro spc` | 构建 SPC v2 请求消息与会话材料（`--cert`、`--key-uri`、`--adam-id`、`-o/--out`）。 |
 | `hiro ckc` | 使用已保存的 SPC 材料解包 CKC 载荷（`--ckc`、`--materials`）。 |
 
-联网命令（`run`、`login`、`doctor --net`、`device new`、`device import`）
+联网命令（`run`、`login`、`session check`、`doctor --net`、`device new`、`device import`）
 均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项；
-`run`、`login`、`doctor` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
+`run`、`login`、`session check`、`doctor` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
 
 所有命令均支持全局日志选项（过程日志统一输出至 `stderr`，保持 `stdout` JSON 纯净）：
 默认输出简洁单行阶段进度（`INFO`），`-v`/`--verbose` 开启 `DEBUG` 并显示脱敏后的逐请求

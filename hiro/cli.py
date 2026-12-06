@@ -1,10 +1,11 @@
-"""Command line interface: python -m hiro {run,login,device,doctor,identity,link,spc,ckc}.
+"""Command line interface: python -m hiro {run,login,device,session,doctor,identity,link,spc,ckc}.
 
 Subcommands
 -----------
 run       Resolve a media link, acquire the key, and decrypt.
 login     Sign in to the account and store.
 device    Manage device identities and ADI state directories.
+session   Inspect or verify saved store session files.
 doctor    Inspect local capabilities or probe remote endpoints.
 identity  Derive android_id and GUID from an identifier.
 link      Parse a media URL into resource identifiers.
@@ -28,7 +29,8 @@ from .identity import build_identity, identity_from_username
 from .log import get_logger, setup_logging
 from .net import DEFAULT_RETRIES
 from .runtime import Runtime
-from .urls import parse_link, read_batch_file
+from .session import check_session_online, resolve_session_target, summarize_session_file
+from .urls import DEFAULT_NAME_TEMPLATE, SUPPORTED_QUALITIES, parse_link, read_batch_file
 
 DEFAULT_STATE = Path('state')
 _log = get_logger('cli')
@@ -186,6 +188,16 @@ def _run(args) -> int:
         kwargs['tracks'] = args.tracks
     if getattr(args, 'overwrite', False):
         kwargs['overwrite'] = True
+    if getattr(args, 'name_template', None) is not None:
+        kwargs['name_template'] = args.name_template
+    if getattr(args, 'no_metadata', False):
+        kwargs['embed_metadata'] = False
+    if getattr(args, 'no_artwork', False):
+        kwargs['embed_artwork'] = False
+    if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 600:
+        kwargs['artwork_size'] = args.artwork_size
+    if getattr(args, 'no_faststart', False):
+        kwargs['faststart'] = False
     if batch_file or len(urls) > 1:
         summary = runtime.run_batch(urls, args.quality, args.out, **kwargs)
     else:
@@ -223,6 +235,44 @@ def _doctor(args) -> int:
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 
+
+def _session_show(args) -> int:
+    target = resolve_session_target(
+        getattr(args, "path", None),
+        session=getattr(args, "session", None),
+        state=getattr(args, "state", str(DEFAULT_STATE)),
+    )
+    summary = summarize_session_file(target)
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _session_check(args) -> int:
+    timeout, retries = _validate_net_options(args, default_timeout=15.0)
+    target = resolve_session_target(
+        getattr(args, "path", None),
+        session=getattr(args, "session", None),
+        state=getattr(args, "state", str(DEFAULT_STATE)),
+    )
+    result = check_session_online(
+        target,
+        store_state=getattr(args, "store_state", None),
+        state=getattr(args, "state", str(DEFAULT_STATE)),
+        proxy=getattr(args, "proxy", None),
+        cafile=getattr(args, "cacert", None),
+        insecure=bool(getattr(args, "insecure", False)),
+        timeout=timeout,
+        retries=retries,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if not result.get("valid", False):
+        _log.error(
+            "session check failed (%s): %s",
+            result.get("reason") or result.get("status") or "invalid",
+            result.get("guidance") or "请重新运行 `hiro login`",
+        )
+        return 1
+    return 0
 
 def _add_logging_arguments(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
     default = argparse.SUPPRESS if suppress_default else False
@@ -346,7 +396,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("urls", nargs="*", metavar="URL", help="One or more media link URLs (song, album, playlist, or video).")
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
-    run.add_argument("--quality", default="alac", help="Preferred audio quality (default: alac).")
+    run.add_argument("--quality", choices=SUPPORTED_QUALITIES, default="alac", help="Preferred audio quality (default: alac).")
+    run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
+    run.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
+    run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
+    run.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding cover artwork.")
+    run.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
     run.add_argument(
         "--source",
         choices=("subplayback", "enhanced-hls"),
@@ -390,10 +445,69 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--cert", default=None, help="Optional FPS certificate DER path to validate.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     doctor.set_defaults(func=_doctor)
-    for sub_p in (login, run, doctor):
+
+    session_cmd = sub.add_parser(
+        "session",
+        help="Inspect local session summaries or verify session validity online.",
+    )
+    session_sub = session_cmd.add_subparsers(dest="session_command", required=True)
+
+    session_show = session_sub.add_parser(
+        "show",
+        help="Summarize local session.json metadata without printing credential values.",
+    )
+    session_show.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Optional session JSON path or directory containing session.json.",
+    )
+    session_show.add_argument(
+        "--session",
+        default=None,
+        help="Explicit store session JSON path (overrides --state).",
+    )
+    session_show.add_argument(
+        "--state",
+        default=str(DEFAULT_STATE),
+        help="State directory containing session.json (default: state).",
+    )
+    session_show.set_defaults(func=_session_show)
+
+    session_check = session_sub.add_parser(
+        "check",
+        help="Perform a lightweight online check (<=2 requests) of session validity.",
+    )
+    session_check.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Optional session JSON path or directory containing session.json.",
+    )
+    session_check.add_argument(
+        "--session",
+        default=None,
+        help="Explicit store session JSON path (overrides --state).",
+    )
+    session_check.add_argument(
+        "--state",
+        default=str(DEFAULT_STATE),
+        help="State directory containing session.json (default: state).",
+    )
+    session_check.add_argument(
+        "--store-state",
+        default=None,
+        help="Optional store device profile directory containing device.json.",
+    )
+    session_check.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
+    session_check.add_argument("--cacert", help="Custom CA certificate bundle path.")
+    session_check.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    session_check.set_defaults(func=_session_check)
+
+    for sub_p in (login, run, doctor, session_check):
         sub_p.add_argument(
             "--timeout", type=float, default=None,
-            help="HTTP request timeout in seconds (default: 30.0, doctor: 15.0).",
+            help="HTTP request timeout in seconds (default: 30.0, doctor/session check: 15.0).",
         )
         sub_p.add_argument(
             "--retries", type=int, default=DEFAULT_RETRIES,

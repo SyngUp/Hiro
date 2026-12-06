@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+import struct
 
 from .crypto import BLOCK, cbc_decrypt
 from .errors import MediaError
@@ -355,3 +357,490 @@ def _frma(data: bytes, start: int, end: int) -> str:
             if len(payload) >= 4:
                 return payload[:4].decode('latin-1').strip()
     return ''
+
+
+IMAGE_TYPE_JPEG = 13
+IMAGE_TYPE_PNG = 14
+FASTSTART_HEAD_TYPES = (b'ftyp', b'pdin')
+_MOOV_OFFSET_CONTAINERS = frozenset({b'moov', b'trak', b'mdia', b'minf', b'stbl'})
+
+
+@dataclass(frozen=True)
+class TrackMetadata:
+    """Structured MP4/M4A tags and embedded cover artwork for one track."""
+    title: str = ''
+    artist: str = ''
+    album: str = ''
+    album_artist: str = ''
+    track_number: int | None = None
+    track_total: int | None = None
+    disc_number: int | None = None
+    disc_total: int | None = None
+    year: str = ''
+    release_date: str = ''
+    genre: str = ''
+    composer: str = ''
+    lyrics: str = ''
+    artwork: bytes | None = None
+    artwork_mime: str = ''
+
+    def is_empty(self) -> bool:
+        return not any((
+            self.title,
+            self.artist,
+            self.album,
+            self.album_artist,
+            self.track_number,
+            self.disc_number,
+            self.year,
+            self.release_date,
+            self.genre,
+            self.composer,
+            self.lyrics,
+            self.artwork,
+        ))
+
+
+def _pack_box(box_type: bytes, payload: bytes) -> bytes:
+    if len(box_type) != 4:
+        raise MediaError('box type must be 4 bytes', box=repr(box_type))
+    total = 8 + len(payload)
+    if total <= 0xFFFFFFFF:
+        return total.to_bytes(4, 'big') + box_type + payload
+    return (1).to_bytes(4, 'big') + box_type + (16 + len(payload)).to_bytes(8, 'big') + payload
+
+
+def _iter_raw_boxes(data: bytes | bytearray | memoryview, start: int = 0, end: int | None = None):
+    """Yield (box_type_bytes, start, payload_start, end) handling 32-bit, 64-bit, and EOF boxes."""
+    limit = len(data) if end is None else end
+    offset = start
+    while offset + 8 <= limit:
+        size = int.from_bytes(data[offset:offset + 4], 'big')
+        box_type = bytes(data[offset + 4:offset + 8])
+        header = 8
+        if size == 1:
+            if offset + 16 > limit:
+                raise MediaError('truncated extended box header', box=box_type.decode('latin-1'), offset=offset)
+            size = int.from_bytes(data[offset + 8:offset + 16], 'big')
+            header = 16
+        elif size == 0:
+            size = limit - offset
+        if size < header or offset + size > limit:
+            raise MediaError('malformed box', box=box_type.decode('latin-1'), offset=offset, size=size)
+        yield box_type, offset, offset + header, offset + size
+        offset += size
+
+
+def detect_image_type(data: bytes, mime: str = '') -> int | None:
+    """Return MP4 covr data-type indicator (13=JPEG, 14=PNG) or None."""
+    if not data:
+        return None
+    if data.startswith(b'\xff\xd8\xff'):
+        return IMAGE_TYPE_JPEG
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return IMAGE_TYPE_PNG
+    lower = (mime or '').lower()
+    if 'png' in lower:
+        return IMAGE_TYPE_PNG
+    if 'jpeg' in lower or 'jpg' in lower:
+        return IMAGE_TYPE_JPEG
+    return None
+
+
+def _build_data_atom(data_type: int, value: bytes) -> bytes:
+    payload = data_type.to_bytes(4, 'big') + (0).to_bytes(4, 'big') + value
+    return _pack_box(b'data', payload)
+
+
+def build_ilst_box(metadata: TrackMetadata) -> bytes:
+    """Build an iTunes-compatible MP4 ilst box from TrackMetadata."""
+    items: list[bytes] = []
+    date_value = (metadata.release_date or metadata.year or '').strip()
+    text_fields = (
+        (b'\xa9nam', metadata.title),
+        (b'\xa9ART', metadata.artist),
+        (b'\xa9alb', metadata.album),
+        (b'aART', metadata.album_artist),
+        (b'\xa9day', date_value),
+        (b'\xa9gen', metadata.genre),
+        (b'\xa9wrt', metadata.composer),
+        (b'\xa9lyr', metadata.lyrics),
+    )
+    for atom, raw_value in text_fields:
+        text = (raw_value or '').strip() if atom != b'\xa9lyr' else (raw_value or '').strip('\r\n')
+        if text:
+            items.append(_pack_box(atom, _build_data_atom(1, text.encode('utf-8'))))
+
+    if metadata.track_number is not None and metadata.track_number > 0:
+        track_num = max(0, min(65535, int(metadata.track_number)))
+        track_tot = max(0, min(65535, int(metadata.track_total or 0)))
+        items.append(_pack_box(b'trkn', _build_data_atom(0, struct.pack('>HHHH', 0, track_num, track_tot, 0))))
+
+    if metadata.disc_number is not None and metadata.disc_number > 0:
+        disc_num = max(0, min(65535, int(metadata.disc_number)))
+        disc_tot = max(0, min(65535, int(metadata.disc_total or 0)))
+        items.append(_pack_box(b'disk', _build_data_atom(0, struct.pack('>HHH', 0, disc_num, disc_tot))))
+
+    if metadata.artwork:
+        img_type = detect_image_type(metadata.artwork, metadata.artwork_mime)
+        if img_type is not None:
+            items.append(_pack_box(b'covr', _build_data_atom(img_type, bytes(metadata.artwork))))
+
+    return _pack_box(b'ilst', b''.join(items))
+
+
+def build_meta_box(metadata: TrackMetadata) -> bytes:
+    """Build a QuickTime/MP4 meta FullBox containing hdlr(mdir/appl) + ilst."""
+    hdlr_payload = (
+        b'\x00\x00\x00\x00'
+        + b'\x00\x00\x00\x00'
+        + b'mdir'
+        + b'appl'
+        + b'\x00\x00\x00\x00\x00\x00\x00\x00'
+        + b'\x00'
+    )
+    hdlr = _pack_box(b'hdlr', hdlr_payload)
+    ilst = build_ilst_box(metadata)
+    return _pack_box(b'meta', b'\x00\x00\x00\x00' + hdlr + ilst)
+
+
+def upsert_moov_metadata(moov_bytes: bytes, metadata: TrackMetadata) -> bytes:
+    """Insert or replace udta/meta/ilst inside a moov box."""
+    if metadata.is_empty():
+        return moov_bytes
+    top = list(_iter_raw_boxes(moov_bytes))
+    if len(top) != 1 or top[0][0] != b'moov':
+        raise MediaError('expected a single moov box')
+    _, _, payload_start, end = top[0]
+    meta_box = build_meta_box(metadata)
+    children: list[bytes] = []
+    found_udta = False
+    for child_type, c_start, c_payload, c_end in _iter_raw_boxes(moov_bytes, payload_start, end):
+        if child_type == b'udta' and not found_udta:
+            found_udta = True
+            udta_children: list[bytes] = []
+            try:
+                for u_type, u_start, _u_payload, u_end in _iter_raw_boxes(moov_bytes, c_payload, c_end):
+                    if u_type != b'meta':
+                        udta_children.append(moov_bytes[u_start:u_end])
+            except MediaError:
+                pass
+            udta_children.append(meta_box)
+            children.append(_pack_box(b'udta', b''.join(udta_children)))
+        else:
+            children.append(moov_bytes[c_start:c_end])
+    if not found_udta:
+        children.append(_pack_box(b'udta', meta_box))
+    return _pack_box(b'moov', b''.join(children))
+
+
+def is_faststart_boxes(box_types: list[bytes] | tuple[bytes, ...]) -> bool:
+    """Return True when moov appears before every mdat and moof box."""
+    moov_indices = [i for i, kind in enumerate(box_types) if kind == b'moov']
+    if not moov_indices:
+        return False
+    media_indices = [i for i, kind in enumerate(box_types) if kind in (b'mdat', b'moof')]
+    if not media_indices:
+        return True
+    return max(moov_indices) < min(media_indices)
+
+
+def list_top_level_boxes(source: bytes | bytearray | Path | str) -> list[tuple[str, int, int]]:
+    """Return [(box_type, start, size), ...] for all top-level boxes in bytes or file."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return [(bt.decode('latin-1'), start, end - start) for bt, start, _, end in _iter_raw_boxes(source)]
+    path = Path(source)
+    file_size = path.stat().st_size
+    boxes: list[tuple[str, int, int]] = []
+    offset = 0
+    with path.open('rb') as handle:
+        while offset + 8 <= file_size:
+            handle.seek(offset)
+            hdr = handle.read(8)
+            if len(hdr) < 8:
+                break
+            size = int.from_bytes(hdr[:4], 'big')
+            box_type = hdr[4:8].decode('latin-1')
+            header = 8
+            if size == 1:
+                ext = handle.read(8)
+                if len(ext) < 8:
+                    raise MediaError('truncated extended box header', box=box_type, offset=offset)
+                size = int.from_bytes(ext, 'big')
+                header = 16
+            elif size == 0:
+                size = file_size - offset
+            if size < header or offset + size > file_size:
+                raise MediaError('malformed box', box=box_type, offset=offset, size=size)
+            boxes.append((box_type, offset, size))
+            offset += size
+    return boxes
+
+
+def is_faststart(source: bytes | bytearray | Path | str) -> bool:
+    """Return True if the MP4/M4A bytes or file places moov before all mdat/moof boxes."""
+    boxes = list_top_level_boxes(source)
+    return is_faststart_boxes([b[0].encode('latin-1') for b in boxes])
+
+
+def _translate_offset(old_offset: int, offset_map: list[tuple[int, int, int]]) -> int:
+    for old_start, old_end, new_start in offset_map:
+        if old_start <= old_offset < old_end:
+            return new_start + (old_offset - old_start)
+    if offset_map:
+        old_start, old_end, new_start = offset_map[-1]
+        if old_offset == old_end:
+            return new_start + (old_end - old_start)
+    return old_offset
+
+
+def _patch_moov_chunk_offsets(box_bytes: bytes, offset_map: list[tuple[int, int, int]]) -> tuple[bytes, bool]:
+    """Rewrite stco/co64 chunk offsets inside a moov box tree; upgrade stco->co64 on 32-bit overflow."""
+    top = list(_iter_raw_boxes(box_bytes))
+    if len(top) != 1:
+        return box_bytes, False
+    box_type, _, payload_start, end = top[0]
+    if box_type == b'stco':
+        payload = box_bytes[payload_start:end]
+        if len(payload) < 8:
+            return box_bytes, False
+        count = int.from_bytes(payload[4:8], 'big')
+        if 8 + count * 4 > len(payload):
+            raise MediaError('truncated stco table', count=count)
+        new_offsets = [
+            _translate_offset(int.from_bytes(payload[8 + i * 4:12 + i * 4], 'big'), offset_map)
+            for i in range(count)
+        ]
+        if any(off > 0xFFFFFFFF for off in new_offsets):
+            out = bytearray(payload[:8])
+            for off in new_offsets:
+                out += off.to_bytes(8, 'big')
+            return _pack_box(b'co64', bytes(out)), True
+        out = bytearray(payload[:8])
+        for off in new_offsets:
+            out += off.to_bytes(4, 'big')
+        out += payload[8 + count * 4:]
+        return _pack_box(b'stco', bytes(out)), False
+    if box_type == b'co64':
+        payload = box_bytes[payload_start:end]
+        if len(payload) < 8:
+            return box_bytes, False
+        count = int.from_bytes(payload[4:8], 'big')
+        if 8 + count * 8 > len(payload):
+            raise MediaError('truncated co64 table', count=count)
+        out = bytearray(payload[:8])
+        for i in range(count):
+            old_off = int.from_bytes(payload[8 + i * 8:16 + i * 8], 'big')
+            out += _translate_offset(old_off, offset_map).to_bytes(8, 'big')
+        out += payload[8 + count * 8:]
+        return _pack_box(b'co64', bytes(out)), False
+    if box_type not in _MOOV_OFFSET_CONTAINERS:
+        return box_bytes, False
+    changed = False
+    resized = False
+    children: list[bytes] = []
+    for c_type, c_start, _c_payload, c_end in _iter_raw_boxes(box_bytes, payload_start, end):
+        raw_child = box_bytes[c_start:c_end]
+        if c_type in _MOOV_OFFSET_CONTAINERS or c_type in (b'stco', b'co64'):
+            patched, child_resized = _patch_moov_chunk_offsets(raw_child, offset_map)
+            if patched != raw_child:
+                changed = True
+            if child_resized:
+                resized = True
+            children.append(patched)
+        else:
+            children.append(raw_child)
+    if not changed:
+        return box_bytes, False
+    return _pack_box(box_type, b''.join(children)), resized
+
+
+def patch_moof_base_offsets(moof_bytes: bytes, offset_map: list[tuple[int, int, int]]) -> bytes:
+    """Update absolute base_data_offset values in moof/traf/tfhd boxes if present."""
+    data = bytearray(moof_bytes)
+    top = list(_iter_raw_boxes(data))
+    if len(top) != 1 or top[0][0] != b'moof':
+        return moof_bytes
+    _, _, moof_payload, moof_end = top[0]
+    for c_type, _c_start, c_payload, c_end in _iter_raw_boxes(data, moof_payload, moof_end):
+        if c_type != b'traf':
+            continue
+        for t_type, _t_start, t_payload, t_end in _iter_raw_boxes(data, c_payload, c_end):
+            if t_type != b'tfhd':
+                continue
+            if t_end - t_payload < 16:
+                continue
+            flags = int.from_bytes(data[t_payload + 1:t_payload + 4], 'big')
+            if flags & 0x000001:
+                old_off = int.from_bytes(data[t_payload + 8:t_payload + 16], 'big')
+                new_off = _translate_offset(old_off, offset_map)
+                data[t_payload + 8:t_payload + 16] = new_off.to_bytes(8, 'big')
+    return bytes(data)
+
+
+def patch_mfra_offsets(mfra_bytes: bytes, offset_map: list[tuple[int, int, int]]) -> bytes:
+    """Update moof_offset fields in mfra/tfra boxes when present."""
+    data = bytearray(mfra_bytes)
+    top = list(_iter_raw_boxes(data))
+    if len(top) != 1 or top[0][0] != b'mfra':
+        return mfra_bytes
+    _, _, mfra_payload, mfra_end = top[0]
+    for c_type, _c_start, c_payload, c_end in _iter_raw_boxes(data, mfra_payload, mfra_end):
+        if c_type != b'tfra':
+            continue
+        if c_end - c_payload < 16:
+            continue
+        version = data[c_payload]
+        sizes_word = int.from_bytes(data[c_payload + 8:c_payload + 12], 'big')
+        traf_sz = ((sizes_word >> 4) & 0x3) + 1
+        trun_sz = ((sizes_word >> 2) & 0x3) + 1
+        sample_sz = (sizes_word & 0x3) + 1
+        entry_count = int.from_bytes(data[c_payload + 12:c_payload + 16], 'big')
+        pos = c_payload + 16
+        field_width = 8 if version == 1 else 4
+        tail_width = traf_sz + trun_sz + sample_sz
+        for _ in range(entry_count):
+            if pos + field_width * 2 + tail_width > c_end:
+                break
+            off_pos = pos + field_width
+            old_off = int.from_bytes(data[off_pos:off_pos + field_width], 'big')
+            new_off = _translate_offset(old_off, offset_map)
+            if field_width == 4 and new_off > 0xFFFFFFFF:
+                break
+            data[off_pos:off_pos + field_width] = new_off.to_bytes(field_width, 'big')
+            pos += field_width * 2 + tail_width
+    return bytes(data)
+
+
+def remux_mp4_bytes(
+    data: bytes,
+    *,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = True,
+) -> bytes:
+    """Inject MP4 metadata/artwork and/or move moov ahead of mdat/moof (faststart)."""
+    top = list(_iter_raw_boxes(data))
+    if not top:
+        return data
+    moov_indices = [idx for idx, entry in enumerate(top) if entry[0] == b'moov']
+    if not moov_indices:
+        return data
+    has_meta = metadata is not None and not metadata.is_empty()
+    already_faststart = is_faststart_boxes([entry[0] for entry in top])
+    if not has_meta and (not faststart or already_faststart):
+        return data
+
+    moov_idx = moov_indices[0]
+    _, moov_start, _, moov_end = top[moov_idx]
+    new_moov = data[moov_start:moov_end]
+    if has_meta:
+        new_moov = upsert_moov_metadata(new_moov, metadata)
+
+    if faststart:
+        head = [i for i, e in enumerate(top) if e[0] in FASTSTART_HEAD_TYPES and i != moov_idx]
+        tail = [i for i in range(len(top)) if i != moov_idx and i not in head]
+        order = head + [moov_idx] + tail
+    else:
+        order = list(range(len(top)))
+
+    def _build_offset_map(moov_len: int) -> list[tuple[int, int, int]]:
+        cursor = 0
+        mapping: list[tuple[int, int, int]] = []
+        for idx in order:
+            _bt, b_start, _bp, b_end = top[idx]
+            b_len = moov_len if idx == moov_idx else (b_end - b_start)
+            mapping.append((b_start, b_end, cursor))
+            cursor += b_len
+        return mapping
+
+    offset_map = _build_offset_map(len(new_moov))
+    patched_moov, resized = _patch_moov_chunk_offsets(new_moov, offset_map)
+    if resized:
+        offset_map = _build_offset_map(len(patched_moov))
+        patched_moov, _ = _patch_moov_chunk_offsets(patched_moov, offset_map)
+
+    out = bytearray()
+    for idx in order:
+        if idx == moov_idx:
+            out += patched_moov
+            continue
+        b_type, b_start, _bp, b_end = top[idx]
+        chunk = data[b_start:b_end]
+        if b_type == b'moof':
+            chunk = patch_moof_base_offsets(chunk, offset_map)
+        elif b_type == b'mfra':
+            chunk = patch_mfra_offsets(chunk, offset_map)
+        out += chunk
+    return bytes(out)
+
+
+def read_mp4_metadata(source: bytes | bytearray | Path | str) -> dict:
+    """Read standard iTunes/MP4 ilst tags and cover artwork info from bytes or file."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        moov_data = None
+        for b_type, b_start, _bp, b_end in _iter_raw_boxes(source):
+            if b_type == b'moov':
+                moov_data = bytes(source[b_start:b_end])
+                break
+    else:
+        path = Path(source)
+        moov_data = None
+        for b_type, b_start, b_size in list_top_level_boxes(path):
+            if b_type == 'moov':
+                with path.open('rb') as handle:
+                    handle.seek(b_start)
+                    moov_data = handle.read(b_size)
+                break
+    if not moov_data:
+        return {}
+    top = list(_iter_raw_boxes(moov_data))
+    if not top:
+        return {}
+    _, _, moov_payload, moov_end = top[0]
+    ilst_slice = None
+    for c_type, _cs, c_payload, c_end in _iter_raw_boxes(moov_data, moov_payload, moov_end):
+        if c_type != b'udta':
+            continue
+        for u_type, _us, u_payload, u_end in _iter_raw_boxes(moov_data, c_payload, c_end):
+            if u_type != b'meta' or u_end - u_payload < 4:
+                continue
+            for m_type, _ms, m_payload, m_end in _iter_raw_boxes(moov_data, u_payload + 4, u_end):
+                if m_type == b'ilst':
+                    ilst_slice = (m_payload, m_end)
+                    break
+    if ilst_slice is None:
+        return {}
+    text_map = {
+        b'\xa9nam': 'title',
+        b'\xa9ART': 'artist',
+        b'\xa9alb': 'album',
+        b'aART': 'album_artist',
+        b'\xa9day': 'year',
+        b'\xa9gen': 'genre',
+        b'\xa9wrt': 'composer',
+        b'\xa9lyr': 'lyrics',
+    }
+    result: dict = {}
+    for item_type, _is, item_payload, item_end in _iter_raw_boxes(moov_data, ilst_slice[0], ilst_slice[1]):
+        for d_type, _ds, d_payload, d_end in _iter_raw_boxes(moov_data, item_payload, item_end):
+            if d_type != b'data' or d_end - d_payload < 8:
+                continue
+            indicator = int.from_bytes(moov_data[d_payload:d_payload + 4], 'big')
+            value = moov_data[d_payload + 8:d_end]
+            if item_type in text_map:
+                result[text_map[item_type]] = value.decode('utf-8', 'replace')
+            elif item_type == b'trkn' and len(value) >= 6:
+                _, trk, tot = struct.unpack('>HHH', value[:6])
+                result['track_number'] = trk
+                if tot:
+                    result['track_total'] = tot
+            elif item_type == b'disk' and len(value) >= 6:
+                _, dsk, tot = struct.unpack('>HHH', value[:6])
+                result['disc_number'] = dsk
+                if tot:
+                    result['disc_total'] = tot
+            elif item_type == b'covr':
+                result['artwork_bytes'] = len(value)
+                result['artwork_type'] = 'jpeg' if indicator == IMAGE_TYPE_JPEG else ('png' if indicator == IMAGE_TYPE_PNG else str(indicator))
+            break
+    return result

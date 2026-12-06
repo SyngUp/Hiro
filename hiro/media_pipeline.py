@@ -9,7 +9,23 @@ from pathlib import Path
 from .crypto import BLOCK, cbc_encrypt
 from .errors import MediaError
 from .log import format_bytes, get_logger
-from .media import Box, decrypt_fragment, find_path, iter_boxes, parse_tenc, parse_tenc_entries, strip_protection
+from .media import (
+    Box,
+    FASTSTART_HEAD_TYPES,
+    TrackMetadata,
+    _patch_moov_chunk_offsets,
+    decrypt_fragment,
+    find_path,
+    is_faststart_boxes,
+    iter_boxes,
+    list_top_level_boxes,
+    parse_tenc,
+    parse_tenc_entries,
+    patch_mfra_offsets,
+    patch_moof_base_offsets,
+    strip_protection,
+    upsert_moov_metadata,
+)
 
 _log = get_logger('media')
 _STREAM_TOTAL_SEGMENTS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
@@ -121,6 +137,95 @@ def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
     _cleanup_part(part)
 
 
+_STREAM_COPY_CHUNK = 1024 * 1024
+
+
+def finalize_m4a_file(
+    path,
+    *,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = True,
+) -> Path:
+    """Stream-remux an MP4/M4A file in place with faststart (moov first) and/or metadata tags."""
+    target = Path(path)
+    top = list_top_level_boxes(target)
+    if not top:
+        return target
+    moov_indices = [idx for idx, entry in enumerate(top) if entry[0] == 'moov']
+    if not moov_indices:
+        return target
+    has_meta = metadata is not None and not metadata.is_empty()
+    already_faststart = is_faststart_boxes([entry[0].encode('latin-1') for entry in top])
+    if not has_meta and (not faststart or already_faststart):
+        return target
+
+    moov_idx = moov_indices[0]
+    _, moov_start, moov_size = top[moov_idx]
+    with target.open('rb') as src:
+        src.seek(moov_start)
+        new_moov = src.read(moov_size)
+    if has_meta:
+        new_moov = upsert_moov_metadata(new_moov, metadata)
+
+    if faststart:
+        head = [
+            i for i, e in enumerate(top)
+            if e[0].encode('latin-1') in FASTSTART_HEAD_TYPES and i != moov_idx
+        ]
+        tail = [i for i in range(len(top)) if i != moov_idx and i not in head]
+        order = head + [moov_idx] + tail
+    else:
+        order = list(range(len(top)))
+
+    def _build_offset_map(moov_len: int) -> list[tuple[int, int, int]]:
+        cursor = 0
+        mapping: list[tuple[int, int, int]] = []
+        for idx in order:
+            _bt, b_start, b_size = top[idx]
+            b_len = moov_len if idx == moov_idx else b_size
+            mapping.append((b_start, b_start + b_size, cursor))
+            cursor += b_len
+        return mapping
+
+    offset_map = _build_offset_map(len(new_moov))
+    patched_moov, resized = _patch_moov_chunk_offsets(new_moov, offset_map)
+    if resized:
+        offset_map = _build_offset_map(len(patched_moov))
+        patched_moov, _ = _patch_moov_chunk_offsets(patched_moov, offset_map)
+
+    tmp = target.with_name(target.name + '.mux.part')
+    try:
+        with target.open('rb') as src, tmp.open('wb') as dst:
+            for idx in order:
+                if idx == moov_idx:
+                    dst.write(patched_moov)
+                    continue
+                b_type, b_start, b_size = top[idx]
+                src.seek(b_start)
+                if b_type in ('moof', 'mfra'):
+                    raw = src.read(b_size)
+                    if b_type == 'moof':
+                        raw = patch_moof_base_offsets(raw, offset_map)
+                    else:
+                        raw = patch_mfra_offsets(raw, offset_map)
+                    dst.write(raw)
+                else:
+                    remaining = b_size
+                    while remaining > 0:
+                        chunk = src.read(min(_STREAM_COPY_CHUNK, remaining))
+                        if not chunk:
+                            raise MediaError('unexpected EOF while remuxing box', box=b_type)
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        _cleanup_part(tmp)
+        raise
+    return target
+
+
 def write_plaintext(
     path,
     init: bytes,
@@ -131,6 +236,8 @@ def write_plaintext(
     strip: bool = True,
     overwrite: bool = False,
     keep_part_on_error: bool = False,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = False,
 ) -> Path:
     target = Path(path)
     _check_output_target(target, overwrite=overwrite)
@@ -142,6 +249,8 @@ def write_plaintext(
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if faststart or (metadata is not None and not metadata.is_empty()):
+            finalize_m4a_file(part, metadata=metadata, faststart=faststart)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         if not keep_part_on_error:
@@ -162,6 +271,8 @@ def write_plaintext_stream(
     total_segments: int | None = None,
     overwrite: bool = False,
     keep_part_on_error: bool = False,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = False,
 ) -> Path:
     # Same output as write_plaintext, but one segment is held in memory at a time,
     # which matters for full-length lossless tracks. When segment_keys is given,
@@ -207,6 +318,8 @@ def write_plaintext_stream(
                     last_logged = count
             handle.flush()
             os.fsync(handle.fileno())
+        if faststart or (metadata is not None and not metadata.is_empty()):
+            finalize_m4a_file(part, metadata=metadata, faststart=faststart)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         if not keep_part_on_error:

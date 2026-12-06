@@ -106,9 +106,15 @@ hiro run "<song-link>" --quality alac -o out.m4a
 
 **Album, playlist, and batch downloads:** pass an album or playlist URL, multiple URLs, or a
 `--batch-file <urls.txt>` manifest (one URL per line, `#` comments ignored). Use `-o <dir>`
-for the output directory (default: `out/`, writing `<adamId>.m4a` per track) and `--tracks`
-to pick a 1-based subset. Individual track failures do not abort the rest of the batch; Hiro
-prints a JSON summary with `succeeded`/`failed` lists and exits non-zero if any item failed.
+for the output directory (default: `out/`, naming tracks with `{artist} - {title}` by default,
+falling back to `{adamId}.m4a` when metadata is absent) and `--tracks` to pick a 1-based subset.
+Downloaded `.m4a` files automatically receive pure-Python MP4 tags (title, artist, album, track,
+disc, date, genre, composer), embedded JPEG/PNG cover artwork, and faststart (`moov` before `mdat`).
+Valid `--quality` choices are `alac`, `hi-res`, `atmos`, `ac3`, `aac`, and `auto` (invalid values
+fail fast before network requests; music-video stream muxing is not supported). Lyrics (TTML) are
+skipped gracefully when no `Media-User-Token` is available. Individual track failures do not abort
+the rest of the batch; Hiro prints a JSON summary with `succeeded`/`failed` lists and exits
+non-zero if any item failed.
 
 ```bash
 # Download an entire album or a track subset into a directory
@@ -134,18 +140,19 @@ hiro run "<media-link>" \
 
 | Command | Purpose |
 |---|---|
-| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), auto-fetch/cache FPS cert if missing, acquire keys, and write decrypted media (`--quality`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
+| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), auto-fetch/cache FPS cert if missing, acquire keys, write decrypted faststart `.m4a` with MP4 tags & cover art (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
 | `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
 | `hiro device <subcmd>` | Manage device directories: `new`, `import`, `list`, `show`, `verify`, `export`, `remove`. |
+| `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
 | `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN; supports `--timeout`, `--retries`). |
 | `hiro identity` | Derive device identifiers offline from `--username` or `--android-id`. |
 | `hiro link <url>` | Parse a media URL into resource identifiers. |
 | `hiro spc` | Build an SPC v2 message and matching session materials (`--cert`, `--key-uri`, `--adam-id`, `-o/--out`). |
 | `hiro ckc` | Unwrap a CKC payload using saved SPC materials (`--ckc`, `--materials`). |
 
-Common network flags supported by online commands (`run`, `login`, `doctor --net`,
+Common network flags supported by online commands (`run`, `login`, `session check`, `doctor --net`,
 `device new`, `device import`): `--proxy <url>`, `--cacert <pem>`, `--insecure`;
-`run`, `login`, and `doctor` also accept `--timeout <seconds>` and `--retries <n>`.
+`run`, `login`, `session check`, and `doctor` also accept `--timeout <seconds>` and `--retries <n>`.
 
 Global logging flags supported by all commands (emitted to `stderr`, keeping `stdout`
 pure JSON): default shows concise single-line stage progress (`INFO`), `-v`/`--verbose`

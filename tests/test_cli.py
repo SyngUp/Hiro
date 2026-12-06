@@ -192,7 +192,7 @@ class CliPackagingTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc_help.returncode, 0, msg=proc_help.stderr)
-        for cmd in ('run', 'login', 'device', 'doctor', 'identity', 'link', 'spc', 'ckc'):
+        for cmd in ('run', 'login', 'device', 'session', 'doctor', 'identity', 'link', 'spc', 'ckc'):
             self.assertIn(cmd, proc_help.stdout)
 
         proc_ver = subprocess.run(
