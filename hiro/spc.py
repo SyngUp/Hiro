@@ -1,3 +1,5 @@
+"""FairPlay Streaming SPC construction, material extraction, and inspection helpers."""
+
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -18,6 +20,8 @@ R1_LEN = 44
 
 @dataclass(frozen=True)
 class SpcMaterials:
+    """Cryptographic session materials extracted from a generated SPC payload."""
+
     # Everything needed to open the CKC the server returns for this SPC.
     spck: bytes
     data_iv: bytes
@@ -32,6 +36,7 @@ class SpcMaterials:
     media_playback_hex: str
 
     def to_dict(self) -> dict:
+        """Serialize fields to a JSON-friendly dictionary with hex-encoded byte fields."""
         data = asdict(self)
         out = {}
         for key, value in data.items():
@@ -40,6 +45,7 @@ class SpcMaterials:
 
     @classmethod
     def from_dict(cls, data: dict) -> 'SpcMaterials':
+        """Reconstruct an :class:`SpcMaterials` instance from :meth:`to_dict` output."""
         fields = {}
         for key, value in data.items():
             if key in ('asset_id', 'media_playback_hex'):
@@ -51,6 +57,7 @@ class SpcMaterials:
 
 @dataclass(frozen=True)
 class SpcArtifact:
+    """Generated SPC message paired with extracted session materials and summary metadata."""
     data: bytes
     materials: SpcMaterials
     summary: dict
@@ -82,6 +89,7 @@ def build_spc(
     seed: int | None = None,
     now: int | None = None,
 ) -> SpcArtifact:
+    """Build an SPC v2 message via ``kotone`` and extract its CKC decryption materials."""
     # Delegates container construction to kotone, then extracts the session
     # material from the finished message so nothing has to be assumed.
     try:

@@ -1,3 +1,5 @@
+"""HTTP client, retry/backoff transport, and server clock synchronization."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -159,6 +161,7 @@ def _merge_headers(user_agent: str, headers: dict | None) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class Response:
+    """Immutable HTTP response container returned by :class:`HttpClient`."""
     status: int
     headers: dict
     body: bytes
@@ -166,26 +169,31 @@ class Response:
     raw_headers: tuple = ()
 
     def json(self):
+        """Decode the response body as UTF-8 JSON, raising :class:`NetError` on failure."""
         try:
             return json.loads(self.body.decode('utf-8', 'replace'))
         except json.JSONDecodeError as error:
             raise NetError('response is not JSON', url=self.url) from error
 
     def text(self) -> str:
+        """Decode the response body as UTF-8 text with replacement for invalid bytes."""
         return self.body.decode('utf-8', 'replace')
 
 
 class Clock:
+    """Thread-safe wall clock synchronized against HTTP ``Date`` response headers."""
     def __init__(self, offset: float = 0.0, tolerance: float = 25.0) -> None:
         self._lock = threading.Lock()
         self.offset = float(offset)
         self.tolerance = float(tolerance)
 
     def now(self) -> float:
+        """Return the current estimated server Unix timestamp in seconds."""
         with self._lock:
             return time.time() + self.offset
 
     def update_from_headers(self, headers: dict) -> float:
+        """Update and return the clock offset from an HTTP ``Date`` header if valid."""
         raw = None
         for key, value in headers.items():
             if key.lower() == 'date':
@@ -205,6 +213,7 @@ class Clock:
             return self.offset
 
     def require(self) -> float:
+        """Return synchronized server time or raise :class:`ClockError` if skew exceeds tolerance."""
         with self._lock:
             offset = self.offset
             if abs(offset) > self.tolerance:
@@ -214,6 +223,7 @@ class Clock:
 
 
 class HttpClient:
+    """Synchronous HTTP/HTTPS client with TLS truststore support, retries, and clock tracking."""
     def __init__(self, clock: Clock | None = None, timeout: float = 30.0,
                  user_agent: str = DEFAULT_UA, proxy: str | None = None,
                  cafile: str | None = None, insecure: bool = False,
@@ -244,6 +254,7 @@ class HttpClient:
         self._client = httpx.Client(**client_kwargs)
 
     def close(self) -> None:
+        """Close the underlying ``httpx.Client`` connection pool."""
         self._client.close()
 
     def __enter__(self) -> HttpClient:
@@ -254,6 +265,7 @@ class HttpClient:
 
     def request(self, method: str, url: str, *, headers: dict | None = None,
                 body: bytes | None = None, retries: int | None = None) -> Response:
+        """Execute an HTTP request with retry handling for idempotent methods and clock sync."""
         method_upper = method.upper()
         merged = _merge_headers(self.user_agent, headers)
         content = None if (method_upper in ('GET', 'HEAD') and not body) else body
@@ -315,7 +327,9 @@ class HttpClient:
         )
 
     def get(self, url: str, **kwargs) -> Response:
+        """Send an HTTP GET request via :meth:`request`."""
         return self.request('GET', url, **kwargs)
 
     def post(self, url: str, body: bytes, **kwargs) -> Response:
+        """Send an HTTP POST request with a raw byte payload via :meth:`request`."""
         return self.request('POST', url, body=body, **kwargs)

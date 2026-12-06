@@ -217,6 +217,7 @@ class RedactingFilter(logging.Filter):
     """Logging filter that scrubs secrets from formatted log records."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        """Scrub secrets from the formatted log record message in place."""
         try:
             rendered = record.getMessage()
         except Exception:

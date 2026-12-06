@@ -667,6 +667,74 @@ def request_sub_playback_dispatch(store_client, session, adam_id: str, *, kbsync
     return document
 
 
+def build_lease_body(
+    guid: str,
+    action: str,
+    *,
+    sbsync: str = '',
+    adam_id: str | int | None = None,
+) -> bytes:
+    """Build the JSON request body for a subPlaybackDispatch subscription lease action."""
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError('lease action must be a non-empty string')
+    document: dict[str, object] = {
+        'guid': guid,
+        'action': action.strip(),
+    }
+    if sbsync:
+        document['sbsync'] = sbsync
+    if adam_id is not None and str(adam_id).strip() != '':
+        raw_id = str(adam_id).strip()
+        document['salableAdamId'] = int(raw_id) if raw_id.isdigit() else raw_id
+    return json.dumps(document, separators=(',', ':')).encode('utf-8')
+
+
+def request_lease_dispatch(
+    store_client,
+    session,
+    action: str,
+    *,
+    sbsync: str = '',
+    guid: str | None = None,
+    adam_id: str | int | None = None,
+) -> dict:
+    """POST the JSON lease form of subPlaybackDispatch and return the decoded document."""
+    body = build_lease_body(
+        guid or session.guid,
+        action,
+        sbsync=sbsync,
+        adam_id=adam_id,
+    )
+    headers = {'Content-Type': 'application/json', 'Accept': '*/*'}
+    response = store_client.request(session, DISPATCH_URL, body, 'POST', headers)
+    if response.status != 200:
+        raise PlaylistError(
+            'subPlaybackDispatch lease HTTP %d' % response.status,
+            action=action,
+            status=response.status,
+        )
+    raw = response.body or b''
+    stripped = raw.lstrip()
+    try:
+        if stripped.startswith((b'<?xml', b'<plist')):
+            document = plistlib.loads(raw)
+        elif stripped.startswith(b'{'):
+            document = json.loads(raw.decode('utf-8'))
+        else:
+            document = plistlib.loads(raw)
+    except Exception as exc:
+        raise PlaylistError(
+            'subPlaybackDispatch lease returned an unreadable body',
+            action=action,
+        ) from exc
+    if not isinstance(document, dict):
+        raise PlaylistError(
+            'subPlaybackDispatch lease returned an unexpected document',
+            action=action,
+        )
+    return document
+
+
 def dispatch_playlist_url(document: dict) -> str:
     item = (document.get('songList') or [{}])[0]
     for key in ('mp-hls-playlist-url', 'hls-playlist-url'):

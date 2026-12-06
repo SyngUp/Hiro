@@ -1,3 +1,5 @@
+"""Fragmented MP4 decryption pipeline, streaming file writer, and HLS media acquisition."""
+
 from __future__ import annotations
 
 import contextlib
@@ -48,7 +50,7 @@ def segment_progress_context(total_segments: int | None):
         _STREAM_TOTAL_SEGMENTS.reset(token)
 
 def parse_segment(segment: bytes):
-    # Returns (moof bytes, mdat start offset, mdat bytes) for one media segment.
+    """Extract ``(moof_bytes, mdat_payload_offset, mdat_bytes)`` from one fMP4 media segment."""
     boxes = list(iter_boxes(segment))
     moof = None
     mdat_offset = None
@@ -65,6 +67,7 @@ def parse_segment(segment: bytes):
 
 
 def decrypt_segment(segment: bytes, key: bytes, tenc: dict, iv: bytes | None = None) -> bytes:
+    """Decrypt a single fMP4 media segment and return the plaintext segment bytes."""
     moof, offset, mdat = parse_segment(segment)
     plain = decrypt_fragment(moof, mdat, key=key, tenc=tenc, iv=iv)
     return segment[:offset] + plain + segment[offset + len(mdat):]
@@ -80,6 +83,7 @@ def _require_tenc_entries(init: bytes) -> dict:
 
 
 def decrypt_media(init: bytes, segments, key: bytes, iv: bytes | None = None, *, strip: bool = True) -> bytes:
+    """Decrypt an init segment and sequence of fMP4 segments into an in-memory byte buffer."""
     tencs = _require_tenc_entries(init)
     out = bytearray(strip_protection(init) if strip else init)
     for segment in segments:
@@ -243,6 +247,7 @@ def write_plaintext(
     metadata: TrackMetadata | None = None,
     faststart: bool = False,
 ) -> Path:
+    """Decrypt media in memory and atomically write the output file with optional M4A metadata."""
     target = Path(path)
     _check_output_target(target, overwrite=overwrite)
     data = decrypt_media(init, segments, key, iv, strip=strip)
@@ -278,6 +283,7 @@ def write_plaintext_stream(
     metadata: TrackMetadata | None = None,
     faststart: bool = False,
 ) -> Path:
+    """Stream-decrypt media segments to disk with optional key rotation and M4A finalization."""
     # Same output as write_plaintext, but one segment is held in memory at a time,
     # which matters for full-length lossless tracks. When segment_keys is given,
     # it yields one (key, iv) pair per segment for playlists with key rotation.
@@ -574,10 +580,12 @@ def download_and_decrypt_segments(
 
 
 def build_box(box_type: str, payload: bytes) -> bytes:
+    """Build a standard 8-byte-header ISO BMFF box from its 4CC type and payload."""
     return (8 + len(payload)).to_bytes(4, 'big') + box_type.encode('ascii') + payload
 
 
 def build_tenc(crypt_blocks: int = 0, skip_blocks: int = 0, iv_size: int = 16) -> bytes:
+    """Build a synthetic ``tenc`` box for test fixtures."""
     payload = bytearray(24)
     payload[0] = 0          # version 0
     payload[6] = 1          # default_isProtected
@@ -587,6 +595,7 @@ def build_tenc(crypt_blocks: int = 0, skip_blocks: int = 0, iv_size: int = 16) -
 
 
 def build_init(video: bool = False) -> bytes:
+    """Build a minimal protected fMP4 initialization segment for tests."""
     # ftyp + moov/trak/mdia/minf/stbl/stsd/<entry>/sinf/schi/tenc
     entry_type = 'encv' if video else 'enca'
     sinf = build_box('sinf', build_box('schi', build_tenc()))
@@ -602,6 +611,7 @@ def build_init(video: bool = False) -> bytes:
 
 
 def build_segment(samples, key: bytes, iv: bytes = bytes(16)) -> bytes:
+    """Build a minimal encrypted fMP4 media segment (``moof`` + ``mdat``) for tests."""
     # One trun with per-sample sizes plus a senc with per-sample IVs.
     encrypted = bytearray()
     sizes = []

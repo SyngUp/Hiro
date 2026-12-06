@@ -1,3 +1,5 @@
+"""Environment, TLS, dependency, and state diagnostics for `hiro doctor`."""
+
 from __future__ import annotations
 
 import contextlib
@@ -24,6 +26,7 @@ AMP_WEB = f'https://{STORE_HOST}'
 
 
 def tls_report(host: str, timeout: float = 10.0) -> dict:
+    """Perform a TLS handshake against *host* on port 443 and return verification status."""
     try:
         context = ssl.create_default_context()
         with socket.create_connection((host, 443), timeout=timeout) as raw:

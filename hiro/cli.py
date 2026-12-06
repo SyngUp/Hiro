@@ -22,19 +22,58 @@ from pathlib import Path
 
 from . import __version__
 from . import ckc as ckc_mod
+from . import m3u8 as m3u8_mod
 from . import spc as spc_mod
+from .config import HiroConfig, apply_config_to_parser, extract_config_flag, load_config
 from .device_cli import register_device_commands
-from .errors import ConfigError, HiroError
+from .errors import ConfigError, FpsError, HiroError, LinkError, PlaylistError, service_error_hint
 from .identity import build_identity, identity_from_username
-from .log import get_logger, setup_logging
+from .live import (
+    CatalogTrack,
+    extract_dispatch_metadata,
+    request_developer_token,
+    request_master_playlist,
+    request_media_user_token,
+)
+from .log import get_logger, sanitize_url, setup_logging
 from .media_pipeline import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY, validate_concurrency
 from .net import DEFAULT_RETRIES
-from .runtime import Runtime
-from .session import check_session_online, resolve_session_target, summarize_session_file
-from .urls import DEFAULT_NAME_TEMPLATE, SUPPORTED_QUALITIES, parse_link, read_batch_file
+from .runtime import (
+    Runtime,
+    _LoggingHttpProxy,
+    _is_collection_link,
+    _is_directory_output,
+    _merge_catalog_tracks,
+    _track_filename,
+    _unique_batch_target,
+)
+from .session import check_session_online, classify_session_failure, resolve_session_target, summarize_session_file
+from .subplayback import dispatch_document, playlist_url as dispatch_playlist_url
+from .urls import (
+    DEFAULT_NAME_TEMPLATE,
+    SUPPORTED_QUALITIES,
+    StoreLink,
+    parse_link,
+    parse_track_selection,
+    read_batch_file,
+    select_tracks,
+    validate_name_template,
+    validate_quality,
+)
 
 DEFAULT_STATE = Path('state')
 _log = get_logger('cli')
+
+
+def _print_json(payload: object) -> None:
+    """Print JSON payload to stdout, falling back cleanly on strict legacy encodings."""
+    text = json.dumps(payload, indent=2, ensure_ascii=False)
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
+        print(safe)
 
 
 def _identity(args) -> int:
@@ -162,6 +201,398 @@ def _login(args) -> int:
     return 0
 
 
+def _variant_quality_tier(variant: m3u8_mod.Variant) -> str:
+    if variant.is_hi_res:
+        return 'hi-res'
+    if variant.is_alac:
+        return 'alac'
+    if variant.is_atmos:
+        return 'atmos'
+    if variant.is_ac3:
+        return 'ac3'
+    if variant.is_aac:
+        return 'aac'
+    return 'other'
+
+
+def _serialize_variant(variant: m3u8_mod.Variant, *, index: int | None = None, selected: bool | None = None) -> dict:
+    payload: dict = {
+        'quality_tier': _variant_quality_tier(variant),
+        'audio': variant.audio,
+        'codecs': variant.codecs,
+        'bandwidth': variant.bandwidth,
+        'bitrate_kbps': int(variant.bandwidth // 1000),
+        'sample_rate': variant.sample_rate or None,
+        'bit_depth': variant.bit_depth or None,
+        'resolution': variant.resolution or None,
+        'uri': variant.uri,
+    }
+    if index is not None:
+        payload = {'index': index, **payload}
+    if selected is not None:
+        payload['selected'] = selected
+    return payload
+
+
+def _plan_single_output_path(
+    out: str | None,
+    adam_id: str,
+    kind: str,
+    *,
+    track: CatalogTrack | None = None,
+    name_template: str | None = None,
+) -> Path:
+    """Compute single-track output path without creating directories on disk."""
+    if out is None:
+        if name_template is not None:
+            return Path(_track_filename(adam_id, kind, track=track, name_template=name_template))
+        return Path('out.mp4')
+    raw = str(out)
+    path = Path(raw).expanduser()
+    if _is_directory_output(out):
+        return path / _track_filename(adam_id, kind, track=track, name_template=name_template)
+    return path
+
+
+def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tuple[str, m3u8_mod.MasterPlaylist, CatalogTrack | None]:
+    """Resolve master playlist and variants for a track without fetching media segments."""
+    normalized_source = ctx['normalized_source']
+    store_profile = ctx['store_profile']
+    traced_http = ctx['traced_http']
+    client = ctx['client']
+
+    while True:
+        session = ctx['session']
+        if normalized_source == 'subplayback':
+            cdn_headers = {'User-Agent': session.user_agent or runtime.user_agent}
+            cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
+            cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
+            if cookie_hdr:
+                cdn_headers['Cookie'] = cookie_hdr
+            try:
+                doc = dispatch_document(client, session, store_profile, adam_id)
+            except (PlaylistError, FpsError) as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None and runtime._handle_session_expired(ctx, failure_info, source_error=exc):
+                    continue
+                raise
+            try:
+                master_url = dispatch_playlist_url(doc)
+            except PlaylistError as error:
+                failure_info = classify_session_failure(doc=doc)
+                if failure_info is not None and runtime._handle_session_expired(ctx, failure_info, source_error=error):
+                    continue
+                hint = service_error_hint(doc.get('errorCode'), doc.get('failureType'), doc.get('status'))
+                if hint:
+                    raise PlaylistError(f'{error.args[0]} — {hint}', **error.detail) from error
+                raise
+            dispatch_meta = extract_dispatch_metadata(doc, adam_id)
+        else:
+            cdn_headers = {}
+            try:
+                developer_token = ctx.get('developer_token') or request_developer_token(
+                    client, session, _LoggingHttpProxy(runtime.http),
+                )
+                ctx['developer_token'] = developer_token
+                media_token = request_media_user_token(client, session, developer_token, runtime.clock.now())
+                ctx['media_user_token'] = media_token
+                master_url = request_master_playlist(
+                    traced_http, developer_token, media_token, adam_id, runtime.user_agent,
+                )
+            except (FpsError, PlaylistError) as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None and runtime._handle_session_expired(ctx, failure_info, source_error=exc):
+                    continue
+                raise
+            dispatch_meta = None
+
+        response = traced_http(master_url, b'', dict(cdn_headers), 'GET')
+        if response.status != 200:
+            raise PlaylistError('master playlist HTTP %d' % response.status)
+        master = m3u8_mod.parse_master(response.text())
+        return master_url, master, dispatch_meta
+
+
+def _run_inspect(
+    args,
+    runtime: Runtime,
+    *,
+    urls: list[str],
+    batch_mode: bool,
+    store_state: str,
+    kwargs: dict,
+    list_variants: bool,
+) -> int:
+    """Execute `hiro run --dry-run` or `--list-variants` without media segment or key downloads."""
+    quality = validate_quality(args.quality)
+    tracks_spec = kwargs.get('tracks')
+    if tracks_spec is not None:
+        parse_track_selection(tracks_spec)
+    name_template = kwargs.get('name_template')
+    if name_template is not None:
+        validate_name_template(name_template)
+    effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
+
+    url_list = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
+    if not url_list:
+        raise ConfigError('provide at least one URL or --batch-file <path>')
+
+    ctx = runtime._prepare_run_context(
+        store_state=store_state,
+        source=kwargs.get('source', 'subplayback'),
+        session_path=kwargs.get('session_path'),
+        cert_path=kwargs.get('cert_path'),
+        relogin=bool(kwargs.get('relogin', False)),
+        email=kwargs.get('email'),
+        password_file=kwargs.get('password_file'),
+        password_provider=kwargs.get('password_provider'),
+        two_factor=kwargs.get('two_factor'),
+        verification=kwargs.get('verification'),
+        use_pet=kwargs.get('use_pet'),
+        login_platform=kwargs.get('login_platform'),
+        skip_precheck=bool(kwargs.get('skip_precheck', False)),
+    )
+    runtime._run_subscription_precheck(ctx)
+
+    failed: list[dict] = []
+    collections: list[dict] = []
+    queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
+    is_collection_or_batch = batch_mode
+
+    if not batch_mode:
+        link = parse_link(url_list[0])
+        if link.kind == 'artist':
+            raise LinkError(
+                'artist links are not directly downloadable; provide an album, playlist, or song link',
+                kind=link.kind,
+                id=link.resource_id,
+            )
+        if _is_collection_link(link):
+            is_collection_or_batch = True
+            collection = runtime._resolve_catalog(ctx, link)
+            selected = select_tracks(collection.tracks, tracks_spec)
+            collections.append({**collection.to_dict(), 'selected_tracks': len(selected)})
+            for track in selected:
+                track_link = StoreLink(
+                    kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                    resource_id=track.adam_id,
+                    storefront=collection.storefront,
+                    url=link.url,
+                    track_id=track.adam_id,
+                )
+                queue.append((track_link, track.adam_id, track, track.kind))
+        else:
+            adam_id = link.track_id or link.resource_id
+            if tracks_spec is not None:
+                select_tracks([adam_id], tracks_spec)
+            single_meta = runtime._resolve_song_meta(ctx, link, adam_id)
+            queue.append((link, adam_id, single_meta, link.kind))
+    else:
+        for raw_url in url_list:
+            try:
+                link = parse_link(raw_url)
+            except Exception as exc:
+                _log.error('batch input invalid (%s): %s', sanitize_url(raw_url), exc)
+                failed.append({
+                    'url': raw_url,
+                    'adam_id': None,
+                    'title': '',
+                    'error_type': type(exc).__name__,
+                    'error': str(exc),
+                })
+                continue
+            if link.kind == 'artist':
+                err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
+                _log.error('batch input unsupported (%s): %s', link.resource_id, err_msg)
+                failed.append({
+                    'url': link.url,
+                    'adam_id': link.resource_id,
+                    'title': '',
+                    'error_type': 'LinkError',
+                    'error': err_msg,
+                })
+                continue
+            if _is_collection_link(link):
+                try:
+                    collection = runtime._resolve_catalog(ctx, link)
+                    selected = select_tracks(collection.tracks, tracks_spec)
+                except Exception as exc:
+                    _log.error('catalog resolution failed (%s %s): %s', link.kind, link.resource_id, exc)
+                    failed.append({
+                        'url': link.url,
+                        'adam_id': link.resource_id,
+                        'title': '',
+                        'error_type': type(exc).__name__,
+                        'error': str(exc),
+                    })
+                    continue
+                collections.append({**collection.to_dict(), 'selected_tracks': len(selected)})
+                for track in selected:
+                    track_link = StoreLink(
+                        kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                        resource_id=track.adam_id,
+                        storefront=collection.storefront,
+                        url=link.url,
+                        track_id=track.adam_id,
+                    )
+                    queue.append((track_link, track.adam_id, track, track.kind))
+            else:
+                adam_id = link.track_id or link.resource_id
+                single_meta = runtime._resolve_song_meta(ctx, link, adam_id)
+                queue.append((link, adam_id, single_meta, link.kind))
+
+    out_dir: Path | None = None
+    if not list_variants and is_collection_or_batch:
+        out_dir = Path('out') if args.out is None else Path(args.out).expanduser()
+        if out_dir.exists() and not out_dir.is_dir():
+            raise ConfigError(
+                'output path for album/playlist/batch download must be a directory',
+                path=str(out_dir),
+            )
+
+    entries: list[dict] = []
+    used_names: set[str] = set()
+    for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
+        try:
+            master_url, master, dispatch_meta = _resolve_master_for_track(runtime, ctx, adam_id)
+            merged = _merge_catalog_tracks(track_meta, dispatch_meta)
+            title = merged.title if merged is not None else ''
+            artist = merged.artist if merged is not None else ''
+            album = merged.album if merged is not None else ''
+            if list_variants:
+                chosen = master.by_quality(quality)
+                serialized = [
+                    _serialize_variant(
+                        variant,
+                        index=v_idx,
+                        selected=(chosen is not None and variant == chosen),
+                    )
+                    for v_idx, variant in enumerate(master.variants, 1)
+                ]
+                _log.info(
+                    'variants: %d/%d id=%s%s (%d variants)',
+                    pos,
+                    len(queue),
+                    adam_id,
+                    f' title={title!r}' if title else '',
+                    len(serialized),
+                )
+                for item in serialized:
+                    marker = ' *' if item.get('selected') else ''
+                    _log.info(
+                        '  [%d] %s | %s | %d kbps%s',
+                        item['index'],
+                        item['quality_tier'],
+                        item['audio'] or item['codecs'],
+                        item['bitrate_kbps'],
+                        marker,
+                    )
+                entries.append({
+                    'index': pos,
+                    'url': track_link.url,
+                    'adam_id': adam_id,
+                    'kind': kind,
+                    'title': title,
+                    'artist': artist,
+                    'album': album,
+                    'master_url': master_url,
+                    'selected_quality': quality,
+                    'variants': serialized,
+                })
+            else:
+                selected_variant = master.by_quality(quality)
+                if selected_variant is None:
+                    raise PlaylistError('no variant matches the requested quality', quality=quality)
+                if is_collection_or_batch:
+                    naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                    assert out_dir is not None
+                    target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
+                else:
+                    out_is_dir = _is_directory_output(args.out)
+                    target = _plan_single_output_path(
+                        args.out,
+                        adam_id,
+                        track_link.kind,
+                        track=merged,
+                        name_template=effective_template if (out_is_dir or name_template is not None) else None,
+                    )
+                _log.info(
+                    'dry-run: %d/%d id=%s%s quality=%s (%s, %d kbps) -> %s',
+                    pos,
+                    len(queue),
+                    adam_id,
+                    f' title={title!r}' if title else '',
+                    quality,
+                    selected_variant.audio or selected_variant.codecs,
+                    int(selected_variant.bandwidth // 1000),
+                    target,
+                )
+                entries.append({
+                    'index': pos,
+                    'url': track_link.url,
+                    'adam_id': adam_id,
+                    'kind': kind,
+                    'title': title,
+                    'artist': artist,
+                    'album': album,
+                    'track_number': merged.track_number if merged is not None else None,
+                    'disc_number': merged.disc_number if merged is not None else None,
+                    'duration_ms': merged.duration_ms if merged is not None else None,
+                    'output': str(target),
+                    'quality': quality,
+                    'selected_variant': _serialize_variant(selected_variant),
+                })
+        except Exception as exc:
+            if not is_collection_or_batch:
+                raise
+            _log.error('track %d/%d inspect failed (id=%s): %s', pos, len(queue), adam_id, exc)
+            failed.append({
+                'index': pos,
+                'url': track_link.url,
+                'adam_id': adam_id,
+                'title': track_meta.title if track_meta is not None else '',
+                'error_type': type(exc).__name__,
+                'error': str(exc),
+            })
+
+    if list_variants:
+        summary = {
+            'mode': 'list-variants',
+            'source': ctx['normalized_source'],
+            'inputs': url_list,
+            'collections': collections,
+            'requested_quality': quality,
+            'total': len(queue) + len([f for f in failed if 'index' not in f]),
+            'failed_count': len(failed),
+            'tracks': entries,
+            'failed': failed,
+            'precheck': ctx.get('precheck'),
+            'control_requests': ctx['control_requests'],
+            'media_request_count': ctx['stats']['media_request_count'],
+        }
+    else:
+        summary = {
+            'mode': 'dry-run',
+            'dry_run': True,
+            'source': ctx['normalized_source'],
+            'inputs': url_list,
+            'collections': collections,
+            'quality': quality,
+            'name_template': effective_template,
+            'output_dir': str(out_dir) if out_dir is not None else None,
+            'total': len(entries) + len(failed),
+            'planned_count': len(entries),
+            'failed_count': len(failed),
+            'tracks': entries,
+            'failed': failed,
+            'precheck': ctx.get('precheck'),
+            'control_requests': ctx['control_requests'],
+            'media_request_count': ctx['stats']['media_request_count'],
+        }
+    _print_json(summary)
+    return 1 if failed else 0
+
+
 def _run(args) -> int:
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
     urls = list(getattr(args, 'urls', ()) or ())
@@ -226,6 +657,18 @@ def _run(args) -> int:
             kwargs['login_platform'] = args.platform
     if getattr(args, 'skip_precheck', False):
         kwargs['skip_precheck'] = True
+    if getattr(args, 'lease', False):
+        kwargs['lease'] = True
+    if getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False):
+        return _run_inspect(
+            args,
+            runtime,
+            urls=urls,
+            batch_mode=bool(batch_file or len(urls) > 1),
+            store_state=store_state,
+            kwargs=kwargs,
+            list_variants=bool(getattr(args, 'list_variants', False)),
+        )
     if batch_file or len(urls) > 1:
         summary = runtime.run_batch(urls, args.quality, args.out, **kwargs)
     else:
@@ -240,7 +683,7 @@ def _run(args) -> int:
             _log.info('FPS certificate loaded from cache: %s', cert_loc)
         elif cert_source == 'explicit':
             _log.info('FPS certificate loaded from --cert: %s', cert_loc)
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    _print_json(summary)
     if isinstance(summary, dict) and summary.get('mode') == 'batch' and int(summary.get('failed_count', 0)) > 0:
         return 1
     return 0
@@ -253,7 +696,7 @@ def _doctor(args) -> int:
         from .net import HttpClient
         http = HttpClient(timeout=timeout, proxy=args.proxy, cafile=args.cacert,
                           insecure=args.insecure, retries=retries)
-        print(json.dumps(probe_endpoints(http), indent=2, ensure_ascii=False))
+        _print_json(probe_endpoints(http))
         return 0
     from .doctor import build_doctor_report
     report = build_doctor_report(
@@ -261,7 +704,7 @@ def _doctor(args) -> int:
         cert_path=getattr(args, 'cert', None),
         selftest=bool(getattr(args, 'selftest', False)),
     )
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    _print_json(report)
     return 0
 
 
@@ -272,7 +715,7 @@ def _session_show(args) -> int:
         state=getattr(args, "state", str(DEFAULT_STATE)),
     )
     summary = summarize_session_file(target)
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    _print_json(summary)
     return 0
 
 
@@ -293,7 +736,7 @@ def _session_check(args) -> int:
         timeout=timeout,
         retries=retries,
     )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    _print_json(result)
     if not result.get("valid", False):
         _log.error(
             "session check failed (%s): %s",
@@ -321,20 +764,34 @@ def _add_logging_arguments(parser: argparse.ArgumentParser, *, suppress_default:
     )
 
 
+def _add_config_argument(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    if "--config" in getattr(parser, "_option_string_actions", {}):
+        return
+    default = argparse.SUPPRESS if suppress_default else None
+    parser.add_argument(
+        "--config",
+        dest="config_file",
+        default=default,
+        help="Path to TOML configuration file (default: ./hiro.toml if present).",
+    )
+
+
 def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for subparser in action.choices.values():
                 _add_logging_arguments(subparser, suppress_default=True)
+                _add_config_argument(subparser, suppress_default=True)
                 _attach_logging_to_subparsers(subparser)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hiro",
         description="Pure Python key acquisition and sample decryption toolkit.",
     )
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
+    _add_config_argument(parser, suppress_default=False)
     _add_logging_arguments(parser, suppress_default=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -436,7 +893,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--lyrics",
         dest="fetch_lyrics",
         action="store_true",
-        help="Fetch TTML lyrics via apiToken -> createAmpToken (cached in session.json) and embed ©lyr (default).",
+        help="Fetch TTML lyrics via apiToken -> createAmpToken (cached in session.json) and embed the lyr tag (default).",
     )
     lyrics_group.add_argument(
         "--no-lyrics",
@@ -505,6 +962,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-precheck",
         action="store_true",
         help="Skip the lightweight subscription precheck before playback dispatch.",
+    )
+    run.add_argument(
+        "--lease",
+        action="store_true",
+        help="Manage a subscription playback lease (start -> auto-renew -> local stop) during subplayback runs.",
+    )
+    inspect_group = run.add_mutually_exclusive_group()
+    inspect_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve links, catalog, and variant selection without downloading media or writing files.",
+    )
+    inspect_group.add_argument(
+        "--list-variants",
+        action="store_true",
+        help="List available stream variants (bitrate/codecs) for each target track and exit.",
     )
     run.set_defaults(func=_run)
 
@@ -586,16 +1059,38 @@ def build_parser() -> argparse.ArgumentParser:
             help="Max automatic retries for idempotent GET/HEAD connection/read-timeout errors (default: 2).",
         )
     _attach_logging_to_subparsers(parser)
+    if config is not None:
+        apply_config_to_parser(parser, config)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    try:
+        config_path = extract_config_flag(argv)
+        config = load_config(config_path)
+    except HiroError as error:
+        setup_logging(verbose=False, quiet=False)
+        _log.error("%s", error)
+        return 2
+    parser = build_parser(config=config)
     args = parser.parse_args(argv)
+    if not config.is_empty:
+        cmd_path = (args.command,)
+        sub_cmd = getattr(args, f"{args.command}_command", None)
+        if isinstance(sub_cmd, str) and sub_cmd:
+            cmd_path = (args.command, sub_cmd)
+        cmd_values = config.values_for(cmd_path)
+        raw_tokens = list(sys.argv[1:] if argv is None else argv)
+        if "-v" not in raw_tokens and "--verbose" not in raw_tokens and "verbose" in cmd_values:
+            args.verbose = bool(cmd_values["verbose"])
+        if "-q" not in raw_tokens and "--quiet" not in raw_tokens and "quiet" in cmd_values:
+            args.quiet = bool(cmd_values["quiet"])
     setup_logging(
         verbose=bool(getattr(args, 'verbose', False)),
         quiet=bool(getattr(args, 'quiet', False)),
     )
+    if config.path is not None:
+        _log.debug("loaded config: %s", config.path)
     try:
         return args.func(args)
     except SystemExit as exc:

@@ -1,7 +1,11 @@
+"""Structured exception hierarchy and user-facing error hints for Hiro."""
+
 from __future__ import annotations
 
 
 class HiroError(Exception):
+    """Base exception raised across Hiro pipeline stages with optional structured context."""
+
     stage = 'unknown'
 
     def __init__(self, message: str, **detail: object) -> None:
@@ -17,46 +21,68 @@ class HiroError(Exception):
 
 
 class ConfigError(HiroError):
+    """Raised when configuration, CLI arguments, or input state are invalid."""
+
     stage = 'config'
 
 
 class IdentityError(HiroError):
+    """Raised when account authentication, provisioning, or device identity fails."""
+
     stage = 'identity'
 
 
 class LinkError(HiroError):
+    """Raised when input URL parsing, storefront lookup, or catalog resolution fails."""
+
     stage = 'link'
 
 
 class NetError(HiroError):
+    """Raised on HTTP transport, TLS, timeout, or upstream response failures."""
+
     stage = 'net'
 
 
 class ClockError(HiroError):
+    """Raised when trusted server clock synchronization is required but unavailable."""
+
     stage = 'clock'
 
 
 class SpcError(HiroError):
+    """Raised when FairPlay SPC construction, validation, or parsing fails."""
+
     stage = 'spc'
 
 
 class FpsError(HiroError):
+    """Raised when FairPlay certificate or FPS key-session setup fails."""
+
     stage = 'fps'
 
 
 class CkcError(HiroError):
+    """Raised when FairPlay CKC acquisition or key extraction fails."""
+
     stage = 'ckc'
 
 
 class PlaylistError(HiroError):
+    """Raised when HLS master or media playlist parsing or selection fails."""
+
     stage = 'playlist'
 
 
 class MediaError(HiroError):
+    """Raised when MP4 container parsing, sample decryption, or muxing fails."""
+
     stage = 'media'
 
 
 class UnsupportedPath(HiroError):
+    """Raised when encountering an explicitly unsupported media or protocol variant."""
+
     # A deliberately unimplemented branch. Never a silent fallback.
     stage = 'unsupported'
 

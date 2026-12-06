@@ -168,11 +168,18 @@ bypass this check. After decryption and remuxing, Hiro inspects the written MP4/
 sample rate, and size against dispatch/catalog/playlist metadata and logs warnings on mismatches
 without deleting the file.
 
+**Subscription lease lifecycle (Python API & batch runs):** `hiro.subplayback` provides
+`lease_start` (`sync_type=308` JSON `lease-start`), `lease_renew` (`lease-renew`, with optional
+`salableAdamId`), and `lease_stop` (idempotent local lease/keybag cleanup, matching the protocol
+where `subPlaybackDispatch` has no remote `lease-stop` HTTP action). `Runtime.run(..., lease=True)`
+and `Runtime.run_batch(..., lease=True)` manage `start -> track loop (auto-renew near expiry) -> finally stop`
+deterministically even on mid-batch errors.
+
 ## CLI reference
 
 | Command | Purpose |
 |---|---|
-| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), exchange & cache `Media-User-Token` (`--lyrics`/`--no-lyrics`) to embed TTML `©lyr`, write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
+| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), preview execution without downloading (`--dry-run`) or inspect available stream variants (`--list-variants`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), exchange & cache `Media-User-Token` (`--lyrics`/`--no-lyrics`) to embed TTML `©lyr`, write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
 | `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
 | `hiro device <subcmd>` | Manage local device directories (`new`, `import`, `list`, `show`, `verify`, `export`, `remove`) and remote account device slots (`slots`, `unbind --remote`; supports `--email`/`--password-file` fresh auth, `--dry-run`, and `--yes` to resolve error `3058`). |
 | `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
@@ -190,6 +197,30 @@ Global logging flags supported by all commands (emitted to `stderr`, keeping `st
 pure JSON): default shows concise single-line stage progress (`INFO`), `-v`/`--verbose`
 enables `DEBUG` with sanitized per-request HTTP summaries, and `-q`/`--quiet` suppresses
 progress output (errors only).
+
+### Global configuration (`hiro.toml`)
+
+Hiro automatically reads `./hiro.toml` from the current working directory when present, or an
+explicit TOML file via `--config <path>` (supported globally and on subcommands other than `spc`,
+where `--config` remains the hex device config ID; pass `--config <file>` before `spc`).
+Explicit CLI options always take precedence over values in `hiro.toml`.
+
+```toml
+# Optional global defaults (top-level or under [defaults] / [network])
+state = "state"
+store-state = "state/store"
+quality = "alac"
+concurrency = 4
+proxy = "http://127.0.0.1:7890"
+cacert = "certs/ca.pem"
+timeout = 30.0
+retries = 2
+
+# Optional per-command overrides ([run], [login], [doctor], [session], [device])
+[run]
+lyrics = true
+name-template = "{track:02d} - {title}"
+```
 
 Run `hiro <command> --help` for full option details.
 

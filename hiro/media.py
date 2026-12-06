@@ -1,3 +1,5 @@
+"""ISO BMFF box parsing, ``cbcs`` sample decryption, protection stripping, and M4A metadata muxing."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,20 +16,24 @@ CONTAINERS = {
 
 @dataclass(frozen=True)
 class Box:
+    """Byte-range descriptor for a parsed ISO BMFF box."""
     type: str
     start: int
     size: int
 
     @property
     def payload_start(self) -> int:
+        """Return the byte offset immediately following the 8-byte box header."""
         return self.start + 8
 
     @property
     def end(self) -> int:
+        """Return the exclusive end byte offset of this box."""
         return self.start + self.size
 
 
 def iter_boxes(data: bytes, start: int = 0, end: int | None = None):
+    """Yield consecutive :class:`Box` headers in ``data[start:end]``."""
     end = len(data) if end is None else end
     offset = start
     while offset + 8 <= end:
@@ -48,6 +54,7 @@ def iter_boxes(data: bytes, start: int = 0, end: int | None = None):
 
 
 def find_path(data: bytes, path: list) -> list:
+    """Return ``(payload_start, end)`` spans for all boxes matching a nested ``path``."""
     current = [(0, len(data))]
     for name in path:
         found = []
@@ -107,7 +114,7 @@ def _decode_tenc_payload(payload: bytes) -> dict:
 
 
 def parse_tenc_entries(data: bytes) -> dict:
-    # Returns 1-based sample_description_index -> tenc dict for protected entries.
+    """Return a 1-based ``sample_description_index -> tenc`` mapping for protected entries."""
     entries = find_path(data, ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd'])
     if not entries:
         raise MediaError('no stsd found')
@@ -130,6 +137,7 @@ def parse_tenc_entries(data: bytes) -> dict:
 
 
 def parse_tenc(data: bytes) -> dict:
+    """Return the first track encryption (``tenc``) box under ``moov/.../stsd``."""
     # moov/trak/mdia/minf/stbl/stsd/<entry>/sinf/schi/tenc
     found = parse_tenc_entries(data)
     if not found:
@@ -138,6 +146,7 @@ def parse_tenc(data: bytes) -> dict:
 
 
 def decrypt_subsamples(sample: bytes, iv: bytes, key: bytes, subsamples, crypt_blocks: int = 0, skip_blocks: int = 0) -> bytes:
+    """Decrypt one media sample using ISO/IEC 23001-7 ``cbcs`` subsample and pattern rules."""
     # ISO/IEC 23001-7 cbcs: each subsample protected range uses a continuous
     # AES-128-CBC chain starting from the sample IV.
     if len(iv) not in (8, 16):
@@ -201,6 +210,7 @@ def _parse_tfhd(moof: bytes, tfhd: Box) -> tuple:
 
 
 def decrypt_fragment(moof: bytes, mdat: bytes, *, key: bytes, tenc: dict, iv: bytes | None = None) -> bytes:
+    """Decrypt all samples in an ``mdat`` payload using ``moof`` metadata and ``tenc`` settings."""
     # Minimal fragmented-MP4 path: trun sample sizes drive the offsets and senc
     # carries per-sample IVs and/or subsample tables. tenc may be a single tenc
     # dict or a 1-based sample_description_index mapping from parse_tenc_entries.
@@ -307,6 +317,7 @@ CONTAINERS = CONTAINERS | {'stsd'}
 
 
 def strip_protection(init: bytes) -> bytes:
+    """Rewrite encrypted sample entries and ``sinf`` boxes in an init segment to clear equivalents."""
     # A decrypted track must stop advertising encryption: a demuxer that still sees
     # enca/encv plus sinf treats the plaintext samples as ciphertext. Box types are
     # four bytes wide, so they are renamed in place and every offset stays valid.
@@ -385,6 +396,7 @@ class TrackMetadata:
     artwork_mime: str = ''
 
     def is_empty(self) -> bool:
+        """Return ``True`` if no metadata tags or cover artwork are populated."""
         return not any((
             self.title,
             self.artist,

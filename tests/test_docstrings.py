@@ -1,0 +1,125 @@
+"""Docstring coverage measurement helper and regression checks for Hiro public APIs."""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+import tomllib
+import unittest
+from dataclasses import dataclass
+
+from tests.helpers import REPO
+
+COVERED_MODULES: tuple[str, ...] = (
+    "hiro/__init__.py",
+    "hiro/errors.py",
+    "hiro/log.py",
+    "hiro/doctor.py",
+    "hiro/spc.py",
+    "hiro/net.py",
+    "hiro/media.py",
+    "hiro/media_pipeline.py",
+    "hiro/session.py",
+)
+
+
+@dataclass(frozen=True)
+class DocstringStats:
+    """Aggregated AST docstring coverage counts for a set of Python modules."""
+
+    modules_documented: int
+    modules_total: int
+    classes_documented: int
+    classes_total: int
+    functions_documented: int
+    functions_total: int
+    missing: tuple[str, ...]
+
+    @property
+    def public_total(self) -> int:
+        """Total public classes and public functions/methods inspected."""
+        return self.classes_total + self.functions_total
+
+    @property
+    def public_documented(self) -> int:
+        """Total public classes and public functions/methods with docstrings."""
+        return self.classes_documented + self.functions_documented
+
+    @property
+    def public_coverage_pct(self) -> float:
+        """Percentage of public classes and functions/methods with docstrings."""
+        if self.public_total == 0:
+            return 100.0
+        return (self.public_documented / self.public_total) * 100.0
+
+
+def measure_docstring_coverage(paths: list[pathlib.Path] | tuple[pathlib.Path, ...]) -> DocstringStats:
+    """Measure module, public class, and public function/method docstring coverage via AST."""
+    mod_doc = mod_tot = cls_doc = cls_tot = fn_doc = fn_tot = 0
+    missing: list[str] = []
+
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        rel = path.relative_to(REPO).as_posix() if path.is_absolute() else path.as_posix()
+        mod_tot += 1
+        if ast.get_docstring(tree):
+            mod_doc += 1
+        else:
+            missing.append(f"{rel}:1 <module>")
+
+        def _visit(body: list[ast.stmt], prefix: str = "") -> None:
+            nonlocal cls_doc, cls_tot, fn_doc, fn_tot
+            for node in body:
+                if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                    cls_tot += 1
+                    if ast.get_docstring(node):
+                        cls_doc += 1
+                    else:
+                        missing.append(f"{rel}:{node.lineno} class {prefix}{node.name}")
+                    _visit(node.body, f"{prefix}{node.name}.")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    is_dunder = node.name.startswith("__") and node.name.endswith("__")
+                    if not node.name.startswith("_") and not is_dunder:
+                        fn_tot += 1
+                        if ast.get_docstring(node):
+                            fn_doc += 1
+                        else:
+                            missing.append(f"{rel}:{node.lineno} def {prefix}{node.name}")
+
+        _visit(tree.body)
+
+    return DocstringStats(
+        modules_documented=mod_doc,
+        modules_total=mod_tot,
+        classes_documented=cls_doc,
+        classes_total=cls_tot,
+        functions_documented=fn_doc,
+        functions_total=fn_tot,
+        missing=tuple(missing),
+    )
+
+
+class DocstringAndTypeConfigTests(unittest.TestCase):
+    """Verify docstring coverage on covered public modules and mypy starter configuration."""
+
+    def test_covered_modules_have_complete_public_docstrings(self) -> None:
+        paths = [REPO / rel for rel in COVERED_MODULES]
+        stats = measure_docstring_coverage(paths)
+        self.assertEqual(stats.modules_documented, stats.modules_total, stats.missing)
+        self.assertEqual(stats.missing, ())
+        self.assertEqual(stats.public_documented, stats.public_total)
+
+    def test_repo_coverage_measurement_runs_cleanly(self) -> None:
+        all_py = sorted((REPO / "hiro").rglob("*.py"))
+        stats = measure_docstring_coverage(all_py)
+        self.assertGreater(stats.modules_total, 0)
+        self.assertGreater(stats.public_total, 0)
+
+    def test_pyproject_configures_mypy_and_dev_extra(self) -> None:
+        data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+        dev_deps = data["project"]["optional-dependencies"]["dev"]
+        self.assertTrue(any(dep.startswith("mypy") for dep in dev_deps), dev_deps)
+        mypy_cfg = data["tool"]["mypy"]
+        self.assertFalse(mypy_cfg["check_untyped_defs"])
+        self.assertTrue(mypy_cfg["ignore_missing_imports"])
+        self.assertEqual(mypy_cfg["files"], ["hiro"])

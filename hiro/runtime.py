@@ -73,8 +73,13 @@ from .session import (
     write_run_session,
 )
 from .subplayback import (
+    DEFAULT_LEASE_RENEW_BUFFER_SECONDS,
+    LeaseState,
     content_key as dispatch_content_key,
     dispatch_document,
+    lease_renew,
+    lease_start,
+    lease_stop,
     playlist_url as dispatch_playlist_url,
 )
 from .tokens import scrape_developer_token
@@ -492,7 +497,8 @@ class Runtime:
                              two_factor=None, verification=None,
                              use_pet: bool | None = None,
                              login_platform: str | None = None,
-                             skip_precheck: bool = False) -> dict:
+                             skip_precheck: bool = False,
+                             lease: bool = False) -> dict:
         normalized_source = _normalize_run_source(source)
         store_profile = self._require_store_profile(store_state=store_state)
         control_requests: list[dict] = []
@@ -561,6 +567,10 @@ class Runtime:
             'relogged_in': False,
             'skip_precheck': bool(skip_precheck),
             'precheck': None,
+            'lease_enabled': bool(lease),
+            'lease_state': None,
+            'lease_summary': None,
+            'lease_renew_buffer': DEFAULT_LEASE_RENEW_BUFFER_SECONDS,
         }
 
         try:
@@ -643,6 +653,90 @@ class Runtime:
             else:
                 _log.debug('precheck: %s (source=%s)', summary['state'], summary['source'])
             return summary
+
+    def _start_lease(self, ctx: dict) -> LeaseState | None:
+        """Start a subscription playback lease when enabled for a subplayback run."""
+        if not ctx.get('lease_enabled'):
+            return None
+        if ctx.get('normalized_source') != 'subplayback':
+            _log.warning('lease: skipped (requires source=subplayback, got %s)', ctx.get('normalized_source'))
+            ctx['lease_summary'] = {
+                'enabled': True,
+                'skipped': True,
+                'active': False,
+                'reason': 'lease requires subplayback source',
+            }
+            return None
+        while True:
+            try:
+                state = lease_start(
+                    ctx['client'],
+                    ctx['session'],
+                    ctx['store_profile'],
+                    now=self.clock.now(),
+                )
+            except (PlaylistError, FpsError) as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None:
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                        continue
+                raise
+            ctx['lease_state'] = state
+            ctx['lease_summary'] = state.to_summary()
+            _log.info(
+                'lease: started (duration=%ds, offline_slot=%s)',
+                state.duration_seconds,
+                state.offline_slot_available,
+            )
+            return state
+
+    def _renew_lease_if_needed(self, ctx: dict, *, adam_id: str | int | None = None) -> LeaseState | None:
+        """Renew an active subscription lease when approaching expiration."""
+        state = ctx.get('lease_state')
+        if not isinstance(state, LeaseState) or not state.active:
+            return state
+        buf = ctx.get('lease_renew_buffer', DEFAULT_LEASE_RENEW_BUFFER_SECONDS)
+        if not state.needs_renew(self.clock.now(), buffer_seconds=buf):
+            return state
+        while True:
+            try:
+                state = lease_renew(
+                    ctx['client'],
+                    ctx['session'],
+                    ctx['store_profile'],
+                    state,
+                    adam_id=adam_id,
+                    now=self.clock.now(),
+                )
+            except (PlaylistError, FpsError) as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None:
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                        continue
+                raise
+            ctx['lease_state'] = state
+            ctx['lease_summary'] = state.to_summary()
+            _log.info(
+                'lease: renewed (#%d, duration=%ds)',
+                state.renew_count,
+                state.duration_seconds,
+            )
+            return state
+
+    def _stop_lease(self, ctx: dict) -> dict | None:
+        """Stop and clear any tracked subscription lease state on exit."""
+        state = ctx.get('lease_state')
+        if isinstance(state, LeaseState):
+            lease_stop(state, now=self.clock.now())
+            summary = state.to_summary()
+            ctx['lease_summary'] = summary
+            _log.info(
+                'lease: stopped (mode=%s, renews=%d)',
+                state.stop_mode,
+                state.renew_count,
+            )
+            return summary
+        return ctx.get('lease_summary')
 
     def _handle_session_expired(
         self,
@@ -1282,7 +1376,8 @@ class Runtime:
             password_file=None, password_provider=None,
             two_factor=None, verification=None,
             use_pet: bool | None = None, login_platform: str | None = None,
-            skip_precheck: bool = False) -> dict:
+            skip_precheck: bool = False,
+            lease: bool = False) -> dict:
         quality = validate_quality(quality)
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
@@ -1296,6 +1391,7 @@ class Runtime:
             two_factor=two_factor, verification=verification,
             use_pet=use_pet, login_platform=login_platform,
             skip_precheck=skip_precheck,
+            lease=lease,
         )
         self._run_subscription_precheck(ctx)
         if media_user_token:
@@ -1335,62 +1431,69 @@ class Runtime:
             succeeded: list[dict] = []
             failed: list[dict] = []
             used_names: set[str] = set()
-            for pos, track in enumerate(selected, 1):
-                target = _unique_batch_target(out_dir, track, effective_template, used_names)
-                _log.info(
-                    'track %d/%d: id=%s%s -> %s',
-                    pos,
-                    len(selected),
-                    track.adam_id,
-                    f' title={track.title!r}' if track.title else '',
-                    target,
-                )
-                track_link = StoreLink(
-                    kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
-                    resource_id=track.adam_id,
-                    storefront=collection.storefront,
-                    url=link.url,
-                    track_id=track.adam_id,
-                )
-                try:
-                    result = self._execute_single_track(
-                        ctx, link=track_link, adam_id=track.adam_id,
-                        quality=quality, target=target, spck=spck, seed=seed,
-                        overwrite=overwrite, track_meta=track,
-                        embed_metadata=embed_metadata, embed_artwork=embed_artwork,
-                        artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
-                        faststart=faststart,
-                        concurrency=concurrency,
-                    )
-                    succeeded.append({
-                        'index': pos,
-                        'adam_id': track.adam_id,
-                        'title': track.title,
-                        'output': result['output'],
-                        'bytes': result['bytes'],
-                        'variant': result['variant'],
-                        'key_uri': result['key_uri'],
-                        'metadata_applied': result['metadata_applied'],
-                        'artwork_embedded': result['artwork_embedded'],
-                        'lyrics_status': result['lyrics_status'],
-                        'faststart': result['faststart'],
-                    })
-                except Exception as exc:
-                    _log.error(
-                        'track %d/%d failed (id=%s): %s',
+            lease_summary = None
+            try:
+                if selected:
+                    self._start_lease(ctx)
+                for pos, track in enumerate(selected, 1):
+                    self._renew_lease_if_needed(ctx)
+                    target = _unique_batch_target(out_dir, track, effective_template, used_names)
+                    _log.info(
+                        'track %d/%d: id=%s%s -> %s',
                         pos,
                         len(selected),
                         track.adam_id,
-                        exc,
+                        f' title={track.title!r}' if track.title else '',
+                        target,
                     )
-                    failed.append({
-                        'index': pos,
-                        'adam_id': track.adam_id,
-                        'title': track.title,
-                        'output': str(target),
-                        'error_type': type(exc).__name__,
-                        'error': str(exc),
-                    })
+                    track_link = StoreLink(
+                        kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                        resource_id=track.adam_id,
+                        storefront=collection.storefront,
+                        url=link.url,
+                        track_id=track.adam_id,
+                    )
+                    try:
+                        result = self._execute_single_track(
+                            ctx, link=track_link, adam_id=track.adam_id,
+                            quality=quality, target=target, spck=spck, seed=seed,
+                            overwrite=overwrite, track_meta=track,
+                            embed_metadata=embed_metadata, embed_artwork=embed_artwork,
+                            artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                            faststart=faststart,
+                            concurrency=concurrency,
+                        )
+                        succeeded.append({
+                            'index': pos,
+                            'adam_id': track.adam_id,
+                            'title': track.title,
+                            'output': result['output'],
+                            'bytes': result['bytes'],
+                            'variant': result['variant'],
+                            'key_uri': result['key_uri'],
+                            'metadata_applied': result['metadata_applied'],
+                            'artwork_embedded': result['artwork_embedded'],
+                            'lyrics_status': result['lyrics_status'],
+                            'faststart': result['faststart'],
+                        })
+                    except Exception as exc:
+                        _log.error(
+                            'track %d/%d failed (id=%s): %s',
+                            pos,
+                            len(selected),
+                            track.adam_id,
+                            exc,
+                        )
+                        failed.append({
+                            'index': pos,
+                            'adam_id': track.adam_id,
+                            'title': track.title,
+                            'output': str(target),
+                            'error_type': type(exc).__name__,
+                            'error': str(exc),
+                        })
+            finally:
+                lease_summary = self._stop_lease(ctx)
             _log.info(
                 'batch done: %d/%d succeeded, %d failed (dir=%s)',
                 len(succeeded),
@@ -1417,6 +1520,7 @@ class Runtime:
                 'concurrency': concurrency,
                 'relogged_in': bool(ctx.get('relogged_in', False)),
                 'precheck': ctx.get('precheck'),
+                'lease': lease_summary,
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
@@ -1441,15 +1545,23 @@ class Runtime:
             track=single_meta,
             name_template=effective_template if (out_is_dir or name_template is not None) else None,
         )
-        return self._execute_single_track(
-            ctx, link=link, adam_id=adam_id, quality=quality,
-            target=target, spck=spck, seed=seed, overwrite=overwrite,
-            track_meta=single_meta,
-            embed_metadata=embed_metadata, embed_artwork=embed_artwork,
-            artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
-            faststart=faststart,
-            concurrency=concurrency,
-        )
+        lease_summary = None
+        try:
+            self._start_lease(ctx)
+            result = self._execute_single_track(
+                ctx, link=link, adam_id=adam_id, quality=quality,
+                target=target, spck=spck, seed=seed, overwrite=overwrite,
+                track_meta=single_meta,
+                embed_metadata=embed_metadata, embed_artwork=embed_artwork,
+                artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                faststart=faststart,
+                concurrency=concurrency,
+            )
+        finally:
+            lease_summary = self._stop_lease(ctx)
+        if isinstance(result, dict):
+            result['lease'] = lease_summary
+        return result
 
     def run_batch(self, urls: list[str] | tuple[str, ...], quality: str = 'alac',
                   out: str | None = None, *, spck: bytes | None = None,
@@ -1466,7 +1578,8 @@ class Runtime:
                   password_file=None, password_provider=None,
                   two_factor=None, verification=None,
                   use_pet: bool | None = None, login_platform: str | None = None,
-                  skip_precheck: bool = False) -> dict:
+                  skip_precheck: bool = False,
+                  lease: bool = False) -> dict:
         quality = validate_quality(quality)
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
@@ -1486,6 +1599,7 @@ class Runtime:
             two_factor=two_factor, verification=verification,
             use_pet=use_pet, login_platform=login_platform,
             skip_precheck=skip_precheck,
+            lease=lease,
         )
         self._run_subscription_precheck(ctx)
         if media_user_token:
@@ -1565,53 +1679,60 @@ class Runtime:
 
         total_items = len(queue) + len(failed)
         used_names: set[str] = set()
-        for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
-            title = track_meta.title if track_meta is not None else ''
-            naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
-            target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
-            _log.info(
-                'track %d/%d: id=%s%s -> %s',
-                pos,
-                len(queue),
-                adam_id,
-                f' title={title!r}' if title else '',
-                target,
-            )
-            try:
-                result = self._execute_single_track(
-                    ctx, link=track_link, adam_id=adam_id,
-                    quality=quality, target=target, spck=spck, seed=seed,
-                    overwrite=overwrite, track_meta=track_meta,
-                    embed_metadata=embed_metadata, embed_artwork=embed_artwork,
-                    artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
-                    faststart=faststart,
-                    concurrency=concurrency,
+        lease_summary = None
+        try:
+            if queue:
+                self._start_lease(ctx)
+            for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
+                self._renew_lease_if_needed(ctx)
+                title = track_meta.title if track_meta is not None else ''
+                naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
+                _log.info(
+                    'track %d/%d: id=%s%s -> %s',
+                    pos,
+                    len(queue),
+                    adam_id,
+                    f' title={title!r}' if title else '',
+                    target,
                 )
-                succeeded.append({
-                    'index': pos,
-                    'url': track_link.url,
-                    'adam_id': adam_id,
-                    'title': title,
-                    'output': result['output'],
-                    'bytes': result['bytes'],
-                    'variant': result['variant'],
-                    'key_uri': result['key_uri'],
-                    'metadata_applied': result['metadata_applied'],
-                    'artwork_embedded': result['artwork_embedded'],
-                    'lyrics_status': result['lyrics_status'],
-                    'faststart': result['faststart'],
-                })
-            except Exception as exc:
-                _log.error('track %d/%d failed (id=%s): %s', pos, len(queue), adam_id, exc)
-                failed.append({
-                    'index': pos,
-                    'url': track_link.url,
-                    'adam_id': adam_id,
-                    'title': title,
-                    'output': str(target),
-                    'error_type': type(exc).__name__,
-                    'error': str(exc),
-                })
+                try:
+                    result = self._execute_single_track(
+                        ctx, link=track_link, adam_id=adam_id,
+                        quality=quality, target=target, spck=spck, seed=seed,
+                        overwrite=overwrite, track_meta=track_meta,
+                        embed_metadata=embed_metadata, embed_artwork=embed_artwork,
+                        artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                        faststart=faststart,
+                        concurrency=concurrency,
+                    )
+                    succeeded.append({
+                        'index': pos,
+                        'url': track_link.url,
+                        'adam_id': adam_id,
+                        'title': title,
+                        'output': result['output'],
+                        'bytes': result['bytes'],
+                        'variant': result['variant'],
+                        'key_uri': result['key_uri'],
+                        'metadata_applied': result['metadata_applied'],
+                        'artwork_embedded': result['artwork_embedded'],
+                        'lyrics_status': result['lyrics_status'],
+                        'faststart': result['faststart'],
+                    })
+                except Exception as exc:
+                    _log.error('track %d/%d failed (id=%s): %s', pos, len(queue), adam_id, exc)
+                    failed.append({
+                        'index': pos,
+                        'url': track_link.url,
+                        'adam_id': adam_id,
+                        'title': title,
+                        'output': str(target),
+                        'error_type': type(exc).__name__,
+                        'error': str(exc),
+                    })
+        finally:
+            lease_summary = self._stop_lease(ctx)
 
         _log.info(
             'batch done: %d/%d succeeded, %d failed (dir=%s)',
@@ -1636,6 +1757,7 @@ class Runtime:
             'concurrency': concurrency,
             'relogged_in': bool(ctx.get('relogged_in', False)),
             'precheck': ctx.get('precheck'),
+            'lease': lease_summary,
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
