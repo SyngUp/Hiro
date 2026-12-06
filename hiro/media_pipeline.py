@@ -173,7 +173,7 @@ def finalize_m4a_file(
     with target.open('rb') as src:
         src.seek(moov_start)
         new_moov = src.read(moov_size)
-    if has_meta:
+    if has_meta and metadata is not None:
         new_moov = upsert_moov_metadata(new_moov, metadata)
 
     if faststart:

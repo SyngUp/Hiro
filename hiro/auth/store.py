@@ -265,10 +265,11 @@ class StoreClient:
         if not isinstance(url, str) or not url.startswith('https://'):
             raise StoreError('bag has no usable authenticateAccount URL')
         is_android = (platform == 'android') or (platform is None and self.protocol == 'android_amp')
+        profile_guid = getattr(self.profile, 'guid', '')
         if guid is not None:
             effective_guid = guid
-        elif is_android and getattr(self.profile, 'guid', ''):
-            effective_guid = self.profile.guid
+        elif is_android and profile_guid:
+            effective_guid = profile_guid
         else:
             effective_guid = self.guid
         jar = CookieJar()
@@ -354,10 +355,11 @@ class StoreClient:
         if not isinstance(url, str) or not url.startswith('https://'):
             raise StoreError('bag has no usable authenticateAccount URL')
         is_android = platform == 'android'
+        profile_guid = getattr(self.profile, 'guid', '')
         if guid is not None:
             effective_guid = guid
-        elif is_android and getattr(self.profile, 'guid', ''):
-            effective_guid = self.profile.guid
+        elif is_android and profile_guid:
+            effective_guid = profile_guid
         else:
             effective_guid = self.guid
         if is_android:

@@ -20,6 +20,10 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/media.py",
     "hiro/media_pipeline.py",
     "hiro/session.py",
+    "hiro/device_admin.py",
+    "hiro/device_cli.py",
+    "hiro/sbsync.py",
+    "hiro/kbsync.py",
 )
 
 
@@ -114,6 +118,7 @@ class DocstringAndTypeConfigTests(unittest.TestCase):
         stats = measure_docstring_coverage(all_py)
         self.assertGreater(stats.modules_total, 0)
         self.assertGreater(stats.public_total, 0)
+        self.assertGreaterEqual(stats.public_coverage_pct, 39.0)
 
     def test_pyproject_configures_mypy_and_dev_extra(self) -> None:
         data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))

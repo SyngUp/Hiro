@@ -58,7 +58,7 @@ def expand_aes128_key(key: bytes):
             AES_SBOX[previous[15]],
             AES_SBOX[previous[12]],
         )
-        current = []
+        current: list[int] = []
         for index in range(16):
             word = transformed[index] if index < 4 else current[index - 4]
             current.append(previous[index] ^ word)

@@ -83,9 +83,11 @@ def probe(state_path: Path, candidates: Iterable[bytes]) -> list[ProbeResult]:
     results: list[ProbeResult] = []
 
     for candidate in candidates:
+        raw_candidate: bytes | None
         if isinstance(candidate, (bytes, bytearray)):
-            raw_candidate: bytes | None = bytes(candidate)
-            candidate_hex = raw_candidate.hex()
+            raw_bytes = bytes(candidate)
+            raw_candidate = raw_bytes
+            candidate_hex = raw_bytes.hex()
         else:
             raw_candidate = None
             candidate_hex = repr(candidate)

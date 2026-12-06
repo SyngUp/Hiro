@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import struct
 import types
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .errors import MediaError, PlaylistError
 from .log import get_logger
@@ -470,7 +470,7 @@ def _apply_uniform8(cols: Sequence[int], w: int) -> int:
     )
 
 
-def _apply_diag8(mats_by_shift: dict[int, Sequence[int]], w: int) -> int:
+def _apply_diag8(mats_by_shift: Mapping[int, Sequence[int]], w: int) -> int:
     return (
         (_mat8_apply(mats_by_shift[24], (w >> 24) & 255) << 24)
         | (_mat8_apply(mats_by_shift[16], (w >> 16) & 255) << 16)
@@ -1142,7 +1142,8 @@ def extract_classic_assets(document: dict) -> list[ClassicAsset]:
                 sinfs.append((int(s.get("id", 0)), bytes(payload)))
         if not sinfs:
             continue
-        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        raw_meta = item.get("metadata")
+        meta: dict[str, object] = raw_meta if isinstance(raw_meta, dict) else {}
         file_size = item.get("file-size")
         size_int = int(file_size) if isinstance(file_size, int) and not isinstance(file_size, bool) and file_size > 0 else None
         chunks = item.get("chunks") if isinstance(item.get("chunks"), dict) else None

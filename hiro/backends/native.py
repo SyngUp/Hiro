@@ -42,7 +42,8 @@ def _jsonable(value):
 def _parse_session(document: dict) -> StoreSessionInfo:
     # The session plist keeps the account block either at the top level or
     # under an account key; accept both so a schema tweak does not break us.
-    account = document.get('account') if isinstance(document.get('account'), dict) else document
+    raw_account = document.get('account')
+    account = raw_account if isinstance(raw_account, dict) else document
     dsid = str(account.get('dsPersonId', document.get('dsPersonId', '')))
     token = str(account.get('passwordToken', document.get('passwordToken', '')))
     storefront = str(document.get('storefront') or document.get('storeFront') or '')
@@ -134,7 +135,7 @@ class NativeBackend:
         guid = identity.get('guid', '')
         if not guid and username:
             guid = identity_from_username(username).guid
-        device = DeviceState(
+        state = DeviceState(
             state_dir=target,
             guid=str(guid),
             device_id=str(identity.get('device_id') or identity.get('deviceId') or ''),
@@ -142,9 +143,9 @@ class NativeBackend:
             profile_kind='store',
         )
         self._export_runtime_files(target, guid=str(guid),
-                                   device_id=device.device_id,
+                                   device_id=state.device_id,
                                    hardware_hash=str(hardware))
-        return device
+        return state
 
     def _export_runtime_files(self, target: Path, *, guid: str = '',
                               device_id: str = '', hardware_hash: str = '') -> None:

@@ -51,14 +51,17 @@ _ADI_FILE_RE = re.compile(r"^adi(?:-[0-9a-fA-F]{8})?\.pb$")
 
 
 def is_adi_state_filename(name: str) -> bool:
+    """Return whether *name* matches an ADI state filename (`adi.pb` or `adi-<hex>.pb`)."""
     return bool(_ADI_FILE_RE.match(name))
 
 
 def is_identity_root_filename(name: str) -> bool:
+    """Return whether *name* is a known device identity or ADI state filename."""
     return name in (DEVICE_FILE, IDENTITY_NAME, STORE_IDENTITY_FILE) or is_adi_state_filename(name)
 
 
 def classify_guid_shape(value: str | None) -> str:
+    """Classify a GUID or device identifier string by length and format."""
     if not value:
         return "absent"
     if len(value) == GUID_LEN and value.count(".") == 5:
@@ -224,6 +227,7 @@ def _authenticate_adi_via_port(
 
 
 def is_device_directory(path: Path) -> bool:
+    """Return whether *path* is an existing directory containing device identity or ADI state files."""
     if not path.is_dir():
         return False
     if (path / DEVICE_FILE).is_file() or (path / IDENTITY_NAME).is_file() or (path / STORE_IDENTITY_FILE).is_file():
@@ -232,6 +236,7 @@ def is_device_directory(path: Path) -> bool:
 
 
 def detect_directory_layout(directory: Path) -> str:
+    """Detect whether *directory* uses `hiro`, `reference`, `hybrid`, or `unknown` layout."""
     has_device = (directory / DEVICE_FILE).is_file()
     has_adi = bool(_find_adi_files(directory))
     has_ref_identity = False
@@ -956,6 +961,7 @@ class RemoteDeviceSlot:
 
     @property
     def removable(self) -> bool:
+        """Return whether this remote device slot is eligible for unlinking."""
         return not self.unlink_disabled
 
     def to_dict(
@@ -965,6 +971,7 @@ class RemoteDeviceSlot:
         full_guid: bool = False,
         is_current_device: bool = False,
     ) -> dict[str, Any]:
+        """Serialize the device slot metadata into a sanitized dictionary for display."""
         payload: dict[str, Any] = {}
         if index is not None:
             payload["index"] = index
@@ -1456,7 +1463,7 @@ def _open_remote_slot_context(
             clock=now_fn,
             bag_url=resolved_bag_url,
         )
-        loaded_bag = bag if isinstance(bag, dict) else store_client.load_bag()
+        loaded_bag: dict[str, Any] = bag if isinstance(bag, dict) else store_client.load_bag()
         sap_headers = {
             key: value
             for key, value in store_client.base_headers().items()
@@ -1506,7 +1513,7 @@ def _open_remote_slot_context(
             bag_url=resolved_bag_url,
         )
 
-    loaded_bag: dict[str, Any] = dict(bag) if isinstance(bag, dict) else {}
+    loaded_bag = dict(bag) if isinstance(bag, dict) else {}
     if use_sap:
         try:
             if not loaded_bag:

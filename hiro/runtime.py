@@ -11,6 +11,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol, cast
 from urllib.parse import urlparse
 
 from .backends import get_backend
@@ -147,7 +148,8 @@ def _extract_track_title(doc: dict | None) -> str:
         return ''
     items = doc.get('songList')
     item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else doc
-    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    raw_meta = item.get('metadata')
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
     for container in (meta, item, doc):
         for key in ('itemName', 'songName', 'name', 'title'):
             val = container.get(key)
@@ -199,11 +201,15 @@ class _LoggingHttpProxy:
     def __getattr__(self, name: str):
         return getattr(self._inner, name)
 
+class _ClockLike(Protocol):
+    def now(self) -> float: ...
+
+
 @dataclass
 class Runtime:
     state_dir: Path
     http: object
-    clock: object
+    clock: _ClockLike
     user_agent: str
     store_state_dir: Path | None = None
     backend_name: str = 'port'
@@ -864,7 +870,7 @@ class Runtime:
         saved_offset = getattr(clock, 'offset', None)
 
         def _get_dev_token() -> str:
-            return scrape_developer_token(_LoggingHttpProxy(self.http))
+            return scrape_developer_token(cast(HttpClient, _LoggingHttpProxy(self.http)))
 
         try:
             collection, token = resolve_catalog_tracks(
@@ -879,7 +885,7 @@ class Runtime:
                 ctx['developer_token'] = token
             return collection
         finally:
-            if saved_offset is not None and hasattr(clock, 'offset'):
+            if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
                 clock.offset = saved_offset
 
     def _resolve_song_meta(self, ctx: dict, link: StoreLink, adam_id: str) -> CatalogTrack | None:
@@ -889,7 +895,7 @@ class Runtime:
         saved_offset = getattr(clock, 'offset', None)
 
         def _get_dev_token() -> str:
-            return scrape_developer_token(_LoggingHttpProxy(self.http))
+            return scrape_developer_token(cast(HttpClient, _LoggingHttpProxy(self.http)))
 
         try:
             track, token = resolve_song_metadata(
@@ -906,7 +912,7 @@ class Runtime:
             _log.debug('song metadata lookup skipped (id=%s): %s', adam_id, exc)
             return None
         finally:
-            if saved_offset is not None and hasattr(clock, 'offset'):
+            if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
                 clock.offset = saved_offset
 
     def _prepare_media_metadata(
@@ -1026,7 +1032,7 @@ class Runtime:
                 dev_tok = ctx.get('api_token') or ctx.get('developer_token')
                 if not dev_tok:
                     try:
-                        dev_tok = scrape_developer_token(_LoggingHttpProxy(self.http))
+                        dev_tok = scrape_developer_token(cast(HttpClient, _LoggingHttpProxy(self.http)))
                         if dev_tok:
                             ctx['developer_token'] = dev_tok
                     except Exception:  # noqa: BLE001
@@ -1130,7 +1136,6 @@ class Runtime:
                 album_artist=str(meta.get('artistName') or ''),
                 genre=str(meta.get('genre') or ''),
                 release_date=rel,
-                year=rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else '',
                 duration_ms=int(dur) if isinstance(dur, int) and dur > 0 else None,
                 sample_rate=int(sr) if isinstance(sr, int) and sr > 0 else None,
                 artwork_url=asset.artwork_url,
@@ -2158,7 +2163,7 @@ def _resolve_fps_certificate(
             f'Place a valid DER certificate manually at {cache_path} or pass --cert <path>.'
         ) from error
     finally:
-        if saved_offset is not None and hasattr(clock, 'offset'):
+        if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
             clock.offset = saved_offset
 
     try:

@@ -116,10 +116,10 @@ def decode_response_round_keys(material: bytes, parameters: ResponseKeyParameter
         encoded = apply_linear(parameters.encoded_key_maps[row], material[position]) ^ parameters.round_key_masks[position]
         decoded = apply_linear(inverses[row], encoded & 0xFF)
         schedule[position // 16][position % 16] = apply_linear(parameters.decoded_key_maps[row], decoded)
-    schedule = [bytes(block) for block in schedule]
-    if schedule != [bytes(block) for block in expand_aes128_key(schedule[0])]:
+    round_keys = [bytes(block) for block in schedule]
+    if round_keys != [bytes(block) for block in expand_aes128_key(round_keys[0])]:
         raise ValueError('SPIM response round keys do not form an AES-128 schedule')
-    return schedule
+    return round_keys
 
 
 def decode_response_key(material: bytes, parameters: ResponseKeyParameters) -> bytes:

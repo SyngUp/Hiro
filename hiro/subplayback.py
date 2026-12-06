@@ -100,24 +100,18 @@ def build_sbsync(
         if machine_id18 is not None
         else sbsync_mod.machine_id18_from_guid(getattr(profile, 'guid', ''))
     )
-    extra = {}
-    for key, val in (
-        ('context', context),
-        ('timestamp', timestamp),
-        ('nonce4', nonce4),
-        ('tlv8', tlv8),
-        ('tlv9', tlv9),
-        ('tlv10', tlv10),
-        ('tlv11', tlv11),
-    ):
-        if val is not None:
-            extra[key] = val
     return sbsync_mod.generate_sbsync(
         dsid=int(dsid),
         sync_type=int(sync_type),
         in60=bytes(profile.state.profile_data),
         machine_id18=effective_mid18,
-        **extra,
+        context=context,
+        timestamp=timestamp,
+        nonce4=nonce4,
+        tlv8=tlv8,
+        tlv9=tlv9,
+        tlv10=tlv10,
+        tlv11=tlv11,
     )
 
 

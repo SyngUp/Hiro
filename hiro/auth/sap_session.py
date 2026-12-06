@@ -97,11 +97,10 @@ def mac_raw_round_words(field: bytes, bias: bytes) -> bytes:
 
 def recover_mac_key_from_second_words(observed) -> bytes:
     # observed[i] is word 1 of round key 9-i; the redundant words are checked.
-    second = [None] * 10
-    first = [None] * 16
+    second: list[bytes] = [b''] * 10
     for index, word in enumerate(observed):
         second[9 - index] = bytes(word)
-    first = [bytes(4)] * 16
+    first: list[bytes] = [bytes(4)] * 16
     for round_index in range(3, 10):
         first[round_index] = bytes(
             second[round_index][byte] ^ second[round_index - 1][byte] for byte in range(4)
@@ -118,13 +117,13 @@ def recover_mac_key_from_second_words(observed) -> bytes:
 
     last3 = last(3)
     last4 = last(4)
-    current = bytearray(16)
+    initial = bytearray(16)
     for byte in range(4):
-        current[byte] = first[4][byte]
-        current[4 + byte] = second[4][byte]
-        current[8 + byte] = last4[byte] ^ last3[byte]
-        current[12 + byte] = last4[byte]
-    current = bytes(current)
+        initial[byte] = first[4][byte]
+        initial[4 + byte] = second[4][byte]
+        initial[8 + byte] = last4[byte] ^ last3[byte]
+        initial[12 + byte] = last4[byte]
+    current = bytes(initial)
     for round_index in range(4, 0, -1):
         previous = bytearray(16)
         for byte in range(4, 16):

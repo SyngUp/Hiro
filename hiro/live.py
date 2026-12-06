@@ -9,6 +9,7 @@ import struct
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urljoin
 
 from . import ckc as ckc_mod
@@ -634,7 +635,7 @@ def build_dispatch_body(guid: str, adam_id: str, *, kbsync: bytes = b'', sbsync:
                         product_type: str = 'S') -> bytes:
     # The Android client sends a plist here; the JSON form of the same call is
     # answered with an AMD refusal, so the plist shape is the supported one.
-    document = {
+    document: dict[str, str | bytes] = {
         'guid': guid,
         'salableAdamId': str(adam_id),
         'productType': product_type,
@@ -842,12 +843,20 @@ def storefront_country_code(storefront: str | None, fallback: str = 'us') -> str
     return fallback
 
 
+def _as_dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
 def _parse_amp_track_entry(entry: dict, *, collection_attrs: dict | None = None) -> CatalogTrack | None:
     if not isinstance(entry, dict):
         return None
-    attrs = entry.get('attributes') if isinstance(entry.get('attributes'), dict) else {}
-    parent = collection_attrs if isinstance(collection_attrs, dict) else {}
-    play_params = attrs.get('playParams') if isinstance(attrs.get('playParams'), dict) else {}
+    attrs = _as_dict(entry.get('attributes'))
+    parent = _as_dict(collection_attrs)
+    play_params = _as_dict(attrs.get('playParams'))
     candidate_id = play_params.get('catalogId') or entry.get('id') or play_params.get('id')
     if candidate_id is None:
         return None
@@ -864,12 +873,15 @@ def _parse_amp_track_entry(entry: dict, *, collection_attrs: dict | None = None)
             if isinstance(g, str) and g.strip():
                 genre = g.strip()
                 break
-    art = attrs.get('artwork') if isinstance(attrs.get('artwork'), dict) else {}
-    if not art.get('url') and isinstance(parent.get('artwork'), dict):
-        art = parent['artwork']
+    art = _as_dict(attrs.get('artwork'))
+    parent_art = _as_dict(parent.get('artwork'))
+    if not art.get('url') and parent_art:
+        art = parent_art
     art_url = str(art.get('url') or '')
-    art_w = int(art.get('width')) if isinstance(art.get('width'), int) else 0
-    art_h = int(art.get('height')) if isinstance(art.get('height'), int) else 0
+    raw_w = art.get('width')
+    raw_h = art.get('height')
+    art_w = int(raw_w) if isinstance(raw_w, int) else 0
+    art_h = int(raw_h) if isinstance(raw_h, int) else 0
     return CatalogTrack(
         adam_id=adam_id,
         title=str(attrs.get('name') or ''),
@@ -922,12 +934,12 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
     if not isinstance(data, list) or not data or not isinstance(data[0], dict):
         raise PlaylistError('amp catalog returned no collection data', kind=kind, id=resource_id)
     root_item = data[0]
-    root_attrs = root_item.get('attributes') if isinstance(root_item.get('attributes'), dict) else {}
+    root_attrs = _as_dict(root_item.get('attributes'))
     title = str(root_attrs.get('name') or '')
-    relationships = root_item.get('relationships') if isinstance(root_item.get('relationships'), dict) else {}
-    tracks_rel = relationships.get('tracks') if isinstance(relationships.get('tracks'), dict) else {}
+    relationships = _as_dict(root_item.get('relationships'))
+    tracks_rel = _as_dict(relationships.get('tracks'))
     tracks: list[CatalogTrack] = []
-    page_items = tracks_rel.get('data') if isinstance(tracks_rel.get('data'), list) else []
+    page_items = _as_list(tracks_rel.get('data'))
     collection_fallback = root_attrs if kind == 'album' else None
     for item in page_items:
         parsed = _parse_amp_track_entry(item, collection_attrs=collection_fallback)
@@ -1353,14 +1365,14 @@ def fetch_amp_lyrics(
     data = doc.get('data') if isinstance(doc, dict) else None
     if not isinstance(data, list) or not data or not isinstance(data[0], dict):
         return None
-    attrs = data[0].get('attributes') if isinstance(data[0].get('attributes'), dict) else {}
+    attrs = _as_dict(data[0].get('attributes'))
     ttml = attrs.get('ttml')
     if not isinstance(ttml, str) or not ttml.strip():
         return None
     return {
         'ttml': ttml,
         'plain': parse_ttml_lyrics(ttml),
-        'play_params': attrs.get('playParams') if isinstance(attrs.get('playParams'), dict) else {},
+        'play_params': _as_dict(attrs.get('playParams')),
     }
 
 
@@ -1423,7 +1435,7 @@ def _positive_int(value) -> int | None:
 
 def extract_dispatch_verification_meta(document: dict | None) -> dict:
     """Extract declared duration, sample rate, file-size, and chunks/hashes metadata from dispatch."""
-    empty = {
+    empty: dict[str, Any] = {
         'duration_ms': None,
         'sample_rate': None,
         'bit_rate': None,
@@ -1440,7 +1452,7 @@ def extract_dispatch_verification_meta(document: dict | None) -> dict:
     if not isinstance(item, dict):
         return empty
 
-    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    meta = _as_dict(item.get('metadata'))
     duration_ms = _positive_int(meta.get('duration') or meta.get('durationInMillis'))
     sample_rate = _positive_int(meta.get('sampleRate'))
     bit_rate = _positive_int(meta.get('bitRate') or meta.get('bit-rate'))
@@ -1472,7 +1484,7 @@ def extract_dispatch_verification_meta(document: dict | None) -> dict:
     asset_file_size: int | None = None
     asset_md5: str | None = None
     for asset in assets:
-        ameta = asset.get('metadata') if isinstance(asset.get('metadata'), dict) else {}
+        ameta = _as_dict(asset.get('metadata'))
         if duration_ms is None:
             duration_ms = _positive_int(ameta.get('duration') or ameta.get('durationInMillis'))
         if sample_rate is None:

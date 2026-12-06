@@ -19,6 +19,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from . import ckc as ckc_mod
@@ -257,7 +258,7 @@ def _plan_single_output_path(
     return path
 
 
-def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tuple[str, m3u8_mod.MasterPlaylist, CatalogTrack | None]:
+def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tuple[str, m3u8_mod.MasterPlaylist | dict[str, Any], CatalogTrack | None]:
     """Resolve master playlist and variants for a track without fetching media segments."""
     normalized_source = ctx['normalized_source']
     store_profile = ctx['store_profile']
@@ -526,6 +527,8 @@ def _run_inspect(
                         'output': str(target), 'video_quality': video_quality,
                         'selected_asset': chosen_desc,
                     })
+            elif not isinstance(master, m3u8_mod.MasterPlaylist):
+                raise PlaylistError('unexpected master playlist object')
             elif list_variants:
                 chosen = master.by_quality(quality)
                 serialized = [
@@ -1245,7 +1248,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser(config=config)
     args = parser.parse_args(argv)
     if not config.is_empty:
-        cmd_path = (args.command,)
+        cmd_path: tuple[str, ...] = (args.command,)
         sub_cmd = getattr(args, f"{args.command}_command", None)
         if isinstance(sub_cmd, str) and sub_cmd:
             cmd_path = (args.command, sub_cmd)

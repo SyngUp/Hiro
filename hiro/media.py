@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import struct
+from typing import Mapping, Protocol, runtime_checkable
 
 from .crypto import BLOCK, cbc_decrypt
 from .errors import MediaError
@@ -297,7 +298,7 @@ def _senc_ivs(moof: bytes, senc: Box, *, iv_size: int = 16) -> list:
             position += iv_size
         else:
             iv = b''
-        subsamples = ()
+        subsamples: tuple[tuple[int, int], ...] = ()
         if flags & 0x000002:
             subs = int.from_bytes(payload[position:position + 2], 'big')
             position += 2
@@ -745,7 +746,7 @@ def remux_mp4_bytes(
     moov_idx = moov_indices[0]
     _, moov_start, _, moov_end = top[moov_idx]
     new_moov = data[moov_start:moov_end]
-    if has_meta:
+    if has_meta and metadata is not None:
         new_moov = upsert_moov_metadata(new_moov, metadata)
 
     if faststart:
@@ -1023,9 +1024,15 @@ def patch_classic_codec_boxes(buf: bytearray) -> dict[str, int]:
     return counts
 
 
+@runtime_checkable
+class _KeyMaterial(Protocol):
+    key: bytes
+    iv: bytes
+
+
 def decrypt_classic_mp4(
     data: bytes | bytearray,
-    keys_by_track: dict[str, tuple[bytes, bytes]],
+    keys_by_track: Mapping[str, tuple[bytes, bytes] | _KeyMaterial],
     *,
     patch_boxes: bool = True,
 ) -> tuple[bytes, dict]:
@@ -1039,7 +1046,7 @@ def decrypt_classic_mp4(
         material = keys_by_track.get(track_name)
         if material is None:
             continue
-        if hasattr(material, 'key') and hasattr(material, 'iv'):
+        if isinstance(material, _KeyMaterial):
             key, iv = material.key, material.iv
         else:
             key, iv = material

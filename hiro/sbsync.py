@@ -356,6 +356,7 @@ def _byte_stats(data: bytes) -> dict:
 
 
 def run_selftest(tmp_dir: str) -> int:
+    """Run offline sbsync packet replay and byte-distribution self-tests against *tmp_dir* fixtures."""
     regs_path = os.path.join(tmp_dir, 'S4-io-regs.json')
     regs_by_name = {}
     if os.path.exists(regs_path):

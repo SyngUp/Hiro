@@ -82,7 +82,8 @@ def build_run_session(
     raw_sub_status: Any = None
     raw_account_flags: Any = None
     if isinstance(session, dict):
-        account = session.get("account") if isinstance(session.get("account"), dict) else {}
+        raw_account = session.get("account")
+        account: dict[str, Any] = raw_account if isinstance(raw_account, dict) else {}
         dsid = str(
             session.get("dsid")
             if session.get("dsid") is not None
@@ -408,7 +409,8 @@ def summarize_session_file(
 
     if "account" in raw:
         session_format = "store"
-        account = raw.get("account") if isinstance(raw.get("account"), dict) else {}
+        raw_account = raw.get("account")
+        account: dict[str, Any] = raw_account if isinstance(raw_account, dict) else {}
         dsid = account.get("dsPersonId", "")
         password_token = account.get("passwordToken", "")
     elif any(k in raw for k in ("dsid", "passwordToken", "password_token")):
@@ -1118,7 +1120,8 @@ def evaluate_subscription_status(
     if not isinstance(doc, dict):
         return result
 
-    account_block = doc.get("account") if isinstance(doc.get("account"), dict) else {}
+    raw_account = doc.get("account")
+    account_block: dict[str, Any] = raw_account if isinstance(raw_account, dict) else {}
     flags = doc.get("accountFlags") if isinstance(doc.get("accountFlags"), dict) else None
     if flags is None and isinstance(account_block.get("accountFlags"), dict):
         flags = account_block.get("accountFlags")

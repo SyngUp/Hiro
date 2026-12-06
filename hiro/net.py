@@ -59,12 +59,17 @@ def _try_inject_truststore() -> bool:
     return True
 
 
+def _set_raw_verify_mode(context: ssl.SSLContext, mode: int) -> None:
+    _ssl._SSLContext.verify_mode.__set__(context, mode)  # type: ignore[attr-defined]  # CPython C getset_descriptor; typeshed stubs class attr as int
+
+
 def _new_raw_ssl_context(protocol: int) -> ssl.SSLContext:
     """Create an unpatched stdlib OpenSSL SSLContext safe after truststore injection."""
     context = _raw_ssl_context_cls()(protocol)
-    _ssl._SSLContext.options.__set__(
+    raw_options = _ssl._SSLContext.options.__get__(context)  # type: ignore[attr-defined]  # CPython C getset_descriptor; typeshed stubs class attr as int
+    _ssl._SSLContext.options.__set__(  # type: ignore[attr-defined]  # CPython C getset_descriptor; typeshed stubs class attr as int
         context,
-        _ssl._SSLContext.options.__get__(context) | getattr(ssl, 'OP_NO_COMPRESSION', 0),
+        raw_options | getattr(ssl, 'OP_NO_COMPRESSION', 0),
     )
     return context
 
@@ -74,12 +79,12 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
     if insecure:
         context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
-        _ssl._SSLContext.verify_mode.__set__(context, ssl.CERT_NONE)
+        _set_raw_verify_mode(context, ssl.CERT_NONE)
         return context, False
 
     if cafile:
         context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
-        _ssl._SSLContext.verify_mode.__set__(context, ssl.CERT_REQUIRED)
+        _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
         context.check_hostname = True
         context.load_verify_locations(cafile=cafile)
         return context, False
@@ -92,7 +97,7 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
             pass
 
     context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
-    _ssl._SSLContext.verify_mode.__set__(context, ssl.CERT_REQUIRED)
+    _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
     context.check_hostname = True
     context.load_default_certs(ssl.Purpose.SERVER_AUTH)
     return context, False
@@ -242,16 +247,14 @@ class HttpClient:
         self.proxy = proxy
         self.http2 = _http2_available()
         normalized_proxy = _normalize_proxy(proxy)
-        client_kwargs: dict[str, object] = {
-            'verify': self.context,
-            'timeout': self.timeout,
-            'http2': self.http2,
-            'trust_env': True,
-            'limits': httpx.Limits(max_connections=32, max_keepalive_connections=16),
-        }
-        if normalized_proxy is not None:
-            client_kwargs['proxy'] = normalized_proxy
-        self._client = httpx.Client(**client_kwargs)
+        self._client = httpx.Client(
+            verify=self.context,
+            timeout=self.timeout,
+            http2=self.http2,
+            trust_env=True,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            proxy=normalized_proxy,
+        )
 
     def close(self) -> None:
         """Close the underlying ``httpx.Client`` connection pool."""

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import plistlib
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ..crypto import cbc_decrypt, hmac_sha256
@@ -55,7 +56,7 @@ class VerificationOptions:
     # from the list the server returns.
     method: str = AUTOMATIC
     phone_number_id: int = 0
-    select_phone: object = None
+    select_phone: Callable[[list[TrustedPhoneNumber]], int] | None = None
 
 
 def iso_timestamp(seconds: float) -> str:

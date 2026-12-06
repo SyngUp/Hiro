@@ -152,7 +152,7 @@ def parse_state_body(encoded: bytes, parameters: StateParameters | None = None):
     encrypted_seed = fields.get(tags[3])
     extra = fields.get(tags[5])
     option = int.from_bytes(fields[tags[4]], 'big') if tags[4] in fields else None
-    if None in (profile_data, secondary, encrypted_seed, extra):
+    if profile_data is None or secondary is None or encrypted_seed is None or extra is None:
         raise ValueError('missing or unsupported ADI body record')
     return StateBody(profile=profile, profile_data=profile_data, secondary=secondary,
                      encrypted_seed=encrypted_seed, extra_data=extra, option=option)

@@ -8,6 +8,7 @@ import json
 import socket
 import ssl
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from .backends.port import (
@@ -50,7 +51,7 @@ def probe_endpoints(http, timeout: float = 15.0) -> dict:
     }
     for name, url in checks.items():
         host = urlparse(url).hostname or ''
-        entry = {'url': url, 'tls': tls_report(host, timeout)}
+        entry: dict[str, Any] = {'url': url, 'tls': tls_report(host, timeout)}
         try:
             response = http.get(url, headers={'User-Agent': 'akd/1.0'})
             entry['status'] = response.status
@@ -382,7 +383,7 @@ def build_doctor_report(
                 'alias_for': target,
             }
 
-    backends = {
+    backends: dict[str, dict[str, Any]] = {
         name: {'available': ok, 'missing': list(missing)}
         for name, (ok, missing) in available_backends().items()
     }

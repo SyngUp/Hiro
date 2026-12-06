@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TypedDict, cast
 
 from .adi_core import aes_block_decrypt, xorshift_decode
 from .backend import recover_aes128_key
@@ -13,7 +15,7 @@ ENCODED_KEY_OFFSETS = bytes(TABLES['adi/data/tables.hpp:encoded_key_offsets'])
 DECODED_KEY_OFFSETS = bytes(TABLES['adi/data/tables.hpp:decoded_key_offsets'])
 
 
-def _linear(columns: bytes, value: int) -> int:
+def _linear(columns: Sequence[int], value: int) -> int:
     result = 0
     for bit in range(8):
         if (value >> bit) & 1:
@@ -47,11 +49,23 @@ def decode_store_secondary(ciphertext: bytes) -> bytes:
     return bytes(out)
 
 
-def decode_store_byte_maps(parameters: bytes) -> tuple:
+class _ColumnSpec(TypedDict):
+    source_byte: int
+    row_mask: int
+    column_map: bytes
+
+
+class _MatrixCodec(TypedDict):
+    offset: int
+    basis_offset: bytes
+    columns: list[_ColumnSpec]
+
+
+def decode_store_byte_maps(parameters: bytes) -> tuple[AffineMap, ...]:
     if len(parameters) != 64:
         raise ValueError('expected a 64-byte matrix block')
     maps = []
-    for codec in MATRIX_CODECS:
+    for codec in cast(Sequence[_MatrixCodec], MATRIX_CODECS):
         basis = bytearray(codec['basis_offset'])
         for column in codec['columns']:
             image = _linear(column['column_map'], parameters[column['source_byte']])

@@ -60,18 +60,20 @@ class WslRunner:
             thread.start()
 
         def feed() -> None:
+            stdin = process.stdin
             try:
                 code = supplier()
-                if code:
-                    process.stdin.write(str(code) + '\n')
-                    process.stdin.flush()
+                if code and stdin is not None:
+                    stdin.write(str(code) + '\n')
+                    stdin.flush()
             except Exception:  # noqa: BLE001 - a failed supplier must not hang the child
                 pass
             finally:
-                try:
-                    process.stdin.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                if stdin is not None:
+                    try:
+                        stdin.close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
         writer = threading.Thread(target=feed)
         writer.daemon = True

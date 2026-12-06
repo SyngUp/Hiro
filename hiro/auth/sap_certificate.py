@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,8 @@ def certificate_parameters(data: bytes) -> CertificateParameters:
     chain, _ = split_chain(data)
     leaf = x509.load_der_x509_certificate(chain[-1])
     public_key = leaf.public_key()
+    if not isinstance(public_key, RSAPublicKey):
+        raise ValueError('SAP certificate key must be RSA')
     numbers = public_key.public_numbers()
     if numbers.e != 65537:
         raise ValueError('unsupported SAP certificate exponent')

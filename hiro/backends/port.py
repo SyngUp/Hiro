@@ -260,7 +260,7 @@ class PortBackend:
             client.sap = self.sap_opener(client, resolved_platform)
         else:
             client.sap = self._sap(client, resolved_platform)
-        if use_pet:
+        if use_pet and credentials is not None:
             login_email = email or (account.email if account else '')
             if resolved_platform == 'android':
                 android_guid = getattr(profile, 'guid', '') or credentials['guid']

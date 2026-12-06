@@ -389,6 +389,7 @@ def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
 
 
 def build_device_parser() -> argparse.ArgumentParser:
+    """Build the standalone CLI parser for `hiro device` identity commands."""
     parser = argparse.ArgumentParser(prog="hiro", description="Hiro device identity management.")
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
     _add_logging_arguments(parser, suppress_default=False)
@@ -399,6 +400,7 @@ def build_device_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Entry point for the standalone `hiro.device_cli` command runner."""
     parser = build_device_parser()
     args = parser.parse_args(argv)
     setup_logging(
