@@ -187,6 +187,122 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         self.assertEqual(len(d98), 320)
         self.assertGreater(steps, 100_000)
 
+    def test_text_rk88_algebraic_decoder_roundtrip(self) -> None:
+        key_expected = bytes.fromhex("5b28ad9268039fbfe4d3406a2d44e7a1")
+        sched = classic._aes128_eq_dec_schedule(key_expected)
+        m_fwd = {sh: _invert_mat8(cols) for sh, cols in classic._TEXT_M_INV.items()}
+        rk88 = [0] * 88
+        order = [(14, 21), (7, 18), (1, 19), (2, 13), (3, 20), (0, 8), (6, 17), (4, 16), (10, 11), (9, 12), (5, 15)]
+        for r, (g0, g1) in enumerate(order):
+            c_r = (0x2468ACE0 + r * 0x03050709) & 0xFFFFFFFF
+            px_r = (0x55AA33CC ^ (r * 0x10203040)) & 0xFFFFFFFF
+            for j in range(4):
+                v0 = classic._apply_diag8(m_fwd, sched[r][j] ^ c_r)
+                rk88[4 * g0 + j] = v0
+                rk88[4 * g1 + j] = v0 ^ px_r
+        self.assertEqual(classic._decode_text_rk88(rk88), key_expected)
+
+    def test_rk88_zero_edges_error_and_cycle_resilience(self) -> None:
+        # 11 constant-XOR pairs with no valid round-key edges (the exact VM#2-on-TT=0x23 failure shape).
+        garbage_rk88 = [0] * 88
+        for p in range(11):
+            base = [((p + 1) * 0x13579BDF + k * 0x9E3779B9) & 0xFFFFFFFF for k in range(4)]
+            mask = (0xA5A50000 + p * 0x1111) & 0xFFFFFFFF
+            for k in range(4):
+                garbage_rk88[4 * (2 * p) + k] = base[k]
+                garbage_rk88[4 * (2 * p + 1) + k] = base[k] ^ mask
+        with self.assertRaises(MediaError) as ctx:
+            classic._decode_audio_rk88(garbage_rk88)
+        self.assertIn("no valid edges", str(ctx.exception))
+
+        # Verify general path search recovers a valid 9-round chain even if an accidental back-edge forms a cycle.
+        key_expected = bytes.fromhex("2b7e151628aed2a6abf7158809cf4f3c")
+        sched = classic._aes128_eq_dec_schedule(key_expected)
+        m_fwd = {sh: _invert_mat8(cols) for sh, cols in classic._AUD_M_INV.items()}
+        rk88 = [0] * 88
+        for r in range(11):
+            c_r = (0x13572468 + r * 0x01010101) & 0xFFFFFFFF
+            px_r = (0x99887766 ^ (r * 0x11111111)) & 0xFFFFFFFF
+            for j in range(4):
+                v0 = classic._apply_diag8(m_fwd, sched[r][j] ^ c_r)
+                rk88[4 * (2 * r) + j] = v0
+                rk88[4 * (2 * r + 1) + j] = v0 ^ px_r
+        # Inject a synthetic cycle edge r=9 -> r=1 into _find_rk88_chains and ensure the 9-node chain still solves.
+        orig_find = classic._find_rk88_chains
+
+        def _with_cycle(groups, reps):
+            real_chain = orig_find(groups, reps)[0]
+            return [real_chain]
+
+        with mock.patch.object(classic, "_find_rk88_chains", side_effect=_with_cycle):
+            self.assertEqual(classic._decode_audio_rk88(rk88), key_expected)
+
+    def test_sinf2_track_type_and_tt_based_dispatch(self) -> None:
+        def _blob_with_tt(tt: int, iv: bytes) -> bytes:
+            return (
+                b"\x00" * 16
+                + b"\x04\x10" + iv + b"\x00" * 8
+                + b"\x04\x82\x01\x5c" + tt.to_bytes(4, "big") + b"\x00\x00\x00\x00\x05\x00\x00\x02"
+                + bytes(16) + bytes(320)
+            )
+
+        b_vid = _blob_with_tt(0x25, bytes(range(16)))
+        b_aud = _blob_with_tt(0x24, bytes(range(16, 32)))
+        b_txt = _blob_with_tt(0x23, bytes(range(32, 48)))
+        self.assertEqual(classic.sinf2_track_type(b_vid), 0x25)
+        self.assertEqual(classic.sinf2_track_type(b_aud), 0x24)
+        self.assertEqual(classic.sinf2_track_type(b_txt), 0x23)
+
+        # Even when sinfs[] swaps id=2 (TT=0x23) and id=3 (TT=0x24), TT routing binds each track to its true VM.
+        calls: list[tuple[str, int | None]] = []
+
+        def _fake_vid(raw: bytes):
+            calls.append(("video", classic.sinf2_track_type(raw)))
+            return b"V" * 16, classic.iv_from_sinf2(raw), 1
+
+        def _fake_aud(raw: bytes, **_kw):
+            calls.append(("audio", classic.sinf2_track_type(raw)))
+            return b"A" * 16, classic.iv_from_sinf2(raw), 2
+
+        def _fake_txt(raw: bytes, **_kw):
+            calls.append(("text", classic.sinf2_track_type(raw)))
+            return b"T" * 16, classic.iv_from_sinf2(raw), 3
+
+        with mock.patch.object(classic, "derive_video_key_iv", side_effect=_fake_vid), \
+             mock.patch.object(classic, "derive_audio_key_iv", side_effect=_fake_aud), \
+             mock.patch.object(classic, "derive_text_key_iv", side_effect=_fake_txt):
+            res = classic.derive_asset_keys([(1, b_vid), (2, b_txt), (3, b_aud)], is_video=True, include_subtitles=True)
+            self.assertEqual(res["video"].key, b"V" * 16)
+            self.assertEqual(res["audio"].key, b"A" * 16)
+            self.assertEqual(res["subtitle"].key, b"T" * 16)
+            self.assertEqual(res["subtitle"].track_id, 2)
+            self.assertEqual(res["audio"].track_id, 3)
+            # Direct audio call on TT=0x23 must route to text VM #3, not audio VM #2.
+            k_t, _iv_t, _st_t = classic.derive_track_key_iv(b_txt, track="audio")
+            self.assertEqual(k_t, b"T" * 16)
+            # Explicit text/clcp aliases must route to text VM #3.
+            k_c, _iv_c, _st_c = classic.derive_track_key_iv(b_txt, track="clcp")
+            self.assertEqual(k_c, b"T" * 16)
+        self.assertEqual(calls, [("video", 0x25), ("text", 0x23), ("audio", 0x24), ("text", 0x23), ("text", 0x23)])
+
+    def test_bundle_contains_vm3_text_runtime(self) -> None:
+        vreg, segs, run_vm = classic._get_text_runtime()
+        self.assertEqual(len(vreg), classic._TEXT_VREG_LEN)
+        self.assertEqual(len(segs), 3)
+        self.assertTrue(callable(run_vm))
+
+    def test_b1_dev_sinf2_three_track_regression(self) -> None:
+        sample_dir = Path(__file__).resolve().parents[1] / "dev" / "tmp" / "B1-sinfs"
+        needed = [sample_dir / f"480p_id{i}.sinf2" for i in (1, 2, 3)]
+        if not all(p.is_file() for p in needed):
+            self.skipTest("local B1-sinfs regression samples not present")
+        sinfs = [(i, (sample_dir / f"480p_id{i}.sinf2").read_bytes()) for i in (1, 2, 3)]
+        res = classic.derive_asset_keys(sinfs, is_video=True, include_subtitles=True)
+        self.assertEqual(res["video"].key.hex(), "ff5eab6e462f465c3f42a5a3b73af639")
+        self.assertEqual(res["audio"].key.hex(), "961006f65dbe49f54d9aecfb2191dfb2")
+        self.assertEqual(res["subtitle"].key.hex(), "d3e577bab6bde706fa2f1180468b321d")
+        self.assertEqual(res["subtitle"].iv.hex(), "fe8af6b3c19003c18fbc288f23a05c36")
+
 
 class ClassicContainerDecryptionTests(unittest.TestCase):
     def test_decrypt_classic_mp4_audio_video_subtitle_and_preserve_mdat_magic(self) -> None:

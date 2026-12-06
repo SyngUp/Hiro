@@ -1,6 +1,7 @@
 """Classic sinf2 bytecode VM key derivation, asset selection, and chunk verification."""
 from __future__ import annotations
 
+import array
 from dataclasses import dataclass
 import hashlib
 import json
@@ -8,8 +9,9 @@ import lzma
 import os
 from pathlib import Path
 import struct
+import sys
 import types
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .errors import MediaError, PlaylistError
 from .log import get_logger
@@ -27,10 +29,12 @@ __all__ = [
     "is_classic_vm_available",
     "normalize_video_quality",
     "iv_from_sinf2",
+    "sinf2_track_type",
     "parse_video_sinf2",
     "parse_audio_sinf2",
     "derive_video_key_iv",
     "derive_audio_key_iv",
+    "derive_text_key_iv",
     "derive_track_key_iv",
     "derive_asset_keys",
     "extract_classic_assets",
@@ -77,6 +81,15 @@ _VIDEO_FLAVOR_META: dict[str, tuple[str, str]] = {
 
 _IV_TAG = b"\x04\x10"
 _SINF_BLOCK_TAG = b"\x04\x82\x01\x5c"
+_SINF_MAGIC = b"\x05\x00\x00\x02"
+_TT_TEXT = 0x23
+_TT_AUDIO = 0x24
+_TT_VIDEO = 0x25
+_TT_TO_TRACK: dict[int, str] = {
+    _TT_VIDEO: "video",
+    _TT_AUDIO: "audio",
+    _TT_TEXT: "subtitle",
+}
 
 _MASK32 = 0xFFFFFFFF
 _MASK64 = (1 << 64) - 1
@@ -150,12 +163,28 @@ _VID_G_MASK = (
     (0x859F1AEC, 0xC145B693, 0xF7629780, 0xB4F2FDFE),
 )
 
-# Audio VM RK88 decoding inverse encoding matrices.
-_AUD_M_INV = {
+# Audio VM #2 (TT=0x24) RK88 decoding inverse encoding matrices.
+_AUD_M_INV: dict[int, tuple[int, ...]] = {
     24: (0x4E, 0x1F, 0xF9, 0x3E, 0xF6, 0x72, 0x09, 0xFC),
     16: (0x64, 0x2C, 0xEF, 0xEB, 0x11, 0x47, 0x74, 0x6D),
     8:  (0xDC, 0x62, 0xCB, 0x9D, 0x05, 0x4B, 0xC7, 0xA8),
     0:  (0xD2, 0x5F, 0x78, 0xCD, 0x21, 0xBE, 0x39, 0x8F),
+}
+
+# Text/Subtitle VM #3 (TT=0x23) RK88 decoding inverse encoding matrices.
+_TEXT_M_INV: dict[int, tuple[int, ...]] = {
+    24: (0xD6, 0x79, 0x7A, 0x08, 0x8D, 0xC2, 0x75, 0xE6),
+    16: (0x6F, 0x2E, 0xD7, 0xE9, 0x57, 0x30, 0xF3, 0x87),
+    8:  (0x80, 0x88, 0xA4, 0x3D, 0x1C, 0x7E, 0x9F, 0xD3),
+    0:  (0x3F, 0x1B, 0x83, 0x55, 0x6B, 0x26, 0xDA, 0x87),
+}
+_TEXT_VREG_LEN = 7845
+_TEXT_ENTRY = 0x56D33C
+_TEXT_GLOBALS: dict[int, int] = {
+    0x7110A8: 0x9FEDA765924170E1,
+    0x711068: 0x50000000,
+    0x711A90: 0,
+    0x711A98: 0x50000000 ^ 0x706EF8FBC44DB258,
 }
 
 # Video VM dynamic array opcode tables.
@@ -205,12 +234,24 @@ _AUD_REGS = (
     "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
 )
 
+_IS_LE = sys.byteorder == "little"
+_STRUCT_I = struct.Struct("<I")
+_STRUCT_H = struct.Struct("<H")
+_STRUCT_Q = struct.Struct("<Q")
+
 _BUNDLE_CACHE: dict[str, bytes] | None = None
 _VIDEO_INSNS_CACHE: dict[int, tuple[int, int, int, int]] | None = None
 _VIDEO_VREG_CACHE: tuple[int, ...] | None = None
 _AUDIO_VREG_CACHE: tuple[int, ...] | None = None
 _AUDIO_SEGS_CACHE: tuple[tuple[int, int, bytes], ...] | None = None
-_AUDIO_BLOCKS_CACHE: dict[int, object] | None = None
+_AUDIO_BLOCKS_CACHE: dict[int, Any] | None = None
+_AUDIO_RUN_VM_CACHE: Callable[..., tuple[int, int]] | None = None
+_TEXT_VREG_CACHE: tuple[int, ...] | None = None
+_TEXT_SEGS_CACHE: tuple[tuple[int, int, bytes], ...] | None = None
+_TEXT_RUN_VM_CACHE: Callable[..., tuple[int, int]] | None = None
+_RO_TUP_CACHE: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+_RO_VIEW_CACHE: dict[tuple[int, int], tuple[tuple[int, ...], tuple[int, ...], int]] = {}
+_RO_ENTRIES_CACHE: dict[tuple[tuple[int, int], ...], tuple[tuple[int, int, bytes, array.array[int] | None], ...]] = {}
 
 
 @dataclass(frozen=True)
@@ -371,8 +412,8 @@ def _get_video_tables():
     )
 
 
-def _get_audio_runtime():
-    global _AUDIO_VREG_CACHE, _AUDIO_SEGS_CACHE, _AUDIO_BLOCKS_CACHE
+def _get_audio_runtime() -> tuple[tuple[int, ...], tuple[tuple[int, int, bytes], ...], dict[int, Any], Callable[..., tuple[int, int]] | None]:
+    global _AUDIO_VREG_CACHE, _AUDIO_SEGS_CACHE, _AUDIO_BLOCKS_CACHE, _AUDIO_RUN_VM_CACHE
     bundle = _load_bundle()
     if _AUDIO_VREG_CACHE is None:
         raw_vreg = bundle["r2_audio_vm_vreginit.bin"]
@@ -389,7 +430,36 @@ def _get_audio_runtime():
         mod = types.ModuleType("hiro._classic_audio_blocks")
         exec(compile(src, "<hiro.classic_audio_blocks>", "exec"), mod.__dict__)
         _AUDIO_BLOCKS_CACHE = mod.BLOCKS
-    return _AUDIO_VREG_CACHE, _AUDIO_SEGS_CACHE, _AUDIO_BLOCKS_CACHE
+        _AUDIO_RUN_VM_CACHE = getattr(mod, "run_vm", None)
+    return _AUDIO_VREG_CACHE, _AUDIO_SEGS_CACHE, _AUDIO_BLOCKS_CACHE, _AUDIO_RUN_VM_CACHE
+
+
+def _get_text_runtime() -> tuple[tuple[int, ...], tuple[tuple[int, int, bytes], ...], Callable[..., tuple[int, int]]]:
+    global _TEXT_VREG_CACHE, _TEXT_SEGS_CACHE, _TEXT_RUN_VM_CACHE
+    bundle = _load_bundle()
+    if "r6_vm3_gen.py" not in bundle or "r6_text_vm_vreginit.bin" not in bundle:
+        raise MediaError("Classic text/subtitle VM #3 tables missing from bundle")
+    if _TEXT_VREG_CACHE is None:
+        raw_vreg = bundle["r6_text_vm_vreginit.bin"]
+        _TEXT_VREG_CACHE = struct.unpack(f"<{_TEXT_VREG_LEN}I", raw_vreg)
+    if _TEXT_SEGS_CACHE is None:
+        ro_specs = (
+            (0x10BCA0, "r6_text_vm_ro_10bca0.bin"),
+            (0x148680, "r6_text_vm_ro_148680.bin"),
+            (0x267F80, "r6_text_vm_ro_267f80.bin"),
+        )
+        _TEXT_SEGS_CACHE = tuple(
+            (base, base + len(bundle[name]), bundle[name]) for base, name in ro_specs
+        )
+    if _TEXT_RUN_VM_CACHE is None:
+        src = bundle["r6_vm3_gen.py"].decode("utf-8")
+        mod = types.ModuleType("hiro._classic_text_blocks")
+        exec(compile(src, "<hiro.classic_text_blocks>", "exec"), mod.__dict__)
+        run_vm = getattr(mod, "run_vm", None)
+        if not callable(run_vm):
+            raise MediaError("Classic text/subtitle VM #3 core missing run_vm entry")
+        _TEXT_RUN_VM_CACHE = run_vm
+    return _TEXT_VREG_CACHE, _TEXT_SEGS_CACHE, _TEXT_RUN_VM_CACHE
 
 
 # ---- AES-128 algebraic key-schedule helpers ----
@@ -492,10 +562,32 @@ def iv_from_sinf2(sinf2_bytes: bytes) -> bytes:
     return iv
 
 
+def _find_sinf_block(data: bytes) -> tuple[int, int | None]:
+    first_valid = -1
+    start = 0
+    while True:
+        pos = data.find(_SINF_BLOCK_TAG, start)
+        if pos < 0 or pos + 352 > len(data):
+            break
+        if first_valid < 0:
+            first_valid = pos
+        if data[pos + 12 : pos + 16] == _SINF_MAGIC:
+            tt = struct.unpack_from(">I", data, pos + 4)[0]
+            return pos, (tt if tt in _TT_TO_TRACK else None)
+        start = pos + 1
+    return first_valid, None
+
+
+def sinf2_track_type(sinf2_bytes: bytes) -> int | None:
+    """Return the Classic sinf2 track type (0x25=video, 0x24=audio, 0x23=text/subtitle) if declared."""
+    _, tt = _find_sinf_block(bytes(sinf2_bytes))
+    return tt
+
+
 def parse_video_sinf2(sinf2_bytes: bytes) -> tuple[bytes, bytes]:
     """Extract (sinf_iv, sinf_body) inputs for the Classic video sinf2 VM."""
     data = bytes(sinf2_bytes)
-    pos = data.find(_SINF_BLOCK_TAG)
+    pos, _ = _find_sinf_block(data)
     if pos >= 0 and pos + 352 <= len(data):
         return data[pos + 16 : pos + 32], data[pos + 32 : pos + 352]
     if len(data) < 0x3B9:
@@ -507,7 +599,7 @@ def parse_audio_sinf2(sinf2_bytes: bytes) -> tuple[bytes, bytes, bytes]:
     """Extract (iv, sinf_iv, sinf_body) inputs for the Classic audio/subtitle sinf2 VM."""
     data = bytes(sinf2_bytes)
     iv = iv_from_sinf2(data)
-    pos = data.find(_SINF_BLOCK_TAG)
+    pos, _ = _find_sinf_block(data)
     if pos < 0 or pos + 352 > len(data):
         raise MediaError("audio sinf2 does not contain a complete 04 82 01 5c block")
     return iv, data[pos + 16 : pos + 32], data[pos + 32 : pos + 352]
@@ -793,28 +885,112 @@ def derive_video_key_iv(sinf2_bytes: bytes) -> tuple[bytes, bytes, int]:
 
 
 # ---- Audio/Subtitle VM (O(1) memory emulator + generated block table -> RK88 -> K0) ----
-class _FastAudioVM:
-    """Lightweight x86-64 state container optimized for the generated Classic audio VM blocks."""
+def _seg_tuples(seg: bytes) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    key = id(seg)
+    cached = _RO_TUP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    n = len(seg) >> 2
+    u32 = struct.unpack(f"<{n}I", seg[: n * 4])
+    i32 = struct.unpack(f"<{n}i", seg[: n * 4])
+    res = (u32, i32)
+    _RO_TUP_CACHE[key] = res
+    return res
 
-    def __init__(self, vreg_init: tuple[int, ...], img_segs: tuple[tuple[int, int, bytes], ...]):
-        self.regs = {name: 0 for name in _AUD_REGS}
-        self.vreg = list(vreg_init)
-        self.slot_arr = [bytearray(0x8000) for _ in _AUD_SLOT_NAMES]
-        self.slots = {name: self.slot_arr[i] for i, name in enumerate(_AUD_SLOT_NAMES)}
+
+def _build_ro_entries(
+    img_segs: tuple[tuple[int, int, bytes], ...],
+) -> tuple[tuple[int, int, bytes, array.array[int] | None], ...]:
+    key = tuple((b, id(seg)) for b, _e, seg in img_segs)
+    cached = _RO_ENTRIES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    entries: list[tuple[int, int, bytes, array.array[int] | None]] = []
+    for b, e, seg in img_segs:
+        u32: array.array[int] | None = None
+        if (len(seg) & 3) == 0:
+            u32 = array.array("I")
+            u32.frombytes(seg)
+            if not _IS_LE:
+                u32.byteswap()
+        entries.append((b, e, seg, u32))
+
+    def _prio(item: tuple[int, int, bytes, array.array[int] | None]) -> tuple[int, int]:
+        b, _e, seg, _u = item
+        if b == 0xC0000 or b == 0x148680:
+            return (0, -len(seg))
+        if b == 0x0 or b == 0x10BCA0:
+            return (1, -len(seg))
+        return (2, -len(seg))
+
+    entries.sort(key=_prio)
+    res = tuple(entries)
+    _RO_ENTRIES_CACHE[key] = res
+    return res
+
+
+class _FastAudioVM:
+    """Lightweight x86-64 state container optimized for Classic audio (VM #2) and text (VM #3) cores."""
+
+    def __init__(
+        self,
+        vreg_init: tuple[int, ...],
+        img_segs: tuple[tuple[int, int, bytes], ...],
+        *,
+        globals_init: Mapping[int, int] | None = None,
+    ) -> None:
+        self.regs: dict[str, int] = {name: 0 for name in _AUD_REGS}
+        self.vreg: list[int] = list(vreg_init)
+        self.vend: int = _AUD_VA + len(self.vreg) * 4
+        self.slot_arr: list[bytearray] = [bytearray(0x8000) for _ in _AUD_SLOT_NAMES]
+        self.slots: dict[str, bytearray] = {name: self.slot_arr[i] for i, name in enumerate(_AUD_SLOT_NAMES)}
         self.frame: dict[int, int] = {}
         self.heap: list[tuple[int, int, bytearray]] = []
-        self.heap_ptr = _AUD_HEAP_BASE
+        self.heap_ptr: int = _AUD_HEAP_BASE
         self.rk: dict[int, int] = {}
-        self.zero = bytearray(0x20000)
-        self.globals = {
-            0x7110A8: 0x924170E1,
-            0x711068: 0x50000000,
-            0x711A90: 0,
-            0x711A98: 0x50000000 ^ 0x706EF8FBC44DB258,
-        }
-        self.cmp = (0, 0)
-        self.cf = 0
+        self.zero: bytearray = bytearray(0x20000)
+        self.globals: dict[int, int] = (
+            dict(globals_init)
+            if globals_init is not None
+            else {
+                0x7110A8: 0x924170E1,
+                0x711068: 0x50000000,
+                0x711A90: 0,
+                0x711A98: 0x50000000 ^ 0x706EF8FBC44DB258,
+            }
+        )
+        self.cmp: tuple[int, int] = (0, 0)
+        self.cf: int = 0
         self._img_segs = img_segs
+        entries = _build_ro_entries(img_segs)
+        gkeys = self.globals.keys()
+        fast: list[tuple[int, int, bytes, array.array[int] | None]] = []
+        slow: list[tuple[int, int, bytes, array.array[int] | None]] = []
+        for item in entries:
+            b, e, _seg, _u = item
+            if any(b <= g < e for g in gkeys):
+                slow.append(item)
+            else:
+                fast.append(item)
+        self._ro_fast = tuple(fast)
+        self._ro_slow = tuple(slow)
+        self._ro_hi: int = max((e for _b, e, _s, _u in fast), default=0)
+
+    def ro_view(self, base: int) -> tuple[tuple[int, ...], tuple[int, ...], int] | None:
+        for b, e, seg, _u in self._ro_fast:
+            if b <= base < e and ((base - b) & 3) == 0:
+                key = (id(seg), base - b)
+                cached = _RO_VIEW_CACHE.get(key)
+                if cached is not None:
+                    return cached
+                u32, i32 = _seg_tuples(seg)
+                w = (base - b) >> 2
+                vu = u32 if w == 0 else u32[w:]
+                vi = i32 if w == 0 else i32[w:]
+                res = (vu, vi, len(vu))
+                _RO_VIEW_CACHE[key] = res
+                return res
+        return None
 
     def alloc(self, n: int) -> int:
         size = (int(n) + 15) & ~15
@@ -826,68 +1002,80 @@ class _FastAudioVM:
         return base
 
     def rdmem(self, addr: int, size: int) -> int:
-        if _AUD_VA <= addr < 0x40204988:
+        if addr < self._ro_hi:
+            for b, e, seg, u32 in self._ro_fast:
+                if b <= addr < e:
+                    off = addr - b
+                    if size == 4 and not (off & 3) and u32 is not None:
+                        return u32[off >> 2]
+                    if size == 1:
+                        return seg[off]
+                    if off + size <= len(seg):
+                        if size == 4:
+                            return int(_STRUCT_I.unpack_from(seg, off)[0])
+                        if size == 8:
+                            return int(_STRUCT_Q.unpack_from(seg, off)[0])
+                        if size == 2:
+                            return int(_STRUCT_H.unpack_from(seg, off)[0])
+                    return int.from_bytes(seg[off : off + size].ljust(size, b"\x00"), "little")
+        if _AUD_VA <= addr < self.vend:
             off = addr - _AUD_VA
             idx = off >> 2
             if size == 4 and (off & 3) == 0:
                 return self.vreg[idx]
             return (self.vreg[idx] >> ((off & 3) << 3)) & ((1 << (size << 3)) - 1)
+        if 0x300FE000 <= addr < _AUD_RBP:
+            return self.frame.get(_AUD_RBP - addr, 0) & ((1 << (size << 3)) - 1)
+        if addr in self.globals:
+            return self.globals[addr] & ((1 << (size << 3)) - 1)
         if _AUD_SLOT_BASE <= addr < 0x40948000:
             rel = addr - _AUD_SLOT_BASE
             buf = self.slot_arr[rel >> 15]
             off = rel & 0x7FFF
             if size == 4:
-                return struct.unpack_from("<I", buf, off)[0]
+                return int(_STRUCT_I.unpack_from(buf, off)[0])
             if size == 1:
                 return buf[off]
             if size == 8:
-                return struct.unpack_from("<Q", buf, off)[0]
-            return struct.unpack_from("<H", buf, off)[0]
-        if 0x300FE000 <= addr < _AUD_RBP:
-            val = self.frame.get(_AUD_RBP - addr, 0)
-            return val if size == 8 else (val & ((1 << (size << 3)) - 1))
+                return int(_STRUCT_Q.unpack_from(buf, off)[0])
+            return int(_STRUCT_H.unpack_from(buf, off)[0])
         if addr >= _AUD_HEAP_BASE:
             if 0x50000000 <= addr < 0x50020000:
                 off = addr - 0x50000000
                 if size == 4:
-                    return struct.unpack_from("<I", self.zero, off)[0]
-                if size == 1:
-                    return self.zero[off]
-                if size == 8:
-                    return struct.unpack_from("<Q", self.zero, off)[0]
-                return struct.unpack_from("<H", self.zero, off)[0]
+                    return int(_STRUCT_I.unpack_from(self.zero, off)[0])
+                return int.from_bytes(self.zero[off : off + size], "little")
             for hb, he, blk in self.heap:
                 if hb <= addr < he:
                     off = addr - hb
                     if off + size <= len(blk):
                         if size == 4:
-                            return struct.unpack_from("<I", blk, off)[0]
+                            return int(_STRUCT_I.unpack_from(blk, off)[0])
                         if size == 1:
                             return blk[off]
                         if size == 8:
-                            return struct.unpack_from("<Q", blk, off)[0]
-                        return struct.unpack_from("<H", blk, off)[0]
+                            return int(_STRUCT_Q.unpack_from(blk, off)[0])
+                        return int(_STRUCT_H.unpack_from(blk, off)[0])
                     return int.from_bytes(blk[off : off + size].ljust(size, b"\x00"), "little")
             return 0
-        g = self.globals.get(addr)
-        if g is not None:
-            return g & ((1 << (size << 3)) - 1)
-        for base, end, seg in self._img_segs:
-            if base <= addr < end:
-                off = addr - base
+        for b, e, seg, u32 in self._ro_slow:
+            if b <= addr < e:
+                off = addr - b
+                if size == 4 and not (off & 3) and u32 is not None:
+                    return u32[off >> 2]
                 if off + size <= len(seg):
                     if size == 4:
-                        return struct.unpack_from("<I", seg, off)[0]
+                        return int(_STRUCT_I.unpack_from(seg, off)[0])
                     if size == 1:
                         return seg[off]
                     if size == 8:
-                        return struct.unpack_from("<Q", seg, off)[0]
-                    return struct.unpack_from("<H", seg, off)[0]
+                        return int(_STRUCT_Q.unpack_from(seg, off)[0])
+                    return int(_STRUCT_H.unpack_from(seg, off)[0])
                 return int.from_bytes(seg[off : off + size].ljust(size, b"\x00"), "little")
         return 0
 
     def wrmem(self, addr: int, size: int, val: int) -> None:
-        if _AUD_VA <= addr < 0x40204988:
+        if _AUD_VA <= addr < self.vend:
             off = addr - _AUD_VA
             idx = off >> 2
             if size == 4 and (off & 3) == 0:
@@ -902,13 +1090,13 @@ class _FastAudioVM:
             buf = self.slot_arr[rel >> 15]
             off = rel & 0x7FFF
             if size == 4:
-                struct.pack_into("<I", buf, off, val & _MASK32)
+                _STRUCT_I.pack_into(buf, off, val & _MASK32)
             elif size == 1:
                 buf[off] = val & 0xFF
             elif size == 8:
-                struct.pack_into("<Q", buf, off, val & _MASK64)
+                _STRUCT_Q.pack_into(buf, off, val & _MASK64)
             else:
-                struct.pack_into("<H", buf, off, val & 0xFFFF)
+                _STRUCT_H.pack_into(buf, off, val & 0xFFFF)
             return
         if 0x300FE000 <= addr < _AUD_RBP:
             self.frame[_AUD_RBP - addr] = val & ((1 << (size << 3)) - 1)
@@ -922,88 +1110,214 @@ class _FastAudioVM:
                 if hb <= addr < he:
                     off = addr - hb
                     if size == 4:
-                        struct.pack_into("<I", blk, off, val & _MASK32)
+                        _STRUCT_I.pack_into(blk, off, val & _MASK32)
                     elif size == 1:
                         blk[off] = val & 0xFF
                     elif size == 8:
-                        struct.pack_into("<Q", blk, off, val & _MASK64)
+                        _STRUCT_Q.pack_into(blk, off, val & _MASK64)
                     else:
-                        struct.pack_into("<H", blk, off, val & 0xFFFF)
+                        _STRUCT_H.pack_into(blk, off, val & 0xFFFF)
                     return
             return
         if addr in self.globals:
             self.globals[addr] = val & ((1 << (size << 3)) - 1)
 
 
-def _decode_audio_rk88(rk88: Sequence[int]) -> bytes:
-    groups = [list(rk88[4 * g : 4 * g + 4]) for g in range(22)]
+def _find_rk88_pairs(groups: list[list[int]]) -> list[tuple[int, int, int]]:
+    # Fast greedy pass first; fall back to exact perfect-matching search if a triple collision occurs.
+    compat: list[list[tuple[int, int]]] = [[] for _ in range(22)]
+    for i in range(22):
+        gi = groups[i]
+        for j in range(i + 1, 22):
+            gj = groups[j]
+            x0 = gi[0] ^ gj[0]
+            if (gi[1] ^ gj[1]) == x0 and (gi[2] ^ gj[2]) == x0 and (gi[3] ^ gj[3]) == x0:
+                compat[i].append((j, x0))
+                compat[j].append((i, x0))
     pairs: list[tuple[int, int, int]] = []
     used: set[int] = set()
     for i in range(22):
         if i in used:
             continue
-        for j in range(i + 1, 22):
-            if j in used:
-                continue
-            xs = [groups[i][k] ^ groups[j][k] for k in range(4)]
-            if len(set(xs)) == 1:
-                pairs.append((i, j, xs[0]))
+        for j, xor_val in compat[i]:
+            if j > i and j not in used:
+                pairs.append((i, j, xor_val))
                 used.add(i)
                 used.add(j)
                 break
-    if len(pairs) != 11:
-        raise MediaError("audio RK88 pairing failed", pairs=len(pairs))
+    if len(pairs) == 11:
+        return pairs
+    matched: list[tuple[int, int, int]] = []
+    taken: set[int] = set()
 
-    reps = [p[0] for p in pairs]
-    nxt: dict[int, int] = {}
-    prv: dict[int, int] = {}
+    def _bt(idx: int) -> bool:
+        while idx < 22 and idx in taken:
+            idx += 1
+        if idx == 22:
+            return len(matched) == 11
+        taken.add(idx)
+        for j, xor_val in compat[idx]:
+            if j > idx and j not in taken:
+                taken.add(j)
+                matched.append((idx, j, xor_val))
+                if _bt(idx + 1):
+                    return True
+                matched.pop()
+                taken.remove(j)
+        taken.remove(idx)
+        return False
+
+    if _bt(0):
+        return matched
+    raise MediaError("audio RK88 pairing failed", pairs=len(pairs))
+
+
+def _find_rk88_chains(groups: list[list[int]], reps: list[int]) -> list[list[int]]:
+    adj: dict[int, list[int]] = {}
+    indeg: dict[int, int] = {r: 0 for r in reps}
+    total_edges = 0
     for a in reps:
+        ga = groups[a]
         for b in reps:
             if a == b:
                 continue
-            diffs = [groups[b][j] ^ groups[b][j - 1] ^ groups[a][j] for j in (1, 2, 3)]
-            if len(set(diffs)) == 1:
-                nxt[a] = b
-                prv[b] = a
-    starts = [r for r in nxt if r not in prv]
-    if len(starts) != 1:
-        raise MediaError("audio RK88 chain start ambiguous", starts=len(starts))
-    chain = [starts[0]]
-    while chain[-1] in nxt:
-        chain.append(nxt[chain[-1]])
-    if len(chain) != 9:
-        raise MediaError("audio RK88 chain length mismatch", length=len(chain))
-    rem = [r for r in reps if r not in chain]
+            gb = groups[b]
+            d1 = gb[1] ^ gb[0] ^ ga[1]
+            if (gb[2] ^ gb[1] ^ ga[2]) == d1 and (gb[3] ^ gb[2] ^ ga[3]) == d1:
+                adj.setdefault(a, []).append(b)
+                indeg[b] = indeg.get(b, 0) + 1
+                total_edges += 1
+    if total_edges == 0:
+        raise MediaError("audio RK88 chain has no valid edges (wrong VM or track type)", edges=0, starts=0)
+    starts = [r for r in adj if indeg.get(r, 0) == 0]
+    if len(starts) == 1 and all(len(vs) == 1 for vs in adj.values()):
+        chain = [starts[0]]
+        seen = {starts[0]}
+        while chain[-1] in adj:
+            nxt_node = adj[chain[-1]][0]
+            if nxt_node in seen:
+                break
+            seen.add(nxt_node)
+            chain.append(nxt_node)
+        if len(chain) == 9:
+            return [chain]
+    # General simple-path search handles accidental spurious edges or cycles.
+    ordered_roots = starts + [r for r in adj if r not in starts]
+    chains: list[list[int]] = []
 
-    for r0_id, r10_id in ((rem[0], rem[1]), (rem[1], rem[0])):
-        g0 = groups[r0_id]
-        g1 = groups[chain[0]]
-        dk0_1 = _mc_word(_apply_diag8(_AUD_M_INV, g1[1] ^ g1[0]))
-        dk0_2 = _mc_word(_apply_diag8(_AUD_M_INV, g1[2] ^ g1[1]))
-        dk0_3 = _mc_word(_apply_diag8(_AUD_M_INV, g1[3] ^ g1[2]))
-        c0_1 = _apply_diag8(_AUD_M_INV, g0[1]) ^ dk0_1
-        c0_2 = _apply_diag8(_AUD_M_INV, g0[2]) ^ dk0_2
-        c0_3 = _apply_diag8(_AUD_M_INV, g0[3]) ^ dk0_3
-        if not (c0_1 == c0_2 == c0_3):
+    def _dfs(node: int, path: list[int], visited: set[int]) -> None:
+        if len(path) == 9:
+            chains.append(list(path))
+            return
+        for nb in adj.get(node, ()):
+            if nb not in visited:
+                visited.add(nb)
+                path.append(nb)
+                _dfs(nb, path, visited)
+                path.pop()
+                visited.remove(nb)
+
+    for root in ordered_roots:
+        _dfs(root, [root], {root})
+    if not chains:
+        raise MediaError("audio RK88 chain start ambiguous", starts=len(starts), edges=total_edges)
+    return chains
+
+
+def _decode_rk88(rk88: Sequence[int], m_inv: Mapping[int, Sequence[int]]) -> bytes:
+    groups = [list(rk88[4 * g : 4 * g + 4]) for g in range(22)]
+    pairs = _find_rk88_pairs(groups)
+    reps = [p[0] for p in pairs]
+    chains = _find_rk88_chains(groups, reps)
+    for chain in chains:
+        rem = [r for r in reps if r not in chain]
+        if len(rem) != 2:
             continue
-        dk0_0 = _apply_diag8(_AUD_M_INV, g0[0]) ^ c0_1
-        k0 = b"".join(w.to_bytes(4, "big") for w in (dk0_0, dk0_1, dk0_2, dk0_3))
-        sched = _aes128_eq_dec_schedule(k0)
-        order = [r0_id] + chain + [r10_id]
-        ok_rounds = 0
-        for r_idx, gid in enumerate(order):
-            ms = [_apply_diag8(_AUD_M_INV, groups[gid][j]) ^ sched[r_idx][j] for j in range(4)]
-            if len(set(ms)) == 1:
-                ok_rounds += 1
-        if ok_rounds == 11:
-            return k0
+        g1 = groups[chain[0]]
+        dk0_1 = _mc_word(_apply_diag8(m_inv, g1[1] ^ g1[0]))
+        dk0_2 = _mc_word(_apply_diag8(m_inv, g1[2] ^ g1[1]))
+        dk0_3 = _mc_word(_apply_diag8(m_inv, g1[3] ^ g1[2]))
+        for r0_id, r10_id in ((rem[0], rem[1]), (rem[1], rem[0])):
+            g0 = groups[r0_id]
+            c0_1 = _apply_diag8(m_inv, g0[1]) ^ dk0_1
+            c0_2 = _apply_diag8(m_inv, g0[2]) ^ dk0_2
+            c0_3 = _apply_diag8(m_inv, g0[3]) ^ dk0_3
+            if not (c0_1 == c0_2 == c0_3):
+                continue
+            dk0_0 = _apply_diag8(m_inv, g0[0]) ^ c0_1
+            k0 = b"".join(w.to_bytes(4, "big") for w in (dk0_0, dk0_1, dk0_2, dk0_3))
+            sched = _aes128_eq_dec_schedule(k0)
+            order = [r0_id] + chain + [r10_id]
+            ok_rounds = 0
+            for r_idx, gid in enumerate(order):
+                ms = [_apply_diag8(m_inv, groups[gid][j]) ^ sched[r_idx][j] for j in range(4)]
+                if len(set(ms)) == 1:
+                    ok_rounds += 1
+            if ok_rounds == 11:
+                return k0
     raise MediaError("audio RK88 failed AES-128 key-schedule verification")
 
 
-def derive_audio_key_iv(sinf2_bytes: bytes, *, max_steps: int = 5_000_000) -> tuple[bytes, bytes, int]:
-    """Derive (key16, iv16, block_steps) for a Classic audio or subtitle track from sinf2."""
+def _decode_audio_rk88(rk88: Sequence[int]) -> bytes:
+    return _decode_rk88(rk88, _AUD_M_INV)
+
+
+def _decode_text_rk88(rk88: Sequence[int]) -> bytes:
+    return _decode_rk88(rk88, _TEXT_M_INV)
+
+
+def derive_text_key_iv(sinf2_bytes: bytes, *, max_steps: int = 10_000_000) -> tuple[bytes, bytes, int]:
+    """Derive (key16, iv16, block_steps) for a Classic text/subtitle track (TT=0x23) via VM #3."""
     iv, sinf_iv, sinf_body = parse_audio_sinf2(sinf2_bytes)
-    vreg_init, img_segs, blocks = _get_audio_runtime()
+    vreg_init, img_segs, run_vm = _get_text_runtime()
+    machine = _FastAudioVM(vreg_init, img_segs, globals_init=_TEXT_GLOBALS)
+    machine.slots["198"][:512] = sinf_iv + bytes(512 - len(sinf_iv))
+    machine.slots["548"][:512] = sinf_body + bytes(512 - len(sinf_body))
+    sd = _AUD_SLOTS["d80"]
+    slot_d80 = machine.slots["d80"]
+    for i in range(512):
+        slot_d80[i] = _D80_CONST[i] ^ (((-31 * (sd + i)) & 0xFF) ^ 0xBB)
+    rk_addr = machine.alloc(0x8000)
+    machine.frame[0x368] = _AUD_VA
+    machine.frame[0x198] = _AUD_SLOTS["198"]
+    machine.frame[0x548] = _AUD_SLOTS["548"]
+    machine.frame[0xD80] = _AUD_SLOTS["d80"]
+    machine.frame[0xEF0] = rk_addr
+    machine.frame[0x0D4] = 320 ^ _K_ENC
+    machine.regs.update(
+        {
+            "rax": _TEXT_ENTRY,
+            "rbx": 0x0,
+            "rcx": 0x148680,
+            "rdx": 0x8D442408,
+            "rsi": 0x41C3A3CA,
+            "rdi": 0x8BEF4FE0,
+            "rbp": _AUD_RBP,
+            "rsp": _AUD_RBP - 0x6078,
+            "r8": _K_ENC,
+            "r9": 0x5674D6,
+            "r10": 0x0,
+            "r11": 0x5C44D8A8,
+            "r12": 0x7A921D66,
+            "r13": 0x279,
+            "r14": _TEXT_VREG_LEN,
+            "r15": 0x27A,
+        }
+    )
+    _, steps = run_vm(machine, entry=_TEXT_ENTRY, max_steps=max_steps)
+    if len(machine.rk) < 88:
+        raise MediaError("text sinf2 VM did not emit 88 RK words", emitted=len(machine.rk), steps=steps)
+    rk = [machine.rk[i] for i in range(88)]
+    key = _decode_text_rk88(rk)
+    return key, iv, steps
+
+
+def derive_audio_key_iv(sinf2_bytes: bytes, *, max_steps: int = 5_000_000) -> tuple[bytes, bytes, int]:
+    """Derive (key16, iv16, block_steps) for a Classic audio (TT=0x24) or subtitle (TT=0x23) track from sinf2."""
+    if sinf2_track_type(sinf2_bytes) == _TT_TEXT:
+        return derive_text_key_iv(sinf2_bytes, max_steps=max(max_steps, 10_000_000))
+    iv, sinf_iv, sinf_body = parse_audio_sinf2(sinf2_bytes)
+    vreg_init, img_segs, blocks, run_vm = _get_audio_runtime()
     machine = _FastAudioVM(vreg_init, img_segs)
     machine.slots["198"][:512] = sinf_iv + bytes(512 - len(sinf_iv))
     machine.slots["548"][:512] = sinf_body + bytes(512 - len(sinf_body))
@@ -1023,18 +1337,21 @@ def derive_audio_key_iv(sinf2_bytes: bytes, *, max_steps: int = 5_000_000) -> tu
     machine.regs["r15"] = 1044
     machine.regs["r12"] = 0xD66A911F
 
-    rip = 0x567683
-    steps = 0
-    while steps < max_steps and len(machine.rk) < 88:
-        if rip == 0x5679C7:
-            machine.rk[machine.regs["rcx"]] = machine.rdmem(
-                (machine.regs["rdx"] + machine.regs["rsi"] * 4) & _MASK64, 4
-            )
-        fn = blocks.get(rip)
-        if fn is None:
-            raise MediaError(f"audio VM reached unmapped block {rip:#x}", steps=steps)
-        rip = fn(machine)
-        steps += 1
+    if run_vm is not None:
+        _, steps = run_vm(machine, entry=0x567683, max_steps=max_steps)
+    else:
+        rip = 0x567683
+        steps = 0
+        while steps < max_steps and len(machine.rk) < 88:
+            if rip == 0x5679C7:
+                machine.rk[machine.regs["rcx"]] = machine.rdmem(
+                    (machine.regs["rdx"] + machine.regs["rsi"] * 4) & _MASK64, 4
+                )
+            fn = blocks.get(rip)
+            if fn is None:
+                raise MediaError(f"audio VM reached unmapped block {rip:#x}", steps=steps)
+            rip = fn(machine)
+            steps += 1
 
     if len(machine.rk) < 88:
         raise MediaError("audio sinf2 VM did not emit 88 RK words", emitted=len(machine.rk), steps=steps)
@@ -1044,13 +1361,50 @@ def derive_audio_key_iv(sinf2_bytes: bytes, *, max_steps: int = 5_000_000) -> tu
 
 
 def derive_track_key_iv(sinf2_bytes: bytes, track: str = "audio") -> tuple[bytes, bytes, int]:
-    """Derive (key16, iv16, steps) for a Classic track (audio, video, or subtitle)."""
+    """Derive (key16, iv16, steps) for a Classic track (audio, video, or subtitle/text/clcp)."""
     normalized = track.strip().lower()
+    if normalized not in ("video", "audio", "subtitle", "text", "clcp"):
+        raise ValueError("track must be 'audio', 'video', or 'subtitle'")
+    tt = sinf2_track_type(sinf2_bytes)
+    if tt == _TT_TEXT:
+        return derive_text_key_iv(sinf2_bytes)
+    if tt == _TT_AUDIO:
+        return derive_audio_key_iv(sinf2_bytes)
     if normalized == "video":
         return derive_video_key_iv(sinf2_bytes)
-    if normalized in ("audio", "subtitle"):
-        return derive_audio_key_iv(sinf2_bytes)
-    raise ValueError("track must be 'audio', 'video', or 'subtitle'")
+    if normalized in ("subtitle", "text", "clcp"):
+        return derive_text_key_iv(sinf2_bytes)
+    return derive_audio_key_iv(sinf2_bytes)
+
+
+def _resolve_sinf_tracks(
+    entries: Sequence[tuple[int, bytes]],
+    *,
+    is_video: bool,
+) -> list[tuple[int, str, bytes]]:
+    ordered = sorted(entries, key=lambda pair: pair[0])
+    if not is_video and len(ordered) == 1:
+        tid, raw = ordered[0]
+        return [(tid, "audio", raw)]
+    tts = [sinf2_track_type(raw) for _tid, raw in ordered]
+    if len(ordered) > 1 and all(tt is not None for tt in tts) and len(set(tts)) == len(tts):
+        resolved: list[tuple[int, str, bytes]] = []
+        for (tid, raw), tt in zip(ordered, tts):
+            assert tt is not None
+            resolved.append((tid, _TT_TO_TRACK[tt], raw))
+        return resolved
+    fallback: list[tuple[int, str, bytes]] = []
+    for tid, raw in ordered:
+        if tid == 1 and is_video:
+            track = "video"
+        elif tid == 2 or (tid == 1 and not is_video):
+            track = "audio"
+        elif tid == 3:
+            track = "subtitle"
+        else:
+            continue
+        fallback.append((tid, track, raw))
+    return fallback
 
 
 def derive_asset_keys(
@@ -1075,23 +1429,8 @@ def derive_asset_keys(
         raise MediaError("Classic asset contains no sinf2 entries")
 
     results: dict[str, TrackKeyMaterial] = {}
-    if not is_video and len(normalized_entries) == 1:
-        tid, sinf2 = normalized_entries[0]
-        _log.info("classic: deriving audio key via sinf2 VM (id=%d)...", tid)
-        key, iv, steps = derive_audio_key_iv(sinf2)
-        results["audio"] = TrackKeyMaterial(track_id=tid, track="audio", key=key, iv=iv, steps=steps)
-        return results
-
-    for tid, sinf2 in sorted(normalized_entries, key=lambda pair: pair[0]):
-        if tid == 1 and is_video:
-            track = "video"
-        elif tid == 2 or (tid == 1 and not is_video):
-            track = "audio"
-        elif tid == 3:
-            if not include_subtitles:
-                continue
-            track = "subtitle"
-        else:
+    for tid, track, sinf2 in _resolve_sinf_tracks(normalized_entries, is_video=is_video):
+        if track == "subtitle" and not include_subtitles:
             continue
         _log.info("classic: deriving %s key via sinf2 VM (id=%d)...", track, tid)
         key, iv, steps = derive_track_key_iv(sinf2, track)
@@ -1250,14 +1589,9 @@ def verify_classic_chunks(
 def describe_classic_asset(asset: ClassicAsset) -> dict:
     """Return a clean summary dict for a ClassicAsset (used by --list-variants / --dry-run)."""
     tier, resolution = _VIDEO_FLAVOR_META.get(asset.flavor.lower(), (asset.flavor or "classic", ""))
-    track_names: list[str] = []
-    for tid in asset.track_ids:
-        if tid == 1 and asset.is_video:
-            track_names.append("video")
-        elif tid == 2 or (tid == 1 and not asset.is_video):
-            track_names.append("audio")
-        elif tid == 3:
-            track_names.append("subtitle")
+    resolved = _resolve_sinf_tracks(asset.sinfs, is_video=asset.is_video)
+    order_rank = {"video": 0, "audio": 1, "subtitle": 2}
+    track_names = [t for _tid, t, _raw in sorted(resolved, key=lambda x: order_rank.get(x[1], 99))]
     return {
         "protocol": "classic",
         "flavor": asset.flavor,
