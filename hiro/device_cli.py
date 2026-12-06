@@ -19,9 +19,11 @@ from .device_admin import (
     verify_device,
 )
 from .errors import HiroError
+from .log import get_logger, setup_logging
 from .runtime import Runtime
 
 DEFAULT_STATE = Path("state")
+_log = get_logger("device")
 
 
 def _resolve_target(args) -> str:
@@ -211,26 +213,58 @@ def register_device_commands(
     return device
 
 
+def _add_logging_arguments(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    default = argparse.SUPPRESS if suppress_default else False
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=default,
+        help="Enable verbose DEBUG logging on stderr (includes sanitized HTTP requests).",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=default,
+        help="Suppress progress logs on stderr (errors only).",
+    )
+
+
+def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for subparser in action.choices.values():
+                _add_logging_arguments(subparser, suppress_default=True)
+                _attach_logging_to_subparsers(subparser)
+
+
 def build_device_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hiro", description="Hiro device identity management.")
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
+    _add_logging_arguments(parser, suppress_default=False)
     sub = parser.add_subparsers(dest="command", required=True)
     register_device_commands(sub)
+    _attach_logging_to_subparsers(parser)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_device_parser()
     args = parser.parse_args(argv)
+    setup_logging(
+        verbose=bool(getattr(args, 'verbose', False)),
+        quiet=bool(getattr(args, 'quiet', False)),
+    )
     try:
         return args.func(args)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
     except HiroError as error:
-        print(f"[ERROR] {error}", file=sys.stderr)
+        _log.error("%s", error)
         return 2
     except Exception as exc:  # boundary: report and fail cleanly
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        _log.error("%s", exc)
         return 1
 
 

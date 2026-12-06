@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -26,6 +27,8 @@ from .backends.port import (
 from .auth_types import SessionProfile
 from .errors import ConfigError, FpsError, PlaylistError, service_error_hint
 from .identity import DeviceIdentity, identity_from_username
+from .log import format_bytes, get_logger, mask_dsid, sanitize_url
+from .media_pipeline import segment_progress_context
 from .live import (
     FPS_CERT_URL,
     download_and_decrypt,
@@ -59,6 +62,80 @@ class _CallableClock:
     def update_from_headers(self, headers) -> float:
         return 0.0
 
+
+_log = get_logger('runtime')
+_http_log = get_logger('http')
+
+
+def _log_fps_cert(cert_info: dict | None) -> None:
+    if not isinstance(cert_info, dict):
+        return
+    cert_source = cert_info.get('source')
+    cert_loc = cert_info.get('path', '')
+    if cert_source == 'fetched':
+        _log.info('FPS certificate fetched and cached at %s', cert_loc)
+    elif cert_source == 'cache':
+        _log.info('FPS certificate loaded from cache: %s', cert_loc)
+    elif cert_source == 'explicit':
+        _log.info('FPS certificate loaded from --cert: %s', cert_loc)
+
+
+def _extract_track_title(doc: dict | None) -> str:
+    if not isinstance(doc, dict):
+        return ''
+    items = doc.get('songList')
+    item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else doc
+    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    for container in (meta, item, doc):
+        for key in ('itemName', 'songName', 'name', 'title'):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ''
+
+
+class _LoggingHttpProxy:
+    """Thin wrapper around Runtime.http for request-level DEBUG logging without modifying net.py."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def request(self, method: str, url: str, *, headers: dict | None = None, body: bytes | None = None):
+        method_upper = str(method).upper()
+        t0 = time.monotonic()
+        try:
+            response = self._inner.request(method, url, headers=headers, body=body)
+        except Exception as exc:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            _http_log.debug(
+                'HTTP %s %s -> error (%s) in %.0fms',
+                method_upper,
+                sanitize_url(str(url)),
+                type(exc).__name__,
+                elapsed_ms,
+            )
+            raise
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        status = getattr(response, 'status', None)
+        resp_body = getattr(response, 'body', b'') or b''
+        _http_log.debug(
+            'HTTP %s %s -> %s (%d B, %.0fms)',
+            method_upper,
+            sanitize_url(str(url)),
+            status,
+            len(resp_body),
+            elapsed_ms,
+        )
+        return response
+
+    def get(self, url: str, **kwargs):
+        return self.request('GET', url, **kwargs)
+
+    def post(self, url: str, body: bytes, **kwargs):
+        return self.request('POST', url, body=body, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
 
 @dataclass
 class Runtime:
@@ -165,11 +242,13 @@ class Runtime:
 
     def provision_device(self, username: str, start_url: str | None = None,
                          start_headers: dict | None = None) -> DeviceProfile:
+        _log.info('device: provisioning new profile (state=%s, backend=%s)', self.state_dir, self.backend_name)
         self.backend().provision(self.state_dir, device='mac', username=username,
                                  start_url=start_url, start_headers=start_headers)
         profile = self.device()
         if profile is None:
             raise ConfigError('provisioning produced no device.json')
+        _log.info('device: profile ready (storefront=%s, state=%s)', profile.storefront, self.state_dir)
         return profile
 
     def import_device(self, directory, name: str = 'adi.pb', *,
@@ -242,8 +321,9 @@ class Runtime:
 
     # ---- sap + store ----
     def _http_callable(self):
+        proxy = _LoggingHttpProxy(self.http)
         def call(url, body, headers, method='POST'):
-            return self.http.request(method, url, headers=headers, body=body or None)
+            return proxy.request(method, url, headers=headers, body=body or None)
         return call
 
     def store_client(self, profile: DeviceProfile, sap, *, platform: str = 'android'):
@@ -270,6 +350,12 @@ class Runtime:
         # 仅在显式 use_pet=True（--use-pet）时启用 GSA + PET，缺少主设备档案或 PET 凭据时明确报错而非静默回落。
         enable_pet = use_pet is True
         requires_profile = self._backend_requires_store_profile(store_state)
+        _log.info(
+            'login: starting %s sign-in (platform=%s, backend=%s)',
+            'gsa-pet' if enable_pet else 'direct',
+            platform or 'auto',
+            self.backend_name,
+        )
         account = None
         if enable_pet:
             if requires_profile and not (self.state_dir / 'device.json').exists():
@@ -279,6 +365,7 @@ class Runtime:
                     + '）；请先通过 `hiro device new/import` 准备主设备档案，'
                     '或省略 --use-pet 直接使用默认密码直连登录'
                 )
+            _log.info('login: authenticating GSA account for PET')
             account = backend.account_login(self.state_dir, email, password, two_factor,
                                             verification=verification)
             credentials = account.store_credentials if account else None
@@ -287,6 +374,7 @@ class Runtime:
                     '显式 PET 登录（--use-pet）未能从 GSA 获取 store 凭据（PET）；'
                     '请确认主设备档案与商店设备档案有效，或省略 --use-pet 直接使用默认密码直连登录'
                 )
+            _log.info('login: GSA authentication complete')
             mode = 'pet'
         else:
             mode = 'direct'
@@ -302,6 +390,7 @@ class Runtime:
         }
         if platform is not None:
             store_kwargs['platform'] = platform
+        _log.info('login: signing in to store (mode=%s)', mode)
         session = backend.store_login(**store_kwargs)
         session_file = (
             Path(session_out).expanduser()
@@ -324,6 +413,12 @@ class Runtime:
                 storefront=session.storefront,
                 user_agent=session.user_agent,
             )
+        _log.info(
+            'login: session saved to %s (storefront=%s, dsid=%s)',
+            session_file,
+            session.storefront,
+            mask_dsid(session.dsid) or 'n/a',
+        )
         return {'adsid': account.adsid if account else '',
                 'dsid': session.dsid,
                 'storefront': session.storefront,
@@ -377,9 +472,19 @@ class Runtime:
         if not session.guid and getattr(store_profile, 'guid', None):
             session.guid = store_profile.guid
 
+        self._fps_cert_logged = False
         link = parse_link(url)
         adam_id = link.track_id or link.resource_id
+        _log.info(
+            'link: kind=%s id=%s quality=%s source=%s',
+            link.kind,
+            adam_id,
+            quality,
+            normalized_source,
+        )
         certificate, cert_info = _resolve_fps_certificate(self, cert_path=cert_path, http=traced_http)
+        _log_fps_cert(cert_info)
+        self._fps_cert_logged = True
         target = out or 'out.mp4'
         Path(target).parent.mkdir(parents=True, exist_ok=True)
 
@@ -399,7 +504,20 @@ class Runtime:
                     raise PlaylistError(f'{error.args[0]} — {hint}', **error.detail) from error
                 raise
             disp_ckc = dispatch_content_key(doc)
+            track_title = _extract_track_title(doc)
+            _log.info(
+                'dispatch: id=%s%s%s',
+                adam_id,
+                f' track={track_title!r}' if track_title else '',
+                ' (inline CKC)' if disp_ckc else '',
+            )
             variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
+            _log.info(
+                'master: selected %s (%s, %d kbps)',
+                quality,
+                variant.audio or variant.codecs,
+                int(variant.bandwidth // 1000),
+            )
             media = fetch_media_playlist(traced_http, variant_url, headers=cdn_headers)
 
             unique_uris: list[str] = []
@@ -410,6 +528,13 @@ class Runtime:
                 unique_uris.append(media.key.uri)
             if not unique_uris:
                 raise ConfigError('media playlist has no key URI')
+            part_count = len(getattr(media, 'parts', ()) or media.segments)
+            _log.info(
+                'media: %d segments%s, %d key(s)',
+                part_count,
+                ' (+init)' if media.map_uri else '',
+                len(unique_uris),
+            )
 
             effective_guid = getattr(store_profile, 'guid', None) or session.guid or store_profile.store_id
             keys_by_uri = {}
@@ -419,11 +544,19 @@ class Runtime:
                     spck=spck, seed=seed,
                     ckc=disp_ckc if (disp_ckc and len(unique_uris) == 1) else None,
                 )
-            primary = keys_by_uri[unique_uris[-1]]
-            path = download_and_decrypt(
-                traced_http, media, primary.key, primary.iv, variant_url, target,
-                headers=cdn_headers, keys_by_uri=keys_by_uri,
+            _log.info(
+                'ckc: acquired %d content key(s)%s',
+                len(keys_by_uri),
+                ' (inline)' if (disp_ckc and len(unique_uris) == 1) else '',
             )
+            primary = keys_by_uri[unique_uris[-1]]
+            with segment_progress_context(part_count):
+                path = download_and_decrypt(
+                    traced_http, media, primary.key, primary.iv, variant_url, target,
+                    headers=cdn_headers, keys_by_uri=keys_by_uri,
+                )
+            out_bytes = path.stat().st_size
+            _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
             return {
                 'source': normalized_source,
                 'link': link.to_dict(),
@@ -432,27 +565,44 @@ class Runtime:
                 'key_uri': primary.key_uri,
                 'key_uris': list(keys_by_uri.keys()),
                 'output': str(path),
-                'bytes': path.stat().st_size,
+                'bytes': out_bytes,
                 'control_requests': control_requests,
                 'media_request_count': media_request_count,
                 'fps_cert': cert_info,
             }
 
-        developer_token = request_developer_token(client, session, self.http)
+        developer_token = request_developer_token(client, session, _LoggingHttpProxy(self.http))
         media_token = request_media_user_token(client, session, developer_token, self.clock.now())
+        _log.info('dispatch: developer/media tokens acquired (id=%s)', adam_id)
         master_url = request_master_playlist(
             traced_http, developer_token, media_token, adam_id, self.user_agent,
         )
         variant, variant_url = select_variant(traced_http, master_url, quality)
+        _log.info(
+            'master: selected %s (%s, %d kbps)',
+            quality,
+            variant.audio or variant.codecs,
+            int(variant.bandwidth // 1000),
+        )
         media = fetch_media_playlist(traced_http, variant_url)
         if media.key is None:
             raise ConfigError('media playlist has no key URI')
+        part_count = len(getattr(media, 'parts', ()) or media.segments)
+        _log.info(
+            'media: %d segments%s, 1 key(s)',
+            part_count,
+            ' (+init)' if media.map_uri else '',
+        )
         material = request_ckc(
             client, session, media.key.uri, adam_id, certificate, store_profile.store_id,
             spck=spck, seed=seed,
         )
-        path = download_and_decrypt(traced_http, media, material.key, material.iv,
-                                    variant_url, target)
+        _log.info('ckc: acquired 1 content key(s)')
+        with segment_progress_context(part_count):
+            path = download_and_decrypt(traced_http, media, material.key, material.iv,
+                                        variant_url, target)
+        out_bytes = path.stat().st_size
+        _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
             'source': normalized_source,
             'link': link.to_dict(),
@@ -461,7 +611,7 @@ class Runtime:
             'key_uri': material.key_uri,
             'key_uris': [material.key_uri],
             'output': str(path),
-            'bytes': path.stat().st_size,
+            'bytes': out_bytes,
             'control_requests': control_requests,
             'media_request_count': media_request_count,
             'fps_cert': cert_info,

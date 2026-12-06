@@ -1,11 +1,29 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from pathlib import Path
 
 from .crypto import BLOCK, cbc_encrypt
 from .errors import MediaError
+from .log import format_bytes, get_logger
 from .media import Box, decrypt_fragment, find_path, iter_boxes, parse_tenc, parse_tenc_entries, strip_protection
 
+_log = get_logger('media')
+_STREAM_TOTAL_SEGMENTS: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    'hiro_stream_total_segments',
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def segment_progress_context(total_segments: int | None):
+    """Provide total segment count to write_plaintext_stream without changing caller signatures."""
+    token = _STREAM_TOTAL_SEGMENTS.set(total_segments)
+    try:
+        yield
+    finally:
+        _STREAM_TOTAL_SEGMENTS.reset(token)
 
 def parse_segment(segment: bytes):
     # Returns (moof bytes, mdat start offset, mdat bytes) for one media segment.
@@ -55,7 +73,17 @@ def write_plaintext(path, init: bytes, segments, key: bytes, iv: bytes | None = 
     return target
 
 
-def write_plaintext_stream(path, init: bytes, segments, key: bytes, iv: bytes | None = None, *, strip: bool = True, segment_keys=None) -> Path:
+def write_plaintext_stream(
+    path,
+    init: bytes,
+    segments,
+    key: bytes,
+    iv: bytes | None = None,
+    *,
+    strip: bool = True,
+    segment_keys=None,
+    total_segments: int | None = None,
+) -> Path:
     # Same output as write_plaintext, but one segment is held in memory at a time,
     # which matters for full-length lossless tracks. When segment_keys is given,
     # it yields one (key, iv) pair per segment for playlists with key rotation.
@@ -63,14 +91,42 @@ def write_plaintext_stream(path, init: bytes, segments, key: bytes, iv: bytes | 
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     key_iter = iter(segment_keys) if segment_keys is not None else None
+    total = total_segments if total_segments is not None else _STREAM_TOTAL_SEGMENTS.get()
+    if total is None and hasattr(segments, '__len__'):
+        try:
+            total = len(segments)
+        except TypeError:
+            total = None
+    step = max(1, (total + 3) // 4) if (total is not None and total > 0) else 5
+    init_out = strip_protection(init) if strip else init
+    written_bytes = len(init_out)
+    count = 0
+    last_logged = 0
     with target.open('wb') as handle:
-        handle.write(strip_protection(init) if strip else init)
+        handle.write(init_out)
         for segment in segments:
+            count += 1
             if key_iter is not None:
                 seg_key, seg_iv = next(key_iter)
             else:
                 seg_key, seg_iv = key, iv
-            handle.write(decrypt_segment(segment, seg_key, tencs, seg_iv))
+            plain = decrypt_segment(segment, seg_key, tencs, seg_iv)
+            handle.write(plain)
+            written_bytes += len(plain)
+            if total is not None and total > 0:
+                if count % step == 0 or count == total:
+                    pct = min(100, int(round(count * 100.0 / total)))
+                    _log.info('segments: %d/%d (%d%%, %s)', count, total, pct, format_bytes(written_bytes))
+                    last_logged = count
+            elif count % step == 0:
+                _log.info('segments: %d downloaded/decrypted (%s)', count, format_bytes(written_bytes))
+                last_logged = count
+    if count > 0 and count != last_logged:
+        if total is not None and total > 0:
+            pct = min(100, int(round(count * 100.0 / total)))
+            _log.info('segments: %d/%d (%d%%, %s)', count, total, pct, format_bytes(written_bytes))
+        else:
+            _log.info('segments: %d downloaded/decrypted (%s)', count, format_bytes(written_bytes))
     return target
 
 

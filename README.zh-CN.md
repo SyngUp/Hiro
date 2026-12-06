@@ -114,6 +114,10 @@ hiro run "<media-link>" \
 联网命令（`run`、`login`、`doctor --net`、`device new`、`device import`）
 均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项。
 
+所有命令均支持全局日志选项（过程日志统一输出至 `stderr`，保持 `stdout` JSON 纯净）：
+默认输出简洁单行阶段进度（`INFO`），`-v`/`--verbose` 开启 `DEBUG` 并显示脱敏后的逐请求
+HTTP 摘要（method/url/status/耗时），`-q`/`--quiet` 静默进度仅保留错误输出。
+
 执行 `hiro <command> --help` 可查看完整参数说明。
 
 ## 目录结构

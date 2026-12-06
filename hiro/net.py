@@ -1,18 +1,141 @@
 from __future__ import annotations
 
-import gzip
+import importlib.util
 import json
+import _ssl
 import ssl
 import time
-import urllib.error
-import urllib.request
-import zlib
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 
-from .errors import ClockError, NetError
+import httpx
+
+from .errors import ClockError, NetError, ssl_error_hint
 
 DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+
+_ORIGINAL_SSL_CONTEXT = ssl.SSLContext
+_TRUSTSTORE_INJECTED = False
+
+
+def _raw_ssl_context_cls():
+    """Return the unpatched stdlib OpenSSL SSLContext class."""
+    try:
+        import truststore._api as truststore_api
+        orig = getattr(truststore_api, '_original_SSLContext', None)
+        if isinstance(orig, type):
+            return orig
+    except Exception:  # noqa: BLE001 - truststore is optional
+        pass
+    return _ORIGINAL_SSL_CONTEXT
+
+
+def _try_inject_truststore() -> bool:
+    """Activate truststore when installed; silently return False if unavailable."""
+    global _TRUSTSTORE_INJECTED
+    try:
+        import truststore
+    except ImportError:
+        return False
+    if not _TRUSTSTORE_INJECTED:
+        try:
+            truststore.inject_into_ssl()
+            _TRUSTSTORE_INJECTED = True
+        except Exception:  # noqa: BLE001 - fall back to stdlib SSL cleanly
+            return False
+    return True
+
+
+def _new_raw_ssl_context(protocol: int) -> ssl.SSLContext:
+    """Create an unpatched stdlib OpenSSL SSLContext safe after truststore injection."""
+    context = _raw_ssl_context_cls()(protocol)
+    _ssl._SSLContext.options.__set__(
+        context,
+        _ssl._SSLContext.options.__get__(context) | getattr(ssl, 'OP_NO_COMPRESSION', 0),
+    )
+    return context
+
+
+def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLContext, bool]:
+    """Construct the SSLContext and report whether truststore is active for it."""
+    if insecure:
+        context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        _ssl._SSLContext.verify_mode.__set__(context, ssl.CERT_NONE)
+        return context, False
+
+    if cafile:
+        context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
+        _ssl._SSLContext.verify_mode.__set__(context, ssl.CERT_REQUIRED)
+        context.check_hostname = True
+        context.load_verify_locations(cafile=cafile)
+        return context, False
+
+    if _try_inject_truststore():
+        try:
+            import truststore
+            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), True
+        except Exception:  # noqa: BLE001 - fall back to stdlib SSL cleanly
+            pass
+
+    context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
+    _ssl._SSLContext.verify_mode.__set__(context, ssl.CERT_REQUIRED)
+    context.check_hostname = True
+    context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    return context, False
+
+
+def _http2_available() -> bool:
+    return importlib.util.find_spec('h2') is not None
+
+
+def _normalize_proxy(proxy: str | None) -> str | None:
+    if not proxy:
+        return None
+    cleaned = str(proxy).strip()
+    if not cleaned:
+        return None
+    if '://' not in cleaned:
+        return 'http://' + cleaned
+    return cleaned
+
+
+def _is_ssl_cert_error(error: BaseException) -> bool:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ssl.SSLCertVerificationError, ssl.SSLError)):
+            return True
+        text = str(current).lower()
+        if (
+            'certificate_verify_failed' in text
+            or 'certificate verify failed' in text
+            or 'unable to get local issuer certificate' in text
+            or 'self-signed certificate' in text
+            or 'self signed certificate' in text
+            or 'ssl:' in text
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _merge_headers(user_agent: str, headers: dict | None) -> dict[str, str]:
+    defaults = (
+        ('User-Agent', user_agent),
+        ('Accept', '*/*'),
+        ('Accept-Encoding', 'gzip, deflate'),
+    )
+    provided_lower = {str(key).lower() for key in headers} if headers else set()
+    merged: dict[str, str] = {}
+    for key, value in defaults:
+        if key.lower() not in provided_lower:
+            merged[key] = value
+    if headers:
+        for key, value in headers.items():
+            merged[str(key)] = str(value)
+    return merged
 
 
 @dataclass(frozen=True)
@@ -70,50 +193,67 @@ class HttpClient:
         self.clock = clock or Clock()
         self.timeout = timeout
         self.user_agent = user_agent
-        self.context = ssl.create_default_context(cafile=cafile)
-        if insecure:
-            self.context.check_hostname = False
-            self.context.verify_mode = ssl.CERT_NONE
+        self.context, self.truststore_active = _build_ssl_context(cafile, insecure)
         self.proxy = proxy
-        handlers = [urllib.request.HTTPSHandler(context=self.context)]
-        if proxy:
-            handlers.append(urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
-        self.opener = urllib.request.build_opener(*handlers)
+        self.http2 = _http2_available()
+        normalized_proxy = _normalize_proxy(proxy)
+        client_kwargs: dict[str, object] = {
+            'verify': self.context,
+            'timeout': self.timeout,
+            'http2': self.http2,
+            'trust_env': True,
+        }
+        if normalized_proxy is not None:
+            client_kwargs['proxy'] = normalized_proxy
+        self._client = httpx.Client(**client_kwargs)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> HttpClient:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def request(self, method: str, url: str, *, headers: dict | None = None,
                 body: bytes | None = None) -> Response:
-        merged = {
-            'User-Agent': self.user_agent,
-            'Accept': '*/*',
-            'Accept-Encoding': 'gzip, deflate',
-        }
-        if headers:
-            merged.update(headers)
-        request = urllib.request.Request(url, data=body, headers=merged, method=method.upper())
+        method_upper = method.upper()
+        merged = _merge_headers(self.user_agent, headers)
+        content = None if (method_upper in ('GET', 'HEAD') and not body) else body
+        follow_redirects = method_upper in ('GET', 'HEAD')
         try:
-            with self.opener.open(request, timeout=self.timeout) as reply:
-                raw = reply.read()
-                raw_headers = tuple(reply.headers.items())
-                reply_headers = dict(raw_headers)
-                status = reply.status
-        except urllib.error.HTTPError as error:
-            raw = error.read()
-            raw_headers = tuple(error.headers.items()) if error.headers else ()
-            reply_headers = dict(raw_headers)
-            status = error.code
-        except urllib.error.URLError as error:
-            reason = getattr(error, 'reason', error)
-            raise NetError('transport failure', url=url, reason=str(reason)[:160]) from error
+            reply = self._client.request(
+                method_upper,
+                url,
+                headers=merged,
+                content=content,
+                timeout=self.timeout,
+                follow_redirects=follow_redirects,
+            )
+        except httpx.TimeoutException as error:
+            detail = str(error) or error.__class__.__name__
+            reason = ('timeout: ' + detail)[:160]
+            raise NetError('transport failure', url=url, reason=reason) from error
+        except (httpx.HTTPError, ssl.SSLError, OSError) as error:
+            detail = (str(error) or error.__class__.__name__)[:160]
+            if _is_ssl_cert_error(error):
+                hint = ssl_error_hint(truststore_available=self.truststore_active)
+                reason = f'{detail}; {hint}'
+            else:
+                reason = detail
+            raise NetError('transport failure', url=url, reason=reason) from error
+
+        raw_headers = tuple(reply.headers.multi_items())
+        reply_headers = dict(raw_headers)
         self.clock.update_from_headers(reply_headers)
-        encoding = ''
-        for key, value in reply_headers.items():
-            if key.lower() == 'content-encoding':
-                encoding = value.lower()
-        if encoding == 'gzip':
-            raw = gzip.decompress(raw)
-        elif encoding == 'deflate':
-            raw = zlib.decompress(raw)
-        return Response(status=status, headers=reply_headers, body=raw, url=url, raw_headers=raw_headers)
+        return Response(
+            status=reply.status_code,
+            headers=reply_headers,
+            body=reply.content,
+            url=url,
+            raw_headers=raw_headers,
+        )
 
     def get(self, url: str, **kwargs) -> Response:
         return self.request('GET', url, **kwargs)

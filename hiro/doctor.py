@@ -18,7 +18,7 @@ def tls_report(host: str, timeout: float = 10.0) -> dict:
             with context.wrap_socket(raw, server_hostname=host) as tls:
                 return {'host': host, 'verified': True, 'version': tls.version()}
     except ssl.SSLCertVerificationError as error:
-        return {'host': host, 'verified': False, 'error': 'certificate: ' + str(error.reason or error)}
+        return {'host': host, 'verified': False, 'error': 'certificate: ' + str(getattr(error, 'reason', None) or error)}
     except OSError as error:
         return {'host': host, 'verified': False, 'error': type(error).__name__ + ': ' + str(error)[:80]}
 

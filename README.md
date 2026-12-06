@@ -122,6 +122,11 @@ hiro run "<media-link>" \
 Common network flags supported by online commands (`run`, `login`, `doctor --net`,
 `device new`, `device import`): `--proxy <url>`, `--cacert <pem>`, `--insecure`.
 
+Global logging flags supported by all commands (emitted to `stderr`, keeping `stdout`
+pure JSON): default shows concise single-line stage progress (`INFO`), `-v`/`--verbose`
+enables `DEBUG` with sanitized per-request HTTP summaries, and `-q`/`--quiet` suppresses
+progress output (errors only).
+
 Run `hiro <command> --help` for full option details.
 
 ## Project layout

@@ -87,3 +87,18 @@ def service_error_hint(*codes: object) -> str:
             summary, guidance = SERVICE_ERROR_HINTS[key]
             return f'[{key}] {summary}：{guidance}'
     return ''
+
+
+def ssl_error_hint(*, truststore_available: bool = False) -> str:
+    """Return actionable recovery guidance for TLS/SSL verification failures."""
+    if truststore_available:
+        return (
+            'TLS certificate verification failed (truststore is active); '
+            'ensure your proxy/root CA is trusted by the OS store, '
+            'pass --cacert <ca.pem>, or use --insecure for debugging'
+        )
+    return (
+        'TLS certificate verification failed; '
+        'install truststore (pip install truststore or hiro[system-ca]) to use the OS trust store, '
+        'pass --cacert <ca.pem>, or use --insecure for debugging'
+    )

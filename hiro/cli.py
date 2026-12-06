@@ -25,10 +25,12 @@ from . import spc as spc_mod
 from .device_cli import register_device_commands
 from .errors import HiroError
 from .identity import build_identity, identity_from_username
+from .log import get_logger, setup_logging
 from .runtime import Runtime
 from .urls import parse_link
 
 DEFAULT_STATE = Path('state')
+_log = get_logger('cli')
 
 
 def _identity(args) -> int:
@@ -77,7 +79,7 @@ def _read_secret(path: str | None, prompt: str) -> str:
 def _two_factor(channel: str | None):
     if not channel:
         def prompt() -> str:
-            print('需要 6 位双重认证（2FA）验证码（请在受信设备上查看）：', file=sys.stderr)
+            _log.warning('需要 6 位双重认证（2FA）验证码（请在受信设备上查看）')
             return input('verification code: ').strip()
         return prompt
     if channel.startswith('file:'):
@@ -85,7 +87,7 @@ def _two_factor(channel: str | None):
         target = Path(channel[5:])
 
         def read() -> str:
-            print(f'等待 6 位 2FA 验证码文件：{target}', file=sys.stderr)
+            _log.warning('等待 6 位 2FA 验证码文件：%s', target)
             for _ in range(200):
                 if target.exists():
                     code = target.read_text(encoding='utf-8').strip()
@@ -160,15 +162,15 @@ def _run(args) -> int:
         kwargs['cert_path'] = args.cert
     summary = runtime.run(args.url, args.quality, args.out, **kwargs)
     fps_cert = summary.get('fps_cert') if isinstance(summary, dict) else None
-    if isinstance(fps_cert, dict):
+    if isinstance(fps_cert, dict) and not getattr(runtime, '_fps_cert_logged', False):
         cert_source = fps_cert.get('source')
         cert_loc = fps_cert.get('path', '')
         if cert_source == 'fetched':
-            print(f'[hiro] FPS certificate fetched and cached at {cert_loc}', file=sys.stderr)
+            _log.info('FPS certificate fetched and cached at %s', cert_loc)
         elif cert_source == 'cache':
-            print(f'[hiro] FPS certificate loaded from cache: {cert_loc}', file=sys.stderr)
+            _log.info('FPS certificate loaded from cache: %s', cert_loc)
         elif cert_source == 'explicit':
-            print(f'[hiro] FPS certificate loaded from --cert: {cert_loc}', file=sys.stderr)
+            _log.info('FPS certificate loaded from --cert: %s', cert_loc)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 
@@ -207,12 +209,39 @@ def _doctor(args) -> int:
     return 0
 
 
+def _add_logging_arguments(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    default = argparse.SUPPRESS if suppress_default else False
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=default,
+        help="Enable verbose DEBUG logging on stderr (includes sanitized HTTP requests).",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=default,
+        help="Suppress progress logs on stderr (errors only).",
+    )
+
+
+def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for subparser in action.choices.values():
+                _add_logging_arguments(subparser, suppress_default=True)
+                _attach_logging_to_subparsers(subparser)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hiro",
         description="Pure Python key acquisition and sample decryption toolkit.",
     )
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
+    _add_logging_arguments(parser, suppress_default=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
     identity = sub.add_parser("identity", help="Derive android_id and GUID from an identifier.")
@@ -341,21 +370,26 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--cacert", help="Custom CA certificate bundle path.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     doctor.set_defaults(func=_doctor)
+    _attach_logging_to_subparsers(parser)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    setup_logging(
+        verbose=bool(getattr(args, 'verbose', False)),
+        quiet=bool(getattr(args, 'quiet', False)),
+    )
     try:
         return args.func(args)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
     except HiroError as error:
-        print(f"[ERROR] {error}", file=sys.stderr)
+        _log.error("%s", error)
         return 2
     except Exception as exc:  # boundary: report and fail cleanly
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        _log.error("%s", exc)
         return 1
 
 
