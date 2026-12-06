@@ -18,6 +18,13 @@ from hiro.net import Response
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+# These tests exercise local dev-only helper scripts that are not part of the
+# published source tree; skip the whole module when the helpers are absent.
+if not (REPO_ROOT / "dev" / "tools" / "session_refresh.py").exists() or not (
+    REPO_ROOT / "dev" / "tools" / "prov_then_dispatch.py"
+).exists():
+    raise unittest.SkipTest("dev-only helper scripts are not present in this checkout")
+
 
 def _load_tool(name: str):
     path = REPO_ROOT / "dev" / "tools" / f"{name}.py"
