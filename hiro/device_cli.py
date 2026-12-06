@@ -1,7 +1,8 @@
-"""CLI subcommand registration for `hiro device` identity management."""
+"""CLI subcommand registration for `hiro device` identity and remote slot management."""
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 from pathlib import Path
 import sys
@@ -14,11 +15,13 @@ from .device_admin import (
     export_device,
     import_device_dir,
     list_devices,
+    list_remote_device_slots,
     remove_device,
+    remove_remote_device_slot,
     show_device,
     verify_device,
 )
-from .errors import HiroError
+from .errors import ConfigError, HiroError
 from .log import get_logger, setup_logging
 from .runtime import Runtime
 
@@ -210,7 +213,153 @@ def register_device_commands(
     device_remove.add_argument("--yes", action="store_true", help="Confirm removal after backup.")
     device_remove.set_defaults(func=_device_remove)
 
+    device_slots = device_sub.add_parser(
+        "slots",
+        help="List remote device slots bound to the account (diagnose/resolve 3058 slot limit).",
+    )
+    _add_remote_slot_arguments(device_slots, state_default=state_default)
+    device_slots.add_argument(
+        "--full-guid",
+        action="store_true",
+        help="Include full remote slot GUIDs in output (masked preview by default).",
+    )
+    device_slots.set_defaults(func=_device_slots)
+
+    device_unbind = device_sub.add_parser(
+        "unbind",
+        help="Unbind a remote account device slot (requires --remote and --yes, or --dry-run).",
+    )
+    _add_remote_slot_arguments(device_unbind, state_default=state_default)
+    device_unbind.add_argument(
+        "--remote",
+        action="store_true",
+        help="Confirm targeting a remote account device slot.",
+    )
+    device_unbind.add_argument(
+        "--guid",
+        default=None,
+        help="Target remote slot GUID (exact match or unique prefix >=6 chars).",
+    )
+    device_unbind.add_argument(
+        "--index",
+        type=int,
+        default=None,
+        help="Target 1-based slot index from `hiro device slots`.",
+    )
+    device_unbind.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the matched remote slot without removing it.",
+    )
+    device_unbind.add_argument(
+        "--yes",
+        action="store_true",
+        help="Confirm irreversible remote slot unbinding.",
+    )
+    device_unbind.set_defaults(func=_device_unbind)
+
     return device
+
+
+def _read_password_argument(email: str | None, password_file: str | None) -> str | None:
+    if not email:
+        if password_file:
+            raise ConfigError("--password-file requires --email")
+        return None
+    if password_file:
+        target = Path(password_file).expanduser()
+        if not target.is_file():
+            raise ConfigError(f"password file not found: {password_file}")
+        text = target.read_text(encoding="utf-8").strip()
+        if not text:
+            raise ConfigError(f"password file is empty: {password_file}")
+        return text
+    return getpass.getpass("Password: ")
+
+
+def _make_two_factor_callback(spec: str | None):
+    if spec is None:
+        return None
+    clean = spec.strip()
+    if clean.startswith("file:"):
+        path = Path(clean[5:]).expanduser()
+        def _from_file() -> str:
+            if not path.is_file():
+                raise ConfigError(f"two-factor file not found: {path}")
+            return path.read_text(encoding="utf-8").strip()
+        return _from_file
+    if clean:
+        return lambda: clean
+    return lambda: input("Two-factor code: ").strip()
+
+
+def _add_remote_slot_arguments(parser: argparse.ArgumentParser, *, state_default: str) -> None:
+    parser.add_argument("--state", default=state_default, help="Device state directory (default: state).")
+    parser.add_argument("--store-state", default=None, help="Optional store device directory (device.json for AMD/SAP).")
+    parser.add_argument("--session", default=None, help="Saved session.json path (default: <state>/session.json).")
+    parser.add_argument("--email", default=None, help="Optional account email for fresh in-memory direct sign-in.")
+    parser.add_argument("--password-file", default=None, help="Read account password from file (used with --email; never cached).")
+    parser.add_argument("--two-factor", default=None, help="Optional 2FA code or file:<path> (used with --email).")
+    parser.add_argument("--pod", default=None, help="Override store pod number (auto-detected from session cookies).")
+    parser.add_argument("--bag-url", default=None, help="Override store bag URL.")
+    parser.add_argument("--no-sap", action="store_true", help="Skip SAP handshake when using an existing session file.")
+    parser.add_argument("--proxy", default=None, help="HTTP/HTTPS proxy URL.")
+    parser.add_argument("--cacert", default=None, help="Custom CA certificate bundle path.")
+    parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    parser.add_argument("--timeout", type=float, default=25.0, help="HTTP timeout in seconds (default: 25).")
+    parser.add_argument("--retries", type=int, default=1, help="HTTP retry count (default: 1).")
+
+
+def _device_slots(args) -> int:
+    password = _read_password_argument(args.email, args.password_file)
+    two_factor = _make_two_factor_callback(args.two_factor)
+    result = list_remote_device_slots(
+        session_path=args.session,
+        state=args.state,
+        store_state=args.store_state,
+        email=args.email,
+        password=password,
+        two_factor=two_factor,
+        pod=args.pod,
+        bag_url=args.bag_url,
+        full_guid=bool(args.full_guid),
+        use_sap=not bool(args.no_sap),
+        proxy=args.proxy,
+        cafile=args.cacert,
+        insecure=bool(args.insecure),
+        timeout=float(args.timeout),
+        retries=int(args.retries),
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _device_unbind(args) -> int:
+    password = _read_password_argument(args.email, args.password_file)
+    two_factor = _make_two_factor_callback(args.two_factor)
+    result = remove_remote_device_slot(
+        guid=args.guid,
+        slot_index=args.index,
+        remote=bool(args.remote),
+        yes=bool(args.yes),
+        dry_run=bool(args.dry_run),
+        session_path=args.session,
+        state=args.state,
+        store_state=args.store_state,
+        email=args.email,
+        password=password,
+        two_factor=two_factor,
+        pod=args.pod,
+        bag_url=args.bag_url,
+        use_sap=not bool(args.no_sap),
+        proxy=args.proxy,
+        cafile=args.cacert,
+        insecure=bool(args.insecure),
+        timeout=float(args.timeout),
+        retries=int(args.retries),
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
 
 
 def _add_logging_arguments(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:

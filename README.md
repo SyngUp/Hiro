@@ -66,13 +66,20 @@ This repository does not ship certificates or credentials.
 
 ### 2. Create or inspect a device profile
 
-Create a local device profile under `state/` (or pass `--state <dir>`), then list
-or verify it:
+Create a local device profile under `state/` (or pass `--state <dir>`), list or verify it,
+and inspect or unbind remote account device slots (useful when hitting error `3058` slot limit):
 
 ```bash
 hiro device new --username you@example.com
 hiro device list
 hiro device verify
+
+# Inspect remote account device slots (fresh sign-in recommended; masked GUIDs by default)
+hiro device slots --state state/store_dev --email you@example.com --password-file pw.txt
+
+# Preview or unbind a removable remote slot (--remote + --dry-run, or --yes to confirm)
+hiro device unbind --remote --index 9 --dry-run --state state/store_dev --email you@example.com --password-file pw.txt
+hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/store_dev --email you@example.com --password-file pw.txt
 ```
 
 ### 3. Sign in to obtain a session
@@ -136,13 +143,23 @@ hiro run "<media-link>" \
   -o out.m4a
 ```
 
+**Concurrent segments and session relogin:** segment downloads use a bounded `ThreadPoolExecutor`
+(default `--concurrency 4`, configurable `1`–`8`) with idempotent Range retries and in-order `.part`
+atomic assembly. If the saved store session expires mid-run (HTTP 401 or rejection `failureType`),
+`hiro run` reports a clear relogin command; pass `--relogin --email <email>` with `--password-file <path>`
+(or enter the password interactively; passwords are never cached or written to disk) to re-authenticate once automatically:
+
+```bash
+hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> --password-file password.txt -o out.m4a
+```
+
 ## CLI reference
 
 | Command | Purpose |
 |---|---|
-| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), auto-fetch/cache FPS cert if missing, acquire keys, write decrypted faststart `.m4a` with MP4 tags & cover art (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
+| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), and write decrypted faststart `.m4a` with MP4 tags & cover art (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
 | `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
-| `hiro device <subcmd>` | Manage device directories: `new`, `import`, `list`, `show`, `verify`, `export`, `remove`. |
+| `hiro device <subcmd>` | Manage local device directories (`new`, `import`, `list`, `show`, `verify`, `export`, `remove`) and remote account device slots (`slots`, `unbind --remote`; supports `--email`/`--password-file` fresh auth, `--dry-run`, and `--yes` to resolve error `3058`). |
 | `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
 | `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN; supports `--timeout`, `--retries`). |
 | `hiro identity` | Derive device identifiers offline from `--username` or `--android-id`. |
@@ -151,8 +168,8 @@ hiro run "<media-link>" \
 | `hiro ckc` | Unwrap a CKC payload using saved SPC materials (`--ckc`, `--materials`). |
 
 Common network flags supported by online commands (`run`, `login`, `session check`, `doctor --net`,
-`device new`, `device import`): `--proxy <url>`, `--cacert <pem>`, `--insecure`;
-`run`, `login`, `session check`, and `doctor` also accept `--timeout <seconds>` and `--retries <n>`.
+`device new`, `device import`, `device slots`, `device unbind`): `--proxy <url>`, `--cacert <pem>`, `--insecure`;
+`run`, `login`, `session check`, `doctor`, `device slots`, and `device unbind` also accept `--timeout <seconds>` and `--retries <n>`.
 
 Global logging flags supported by all commands (emitted to `stderr`, keeping `stdout`
 pure JSON): default shows concise single-line stage progress (`INFO`), `-v`/`--verbose`

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import _ssl
 import ssl
+import threading
 import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -176,11 +177,13 @@ class Response:
 
 class Clock:
     def __init__(self, offset: float = 0.0, tolerance: float = 25.0) -> None:
+        self._lock = threading.Lock()
         self.offset = float(offset)
         self.tolerance = float(tolerance)
 
     def now(self) -> float:
-        return time.time() + self.offset
+        with self._lock:
+            return time.time() + self.offset
 
     def update_from_headers(self, headers: dict) -> float:
         raw = None
@@ -189,19 +192,25 @@ class Clock:
                 raw = value
                 break
         if not raw:
-            return self.offset
+            with self._lock:
+                return self.offset
         try:
             server = parsedate_to_datetime(raw).timestamp()
         except (TypeError, ValueError):
+            with self._lock:
+                return self.offset
+        offset = server - time.time()
+        with self._lock:
+            self.offset = offset
             return self.offset
-        self.offset = server - time.time()
-        return self.offset
 
     def require(self) -> float:
-        if abs(self.offset) > self.tolerance:
-            raise ClockError('local clock is too far from the server clock',
-                             offset=round(self.offset, 1))
-        return self.now()
+        with self._lock:
+            offset = self.offset
+            if abs(offset) > self.tolerance:
+                raise ClockError('local clock is too far from the server clock',
+                                 offset=round(offset, 1))
+            return time.time() + offset
 
 
 class HttpClient:
@@ -228,6 +237,7 @@ class HttpClient:
             'timeout': self.timeout,
             'http2': self.http2,
             'trust_env': True,
+            'limits': httpx.Limits(max_connections=32, max_keepalive_connections=16),
         }
         if normalized_proxy is not None:
             client_kwargs['proxy'] = normalized_proxy

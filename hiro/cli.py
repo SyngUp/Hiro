@@ -27,6 +27,7 @@ from .device_cli import register_device_commands
 from .errors import ConfigError, HiroError
 from .identity import build_identity, identity_from_username
 from .log import get_logger, setup_logging
+from .media_pipeline import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY, validate_concurrency
 from .net import DEFAULT_RETRIES
 from .runtime import Runtime
 from .session import check_session_online, resolve_session_target, summarize_session_file
@@ -198,6 +199,29 @@ def _run(args) -> int:
         kwargs['artwork_size'] = args.artwork_size
     if getattr(args, 'no_faststart', False):
         kwargs['faststart'] = False
+    concurrency = validate_concurrency(getattr(args, 'concurrency', DEFAULT_CONCURRENCY))
+    if concurrency != DEFAULT_CONCURRENCY:
+        kwargs['concurrency'] = concurrency
+    if getattr(args, 'relogin', False):
+        kwargs['relogin'] = True
+        if getattr(args, 'email', None):
+            kwargs['email'] = args.email
+        pw_file = getattr(args, 'password_file', None)
+        if pw_file:
+            kwargs['password_file'] = pw_file
+            kwargs['password_provider'] = lambda _p=pw_file: _read_secret(_p, 'password: ')
+        elif sys.stdin is not None and sys.stdin.isatty():
+            kwargs['password_provider'] = lambda: _read_secret(None, 'password: ')
+        if getattr(args, 'two_factor', None):
+            kwargs['two_factor'] = _two_factor(args.two_factor)
+        elif sys.stdin is not None and sys.stdin.isatty():
+            kwargs['two_factor'] = _two_factor(None)
+        if getattr(args, 'sms', False) or getattr(args, 'sms_phone', None):
+            kwargs['verification'] = _verification(args)
+        if getattr(args, 'use_pet', False):
+            kwargs['use_pet'] = True
+        if getattr(args, 'platform', None):
+            kwargs['login_platform'] = args.platform
     if batch_file or len(urls) > 1:
         summary = runtime.run_batch(urls, args.quality, args.out, **kwargs)
     else:
@@ -425,6 +449,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--cert",
         default=None,
         help="Optional FPS certificate DER path (overrides auto-fetched cache at <state>/fps_cert.der).",
+    )
+    run.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_CONCURRENCY,
+        help=f"Concurrent segment download workers ({MIN_CONCURRENCY}-{MAX_CONCURRENCY}, default: {DEFAULT_CONCURRENCY}).",
+    )
+    run.add_argument(
+        "--relogin",
+        action="store_true",
+        help="Automatically re-authenticate once when the session expires (reads --password-file or prompts; never caches password).",
+    )
+    run.add_argument("--email", default=None, help="Account email used when --relogin is triggered.")
+    run.add_argument("--password-file", default=None, help="Password file read on demand when --relogin is triggered.")
+    run.add_argument("--two-factor", default=None, help="Optional 2FA code source for --relogin (file:<path> or cmd:<command>).")
+    run.add_argument("--sms", action="store_true", help="Force SMS verification if --relogin requests 2FA.")
+    run.add_argument("--sms-phone", default=None, help="Trusted phone number identifier for SMS verification during --relogin.")
+    run.add_argument("--use-pet", action="store_true", help="Use GSA PET flow if --relogin is triggered.")
+    run.add_argument(
+        "--platform",
+        choices=("auto", "android", "macos"),
+        default=None,
+        help="Store login platform domain if --relogin is triggered.",
     )
     run.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     run.add_argument("--cacert", help="Custom CA certificate bundle path.")

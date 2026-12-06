@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +30,12 @@ from .errors import ConfigError, FpsError, LinkError, PlaylistError, service_err
 from .identity import DeviceIdentity, identity_from_username
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media import TrackMetadata
-from .media_pipeline import segment_progress_context
+from .media_pipeline import (
+    DEFAULT_CONCURRENCY,
+    download_and_decrypt_segments,
+    segment_progress_context,
+    validate_concurrency,
+)
 from .live import (
     CatalogTrack,
     DEFAULT_ARTWORK_SIZE,
@@ -50,7 +56,13 @@ from .live import (
     storefront_country_code,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
-from .session import session_path_for, write_run_session
+from .session import (
+    classify_session_failure,
+    format_session_expired_guidance,
+    inspect_relogin_readiness,
+    session_path_for,
+    write_run_session,
+)
 from .subplayback import (
     content_key as dispatch_content_key,
     dispatch_document,
@@ -452,11 +464,17 @@ class Runtime:
 
     # ---- chain ----
     def _prepare_run_context(self, *, store_state=None, source: str = 'subplayback',
-                             session_path=None, cert_path=None) -> dict:
+                             session_path=None, cert_path=None,
+                             relogin: bool = False, email: str | None = None,
+                             password_file=None, password_provider=None,
+                             two_factor=None, verification=None,
+                             use_pet: bool | None = None,
+                             login_platform: str | None = None) -> dict:
         normalized_source = _normalize_run_source(source)
         store_profile = self._require_store_profile(store_state=store_state)
         control_requests: list[dict] = []
         stats = {'media_request_count': 0}
+        trace_lock = threading.Lock()
         base_http = self._http_callable()
 
         def traced_http(req_url, body, headers, method='POST'):
@@ -465,15 +483,16 @@ class Runtime:
             req_headers = headers or {}
             has_range = any(k.lower() == 'range' for k in req_headers)
             is_media = has_range or parsed.path.lower().endswith(('.m4s', '.mp4', '.m4a', '.ts'))
-            if is_media:
-                stats['media_request_count'] += 1
-            else:
-                control_requests.append({
-                    'method': str(method).upper(),
-                    'host': parsed.hostname or '',
-                    'path': parsed.path or '/',
-                    'status': getattr(response, 'status', None),
-                })
+            with trace_lock:
+                if is_media:
+                    stats['media_request_count'] += 1
+                else:
+                    control_requests.append({
+                        'method': str(method).upper(),
+                        'host': parsed.hostname or '',
+                        'path': parsed.path or '/',
+                        'status': getattr(response, 'status', None),
+                    })
             return response
 
         client = self.store_client(store_profile, sap=None)
@@ -484,30 +503,156 @@ class Runtime:
             sap = self.open_sap(client)
             client.sap = sap
 
-        session = (
-            load_store_session(Path(session_path).expanduser())
-            if session_path is not None
-            else self.store_session(client)
-        )
-        if not session.guid and getattr(store_profile, 'guid', None):
-            session.guid = store_profile.guid
-
-        self._fps_cert_logged = False
-        return {
+        ctx = {
             'normalized_source': normalized_source,
             'store_profile': store_profile,
+            'store_state': store_state,
+            'session_path': session_path,
             'control_requests': control_requests,
             'stats': stats,
             'traced_http': traced_http,
             'client': client,
-            'session': session,
+            'session': None,
             'cert_path': cert_path,
             'certificate': None,
             'cert_info': None,
             'developer_token': None,
             'artwork_cache': {},
             'media_user_token': None,
+            'relogin_options': {
+                'enabled': bool(relogin),
+                'email': email,
+                'password_file': password_file,
+                'password_provider': password_provider,
+                'two_factor': two_factor,
+                'verification': verification,
+                'use_pet': use_pet,
+                'platform': login_platform,
+            },
+            'relogin_attempted': False,
+            'relogged_in': False,
         }
+
+        try:
+            session = (
+                load_store_session(Path(session_path).expanduser())
+                if session_path is not None
+                else self.store_session(client)
+            )
+        except ConfigError as exc:
+            if not relogin:
+                raise
+            self._handle_session_expired(
+                ctx,
+                {'expired': True, 'reason': 'missing or incomplete session'},
+                source_error=exc,
+            )
+            session = ctx['session']
+
+        if not session.guid and getattr(store_profile, 'guid', None):
+            session.guid = store_profile.guid
+        ctx['session'] = session
+
+        self._fps_cert_logged = False
+        return ctx
+
+    def _handle_session_expired(
+        self,
+        ctx: dict,
+        failure_info: dict,
+        *,
+        source_error: Exception | None = None,
+    ) -> bool:
+        opts = ctx.get('relogin_options') or {}
+        relogin_enabled = bool(opts.get('enabled'))
+        readiness = inspect_relogin_readiness(
+            state=self.state_dir,
+            store_state=ctx.get('store_state'),
+            session_path=ctx.get('session_path'),
+            email=opts.get('email'),
+            password_file=opts.get('password_file'),
+            has_password_provider=callable(opts.get('password_provider')),
+        )
+        err_cls = type(source_error) if isinstance(source_error, (PlaylistError, FpsError)) else PlaylistError
+        if not relogin_enabled:
+            guidance = format_session_expired_guidance(
+                failure_info, readiness, relogin_requested=False,
+            )
+            _log.error('%s', guidance)
+            detail = dict(getattr(source_error, 'detail', None) or {})
+            detail['session_expired'] = True
+            raise err_cls(guidance, **detail) from source_error
+
+        if ctx.get('relogin_attempted'):
+            reason = str(failure_info.get('reason') or 'session expired')
+            msg = (
+                f'自动重登后会话仍被服务端拒绝（{reason}）；'
+                f'请检查账号或设备状态后手工运行 `{readiness["command"]}`。'
+            )
+            _log.error('%s', msg)
+            raise err_cls(msg, session_expired=True, relogin_exhausted=True) from source_error
+
+        if not readiness.get('can_auto_relogin'):
+            guidance = format_session_expired_guidance(
+                failure_info, readiness, relogin_requested=True,
+            )
+            _log.error('%s', guidance)
+            raise ConfigError(
+                guidance,
+                session_expired=True,
+                missing=readiness.get('missing', []),
+            ) from source_error
+
+        _log.warning(
+            'session expired (%s); attempting automatic relogin',
+            failure_info.get('reason') or 'expired',
+        )
+        provider = opts.get('password_provider')
+        pw_file = opts.get('password_file')
+        password = ''
+        try:
+            if callable(provider):
+                password = str(provider()).strip()
+            elif pw_file is not None:
+                password = Path(pw_file).expanduser().read_text(encoding='utf-8').strip()
+            if not password:
+                raise ConfigError(
+                    '自动重登所需密码为空，请检查 --password-file 或重新输入密码',
+                    session_expired=True,
+                )
+            target_session = (
+                Path(ctx['session_path']).expanduser()
+                if ctx.get('session_path') is not None
+                else session_path_for(self._path('store.json'))
+            )
+            self.login(
+                str(opts['email']).strip(),
+                password,
+                two_factor=opts.get('two_factor'),
+                verification=opts.get('verification'),
+                store_state=ctx.get('store_state'),
+                use_pet=opts.get('use_pet'),
+                session_out=target_session,
+                platform=opts.get('platform'),
+            )
+        finally:
+            password = ''
+
+        new_session = (
+            load_store_session(Path(ctx['session_path']).expanduser())
+            if ctx.get('session_path') is not None
+            else self.store_session(ctx['client'])
+        )
+        store_profile = ctx['store_profile']
+        if not new_session.guid and getattr(store_profile, 'guid', None):
+            new_session.guid = store_profile.guid
+        ctx['session'] = new_session
+        ctx['developer_token'] = None
+        ctx['media_user_token'] = None
+        ctx['relogin_attempted'] = True
+        ctx['relogged_in'] = True
+        _log.info('relogin: session refreshed; retrying playback request')
+        return True
 
     def _ensure_run_certificate(self, ctx: dict) -> tuple[bytes, dict]:
         if ctx['certificate'] is None:
@@ -675,85 +820,195 @@ class Runtime:
         artwork_size: int = DEFAULT_ARTWORK_SIZE,
         fetch_lyrics: bool = True,
         faststart: bool = True,
+        concurrency: int = DEFAULT_CONCURRENCY,
     ) -> dict:
         normalized_source = ctx['normalized_source']
         store_profile = ctx['store_profile']
         traced_http = ctx['traced_http']
         client = ctx['client']
-        session = ctx['session']
         certificate, cert_info = self._ensure_run_certificate(ctx)
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        if normalized_source == 'subplayback':
-            cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
-            cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
-            cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
-            if cookie_hdr:
-                cdn_headers['Cookie'] = cookie_hdr
+        while True:
+            session = ctx['session']
+            if normalized_source == 'subplayback':
+                cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
+                cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
+                cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
+                if cookie_hdr:
+                    cdn_headers['Cookie'] = cookie_hdr
 
-            doc = dispatch_document(client, session, store_profile, adam_id)
+                try:
+                    doc = dispatch_document(client, session, store_profile, adam_id)
+                except (PlaylistError, FpsError) as exc:
+                    failure_info = classify_session_failure(error=exc)
+                    if failure_info is not None:
+                        if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                            continue
+                    raise
+                try:
+                    master_url = dispatch_playlist_url(doc)
+                except PlaylistError as error:
+                    failure_info = classify_session_failure(doc=doc)
+                    if failure_info is not None:
+                        if self._handle_session_expired(ctx, failure_info, source_error=error):
+                            continue
+                    hint = service_error_hint(doc.get('errorCode'), doc.get('failureType'), doc.get('status'))
+                    if hint:
+                        raise PlaylistError(f'{error.args[0]} — {hint}', **error.detail) from error
+                    raise
+                disp_ckc = dispatch_content_key(doc)
+                track_title = _extract_track_title(doc)
+                _log.info(
+                    'dispatch: id=%s%s%s',
+                    adam_id,
+                    f' track={track_title!r}' if track_title else '',
+                    ' (inline CKC)' if disp_ckc else '',
+                )
+                variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
+                _log.info(
+                    'master: selected %s (%s, %d kbps)',
+                    quality,
+                    variant.audio or variant.codecs,
+                    int(variant.bandwidth // 1000),
+                )
+                media = fetch_media_playlist(traced_http, variant_url, headers=cdn_headers)
+
+                unique_uris: list[str] = []
+                for part in (getattr(media, 'parts', ()) or ()):
+                    if part.key and part.key.uri and part.key.uri not in unique_uris:
+                        unique_uris.append(part.key.uri)
+                if not unique_uris and media.key and media.key.uri:
+                    unique_uris.append(media.key.uri)
+                if not unique_uris:
+                    raise ConfigError('media playlist has no key URI')
+                part_count = len(getattr(media, 'parts', ()) or media.segments)
+                _log.info(
+                    'media: %d segments%s, %d key(s)',
+                    part_count,
+                    ' (+init)' if media.map_uri else '',
+                    len(unique_uris),
+                )
+
+                effective_guid = getattr(store_profile, 'guid', None) or session.guid or store_profile.store_id
+                keys_by_uri = {}
+                relogin_retry = False
+                for uri in unique_uris:
+                    try:
+                        keys_by_uri[uri] = request_ckc(
+                            client, session, uri, adam_id, certificate, effective_guid,
+                            spck=spck, seed=seed,
+                            ckc=disp_ckc if (disp_ckc and len(unique_uris) == 1) else None,
+                        )
+                    except FpsError as exc:
+                        failure_info = classify_session_failure(error=exc)
+                        if failure_info is not None:
+                            if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                                relogin_retry = True
+                                break
+                        raise
+                if relogin_retry:
+                    continue
+                _log.info(
+                    'ckc: acquired %d content key(s)%s',
+                    len(keys_by_uri),
+                    ' (inline)' if (disp_ckc and len(unique_uris) == 1) else '',
+                )
+                primary = keys_by_uri[unique_uris[-1]]
+                dispatch_meta = extract_dispatch_metadata(doc, adam_id)
+                resolved_track = track_meta
+                if resolved_track is None and (embed_metadata or embed_artwork):
+                    resolved_track = self._resolve_song_meta(ctx, link, adam_id)
+                merged_track = _merge_catalog_tracks(resolved_track, dispatch_meta)
+                media_meta, meta_info = self._prepare_media_metadata(
+                    ctx,
+                    merged_track,
+                    link=link,
+                    adam_id=adam_id,
+                    embed_metadata=embed_metadata,
+                    embed_artwork=embed_artwork,
+                    artwork_size=artwork_size,
+                    fetch_lyrics=fetch_lyrics,
+                )
+                with segment_progress_context(part_count):
+                    path = download_and_decrypt_segments(
+                        traced_http, media, primary.key, primary.iv, variant_url, target,
+                        headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
+                        metadata=media_meta, faststart=faststart, concurrency=concurrency,
+                    )
+                out_bytes = path.stat().st_size
+                _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
+                return {
+                    'source': normalized_source,
+                    'link': link.to_dict(),
+                    'quality': quality,
+                    'variant': variant.uri,
+                    'key_uri': primary.key_uri,
+                    'key_uris': list(keys_by_uri.keys()),
+                    'output': str(path),
+                    'bytes': out_bytes,
+                    'metadata_applied': meta_info['metadata_applied'],
+                    'artwork_embedded': meta_info['artwork_embedded'],
+                    'lyrics_status': meta_info['lyrics_status'],
+                    'faststart': bool(faststart),
+                    'concurrency': concurrency,
+                    'relogged_in': bool(ctx.get('relogged_in', False)),
+                    'control_requests': ctx['control_requests'],
+                    'media_request_count': ctx['stats']['media_request_count'],
+                    'fps_cert': cert_info,
+                }
+
             try:
-                master_url = dispatch_playlist_url(doc)
-            except PlaylistError as error:
-                hint = service_error_hint(doc.get('errorCode'), doc.get('failureType'), doc.get('status'))
-                if hint:
-                    raise PlaylistError(f'{error.args[0]} — {hint}', **error.detail) from error
+                developer_token = ctx.get('developer_token') or request_developer_token(
+                    client, session, _LoggingHttpProxy(self.http),
+                )
+                ctx['developer_token'] = developer_token
+                media_token = request_media_user_token(client, session, developer_token, self.clock.now())
+                ctx['media_user_token'] = media_token
+                _log.info('dispatch: developer/media tokens acquired (id=%s)', adam_id)
+                master_url = request_master_playlist(
+                    traced_http, developer_token, media_token, adam_id, self.user_agent,
+                )
+            except (FpsError, PlaylistError) as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None:
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                        continue
                 raise
-            disp_ckc = dispatch_content_key(doc)
-            track_title = _extract_track_title(doc)
-            _log.info(
-                'dispatch: id=%s%s%s',
-                adam_id,
-                f' track={track_title!r}' if track_title else '',
-                ' (inline CKC)' if disp_ckc else '',
-            )
-            variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
+            variant, variant_url = select_variant(traced_http, master_url, quality)
             _log.info(
                 'master: selected %s (%s, %d kbps)',
                 quality,
                 variant.audio or variant.codecs,
                 int(variant.bandwidth // 1000),
             )
-            media = fetch_media_playlist(traced_http, variant_url, headers=cdn_headers)
-
-            unique_uris: list[str] = []
-            for part in (getattr(media, 'parts', ()) or ()):
-                if part.key and part.key.uri and part.key.uri not in unique_uris:
-                    unique_uris.append(part.key.uri)
-            if not unique_uris and media.key and media.key.uri:
-                unique_uris.append(media.key.uri)
-            if not unique_uris:
+            media = fetch_media_playlist(traced_http, variant_url)
+            if media.key is None:
                 raise ConfigError('media playlist has no key URI')
             part_count = len(getattr(media, 'parts', ()) or media.segments)
             _log.info(
-                'media: %d segments%s, %d key(s)',
+                'media: %d segments%s, 1 key(s)',
                 part_count,
                 ' (+init)' if media.map_uri else '',
-                len(unique_uris),
             )
-
-            effective_guid = getattr(store_profile, 'guid', None) or session.guid or store_profile.store_id
-            keys_by_uri = {}
-            for uri in unique_uris:
-                keys_by_uri[uri] = request_ckc(
-                    client, session, uri, adam_id, certificate, effective_guid,
+            try:
+                material = request_ckc(
+                    client, session, media.key.uri, adam_id, certificate, store_profile.store_id,
                     spck=spck, seed=seed,
-                    ckc=disp_ckc if (disp_ckc and len(unique_uris) == 1) else None,
                 )
-            _log.info(
-                'ckc: acquired %d content key(s)%s',
-                len(keys_by_uri),
-                ' (inline)' if (disp_ckc and len(unique_uris) == 1) else '',
-            )
-            primary = keys_by_uri[unique_uris[-1]]
-            dispatch_meta = extract_dispatch_metadata(doc, adam_id)
+            except FpsError as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None:
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                        continue
+                raise
+            _log.info('ckc: acquired 1 content key(s)')
             resolved_track = track_meta
             if resolved_track is None and (embed_metadata or embed_artwork):
                 resolved_track = self._resolve_song_meta(ctx, link, adam_id)
-            merged_track = _merge_catalog_tracks(resolved_track, dispatch_meta)
             media_meta, meta_info = self._prepare_media_metadata(
                 ctx,
-                merged_track,
+                resolved_track,
                 link=link,
                 adam_id=adam_id,
                 embed_metadata=embed_metadata,
@@ -762,10 +1017,10 @@ class Runtime:
                 fetch_lyrics=fetch_lyrics,
             )
             with segment_progress_context(part_count):
-                path = download_and_decrypt(
-                    traced_http, media, primary.key, primary.iv, variant_url, target,
-                    headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
-                    metadata=media_meta, faststart=faststart,
+                path = download_and_decrypt_segments(
+                    traced_http, media, material.key, material.iv,
+                    variant_url, target, overwrite=overwrite,
+                    metadata=media_meta, faststart=faststart, concurrency=concurrency,
                 )
             out_bytes = path.stat().st_size
             _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
@@ -774,88 +1029,20 @@ class Runtime:
                 'link': link.to_dict(),
                 'quality': quality,
                 'variant': variant.uri,
-                'key_uri': primary.key_uri,
-                'key_uris': list(keys_by_uri.keys()),
+                'key_uri': material.key_uri,
+                'key_uris': [material.key_uri],
                 'output': str(path),
                 'bytes': out_bytes,
                 'metadata_applied': meta_info['metadata_applied'],
                 'artwork_embedded': meta_info['artwork_embedded'],
                 'lyrics_status': meta_info['lyrics_status'],
                 'faststart': bool(faststart),
+                'concurrency': concurrency,
+                'relogged_in': bool(ctx.get('relogged_in', False)),
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
             }
-
-        developer_token = ctx.get('developer_token') or request_developer_token(
-            client, session, _LoggingHttpProxy(self.http),
-        )
-        ctx['developer_token'] = developer_token
-        media_token = request_media_user_token(client, session, developer_token, self.clock.now())
-        ctx['media_user_token'] = media_token
-        _log.info('dispatch: developer/media tokens acquired (id=%s)', adam_id)
-        master_url = request_master_playlist(
-            traced_http, developer_token, media_token, adam_id, self.user_agent,
-        )
-        variant, variant_url = select_variant(traced_http, master_url, quality)
-        _log.info(
-            'master: selected %s (%s, %d kbps)',
-            quality,
-            variant.audio or variant.codecs,
-            int(variant.bandwidth // 1000),
-        )
-        media = fetch_media_playlist(traced_http, variant_url)
-        if media.key is None:
-            raise ConfigError('media playlist has no key URI')
-        part_count = len(getattr(media, 'parts', ()) or media.segments)
-        _log.info(
-            'media: %d segments%s, 1 key(s)',
-            part_count,
-            ' (+init)' if media.map_uri else '',
-        )
-        material = request_ckc(
-            client, session, media.key.uri, adam_id, certificate, store_profile.store_id,
-            spck=spck, seed=seed,
-        )
-        _log.info('ckc: acquired 1 content key(s)')
-        resolved_track = track_meta
-        if resolved_track is None and (embed_metadata or embed_artwork):
-            resolved_track = self._resolve_song_meta(ctx, link, adam_id)
-        media_meta, meta_info = self._prepare_media_metadata(
-            ctx,
-            resolved_track,
-            link=link,
-            adam_id=adam_id,
-            embed_metadata=embed_metadata,
-            embed_artwork=embed_artwork,
-            artwork_size=artwork_size,
-            fetch_lyrics=fetch_lyrics,
-        )
-        with segment_progress_context(part_count):
-            path = download_and_decrypt(
-                traced_http, media, material.key, material.iv,
-                variant_url, target, overwrite=overwrite,
-                metadata=media_meta, faststart=faststart,
-            )
-        out_bytes = path.stat().st_size
-        _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
-        return {
-            'source': normalized_source,
-            'link': link.to_dict(),
-            'quality': quality,
-            'variant': variant.uri,
-            'key_uri': material.key_uri,
-            'key_uris': [material.key_uri],
-            'output': str(path),
-            'bytes': out_bytes,
-            'metadata_applied': meta_info['metadata_applied'],
-            'artwork_embedded': meta_info['artwork_embedded'],
-            'lyrics_status': meta_info['lyrics_status'],
-            'faststart': bool(faststart),
-            'control_requests': ctx['control_requests'],
-            'media_request_count': ctx['stats']['media_request_count'],
-            'fps_cert': cert_info,
-        }
 
     def run(self, url: str, quality: str = 'alac', out: str | None = None, *,
             spck: bytes | None = None, seed: int | None = None,
@@ -866,14 +1053,24 @@ class Runtime:
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
             fetch_lyrics: bool = True, media_user_token: str | None = None,
-            faststart: bool = True) -> dict:
+            faststart: bool = True,
+            concurrency: int = DEFAULT_CONCURRENCY,
+            relogin: bool = False, email: str | None = None,
+            password_file=None, password_provider=None,
+            two_factor=None, verification=None,
+            use_pet: bool | None = None, login_platform: str | None = None) -> dict:
         quality = validate_quality(quality)
+        concurrency = validate_concurrency(concurrency)
         if name_template is not None:
             validate_name_template(name_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state, source=source,
             session_path=session_path, cert_path=cert_path,
+            relogin=relogin, email=email,
+            password_file=password_file, password_provider=password_provider,
+            two_factor=two_factor, verification=verification,
+            use_pet=use_pet, login_platform=login_platform,
         )
         if media_user_token:
             ctx['media_user_token'] = media_user_token
@@ -936,6 +1133,7 @@ class Runtime:
                         embed_metadata=embed_metadata, embed_artwork=embed_artwork,
                         artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
                         faststart=faststart,
+                        concurrency=concurrency,
                     )
                     succeeded.append({
                         'index': pos,
@@ -989,6 +1187,8 @@ class Runtime:
                 'failed_count': len(failed),
                 'succeeded': succeeded,
                 'failed': failed,
+                'concurrency': concurrency,
+                'relogged_in': bool(ctx.get('relogged_in', False)),
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
@@ -1020,6 +1220,7 @@ class Runtime:
             embed_metadata=embed_metadata, embed_artwork=embed_artwork,
             artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
             faststart=faststart,
+            concurrency=concurrency,
         )
 
     def run_batch(self, urls: list[str] | tuple[str, ...], quality: str = 'alac',
@@ -1031,8 +1232,14 @@ class Runtime:
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
                   fetch_lyrics: bool = True, media_user_token: str | None = None,
-                  faststart: bool = True) -> dict:
+                  faststart: bool = True,
+                  concurrency: int = DEFAULT_CONCURRENCY,
+                  relogin: bool = False, email: str | None = None,
+                  password_file=None, password_provider=None,
+                  two_factor=None, verification=None,
+                  use_pet: bool | None = None, login_platform: str | None = None) -> dict:
         quality = validate_quality(quality)
+        concurrency = validate_concurrency(concurrency)
         if name_template is not None:
             validate_name_template(name_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
@@ -1045,6 +1252,10 @@ class Runtime:
         ctx = self._prepare_run_context(
             store_state=store_state, source=source,
             session_path=session_path, cert_path=cert_path,
+            relogin=relogin, email=email,
+            password_file=password_file, password_provider=password_provider,
+            two_factor=two_factor, verification=verification,
+            use_pet=use_pet, login_platform=login_platform,
         )
         if media_user_token:
             ctx['media_user_token'] = media_user_token
@@ -1142,6 +1353,7 @@ class Runtime:
                     embed_metadata=embed_metadata, embed_artwork=embed_artwork,
                     artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
                     faststart=faststart,
+                    concurrency=concurrency,
                 )
                 succeeded.append({
                     'index': pos,
@@ -1189,6 +1401,8 @@ class Runtime:
             'failed_count': len(failed),
             'succeeded': succeeded,
             'failed': failed,
+            'concurrency': concurrency,
+            'relogged_in': bool(ctx.get('relogged_in', False)),
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,

@@ -1,13 +1,17 @@
-"""Local device identity directory management (list, show, verify, export, import, remove)."""
+"""Local device identity and remote account device slot management."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import tempfile
+from typing import Any
+from urllib.parse import quote, urlparse, urlunparse
 
 from .backends.port import (
     DEFAULT_STOREFRONT,
@@ -15,7 +19,7 @@ from .backends.port import (
     describe_profile_kind,
     import_state_directory,
 )
-from .errors import ConfigError
+from .errors import ConfigError, NetError, service_error_hint
 from .identity import (
     DEVICE_ID_LEN,
     GUID_LEN,
@@ -917,4 +921,863 @@ def remove_device(
         "removed": str(device_dir),
         "backup": str(display_backup),
         "files_backed_up": len(backed_files),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Remote account device slot administration (list / unbind, resolves 3058)
+# ---------------------------------------------------------------------------
+
+MANAGE_DEVICES_SLOT_INFO_PATH = "/account/v1/devices/manageDevicesSlotInfo"
+REMOVE_DEVICE_SLOT_PATH = "/account/v1/devices/removeDeviceSlot/{guid}"
+DEFAULT_BUY_HOST = "buy.itunes.apple.com"
+MAX_DEVICE_SLOTS = 10
+MIN_GUID_PREFIX_LEN = 6
+REMOTE_SLOT_REAUTH_GUIDANCE = (
+    "远端设备槽位管理需要新鲜认证态与 SAP 签名（AuthDialogAdaptor / 5008）；"
+    "请先运行 `hiro login` 后立即重试，或在命令中提供 `--email` 与 `--password-file`"
+    "（或交互输入，凭据仅内存使用、绝不落盘）执行现场直连认证。"
+)
+_POD_BUY_HOST_RE = re.compile(r"^p\d+-buy\.itunes\.apple\.com$", re.I)
+_GUID_UNSAFE_RE = re.compile(r"[\s/\\?#%]")
+
+
+@dataclass(frozen=True)
+class RemoteDeviceSlot:
+    """A single device slot returned by manageDevicesSlotInfo."""
+
+    guid: str
+    device_name: str = ""
+    product_name: str = ""
+    register_date: str = ""
+    unlink_disabled: bool = False
+    days_remaining: str | None = None
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def removable(self) -> bool:
+        return not self.unlink_disabled
+
+    def to_dict(
+        self,
+        *,
+        index: int | None = None,
+        full_guid: bool = False,
+        is_current_device: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if index is not None:
+            payload["index"] = index
+        payload.update(
+            {
+                "product_name": self.product_name,
+                "device_name": self.device_name,
+                "register_date": self.register_date,
+                "unlink_disabled": self.unlink_disabled,
+                "removable": self.removable,
+                "days_remaining": self.days_remaining,
+                "guid_preview": _mask_identifier(self.guid),
+                "guid_shape": classify_guid_shape(self.guid),
+                "guid_length": len(self.guid),
+                "is_current_device": is_current_device,
+            }
+        )
+        if full_guid:
+            payload["guid"] = self.guid
+        return payload
+
+
+def resolve_store_pod(session: Any) -> str | None:
+    """Extract numeric pod id from StoreSession cookies or normalized session dict."""
+    cookies_obj = getattr(session, "cookies", None)
+    if cookies_obj is None and isinstance(session, dict):
+        cookies_obj = session.get("cookies")
+    items = getattr(cookies_obj, "cookies", None)
+    if items is None:
+        items = cookies_obj if isinstance(cookies_obj, (list, tuple)) else []
+    for item in items:
+        name = getattr(item, "name", None) if not isinstance(item, dict) else item.get("name")
+        value = getattr(item, "value", None) if not isinstance(item, dict) else item.get("value")
+        if str(name or "").strip().lower() in ("itspod", "pod"):
+            text = str(value or "").strip()
+            if text.isdigit():
+                return text
+    return None
+
+
+def _apply_pod_to_buy_url(url: str, pod: str | None) -> str:
+    """Route generic buy.itunes.apple.com URLs to p<pod>-buy when pod is known."""
+    clean_pod = str(pod or "").strip()
+    if not clean_pod or not clean_pod.isdigit():
+        return url
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host == DEFAULT_BUY_HOST:
+        netloc = f"p{clean_pod}-{DEFAULT_BUY_HOST}"
+        if parsed.port:
+            netloc = f"{netloc}:{parsed.port}"
+        return urlunparse(parsed._replace(netloc=netloc))
+    return url
+
+
+def resolve_device_slot_urls(
+    *,
+    pod: str | None = None,
+    bag: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve (manageDevicesSlotInfo URL, removeDeviceSlot template URL)."""
+    clean_pod = str(pod or "").strip()
+    if clean_pod and not clean_pod.isdigit():
+        raise ConfigError(f"invalid pod identifier: {pod!r}")
+    bag_map = bag if isinstance(bag, dict) else {}
+
+    default_host = f"p{clean_pod}-{DEFAULT_BUY_HOST}" if clean_pod else DEFAULT_BUY_HOST
+    bag_remove = bag_map.get("removeDeviceSlot")
+    bag_list = bag_map.get("manageDevicesSlotInfo")
+    bag_summary = bag_map.get("accountSummary")
+
+    derived_host = default_host
+    for candidate in (bag_remove, bag_summary):
+        if isinstance(candidate, str) and candidate.startswith("https://"):
+            cand_host = (urlparse(candidate).hostname or "").lower()
+            if _POD_BUY_HOST_RE.match(cand_host):
+                derived_host = cand_host
+                break
+            if cand_host == DEFAULT_BUY_HOST and not clean_pod:
+                derived_host = cand_host
+
+    if isinstance(bag_list, str) and bag_list.startswith("https://"):
+        list_url = _apply_pod_to_buy_url(bag_list, clean_pod)
+    else:
+        list_url = f"https://{derived_host}{MANAGE_DEVICES_SLOT_INFO_PATH}"
+
+    if isinstance(bag_remove, str) and bag_remove.startswith("https://"):
+        remove_template = _apply_pod_to_buy_url(bag_remove, clean_pod)
+    else:
+        remove_template = f"https://{derived_host}{REMOVE_DEVICE_SLOT_PATH}"
+
+    return list_url, remove_template
+
+
+def format_remove_slot_url(template: str, guid: str) -> str:
+    """Safely substitute {guid} into the removeDeviceSlot endpoint template."""
+    clean = str(guid or "").strip()
+    if not clean:
+        raise ConfigError("device slot guid must not be empty")
+    if _GUID_UNSAFE_RE.search(clean):
+        raise ConfigError("device slot guid contains invalid URL characters")
+    encoded = quote(clean, safe=".")
+    if "{guid}" in template:
+        return template.replace("{guid}", encoded)
+    return template.rstrip("/") + "/" + encoded
+
+
+def _decode_remote_body(body: bytes | dict[str, Any] | None) -> Any:
+    if isinstance(body, dict):
+        return body
+    raw = body or b""
+    trimmed = raw.lstrip()
+    if not trimmed:
+        return {}
+    if trimmed[:1] in (b"{", b"["):
+        try:
+            return json.loads(trimmed.decode("utf-8"))
+        except ValueError:
+            return None
+    if trimmed[:1] == b"<":
+        try:
+            return plistlib.loads(raw)
+        except Exception:
+            return None
+    return None
+
+
+def _is_reauth_required(status: int, doc: Any) -> bool:
+    if status == 401:
+        return True
+    if not isinstance(doc, dict):
+        return False
+    if str(doc.get("failureType") or "").strip() == "5008":
+        return True
+    if str(doc.get("errorMessageKey") or "").strip() == "MZCommerce.NoAuthorization":
+        return True
+    dialog = doc.get("dialog")
+    if isinstance(dialog, dict):
+        if str(dialog.get("explanationKey") or "").strip() == "AuthDialogAdaptor.AuthRequired_explanation":
+            return True
+        if str(dialog.get("kind") or "").strip().lower() == "authorization":
+            return True
+    metrics = doc.get("metrics")
+    if isinstance(metrics, dict):
+        if str(metrics.get("dialogId") or "").strip() == "MZFinance.AccountSummaryLoginRequired":
+            return True
+    return False
+
+
+def _extract_remote_error(doc: Any) -> str:
+    if not isinstance(doc, dict):
+        return ""
+    parts: list[str] = []
+    failure = str(doc.get("failureType") or "").strip()
+    raw_code = doc.get("errorCode")
+    error_code = str(raw_code).strip() if raw_code is not None and not isinstance(raw_code, bool) else ""
+    doc_status = doc.get("status")
+    msg = (
+        str(doc.get("customerMessage") or "").strip()
+        or str(doc.get("errorMessage") or "").strip()
+        or str(doc.get("message") or "").strip()
+    )
+    msg_key = str(doc.get("errorMessageKey") or "").strip()
+    if failure:
+        parts.append(f"failureType={failure}")
+    if error_code and error_code != "0":
+        parts.append(f"errorCode={error_code}")
+    if isinstance(doc_status, int) and not isinstance(doc_status, bool) and doc_status != 0:
+        parts.append(f"status={doc_status}")
+    if msg_key:
+        parts.append(f"key={msg_key}")
+    if msg:
+        parts.append(msg)
+    dialog = doc.get("dialog")
+    if isinstance(dialog, dict):
+        dmsg = str(dialog.get("message") or "").strip()
+        dexp = str(dialog.get("explanation") or "").strip()
+        if dmsg and dmsg not in msg:
+            parts.append(dmsg)
+        if dexp:
+            parts.append(dexp)
+    hint = service_error_hint(error_code, failure, doc_status)
+    summary = "; ".join(parts)
+    if hint:
+        summary = f"{summary} — {hint}" if summary else hint
+    return summary
+
+
+def parse_device_slots_response(
+    status: int,
+    body: bytes | dict[str, Any] | None,
+    *,
+    url: str = "",
+) -> list[RemoteDeviceSlot]:
+    """Parse a manageDevicesSlotInfo HTTP response into RemoteDeviceSlot items."""
+    doc = _decode_remote_body(body)
+    if _is_reauth_required(status, doc):
+        raise NetError(
+            f"远端设备槽位查询需要新鲜认证：{REMOTE_SLOT_REAUTH_GUIDANCE}",
+            status=status,
+        )
+    if status != 200:
+        detail = _extract_remote_error(doc)
+        msg = f"远端设备槽位查询失败 (HTTP {status})"
+        if detail:
+            msg += f": {detail}"
+        raise NetError(msg, status=status)
+    if not isinstance(doc, dict):
+        raise NetError("远端设备槽位响应不是有效的 JSON/plist 对象", status=status)
+    err_detail = _extract_remote_error(doc)
+    if err_detail and "devicesSlotInfo" not in doc:
+        raise NetError(f"远端设备槽位查询被拒绝: {err_detail}", status=status)
+    raw_slots = doc.get("devicesSlotInfo")
+    if not isinstance(raw_slots, list):
+        raise NetError("远端响应缺少 devicesSlotInfo 列表字段", status=status)
+
+    slots: list[RemoteDeviceSlot] = []
+    for entry in raw_slots:
+        if not isinstance(entry, dict):
+            continue
+        guid = str(entry.get("guid") or "").strip()
+        if not guid:
+            continue
+        days_raw = entry.get("daysRemaining")
+        days_str = str(days_raw).strip() if days_raw is not None and str(days_raw).strip() else None
+        slots.append(
+            RemoteDeviceSlot(
+                guid=guid,
+                device_name=str(entry.get("deviceName") or "").strip(),
+                product_name=str(entry.get("productName") or "").strip(),
+                register_date=str(entry.get("registerDate") or "").strip(),
+                unlink_disabled=bool(entry.get("isUnlinkDisabled", False)),
+                days_remaining=days_str,
+                raw=dict(entry),
+            )
+        )
+    # Server ordering of devicesSlotInfo is non-deterministic across calls;
+    # sort stably (newest register_date first, guid ascending tie-breaker) so 1-based --index is reproducible.
+    slots.sort(key=lambda item: item.guid.lower())
+    slots.sort(key=lambda item: item.register_date, reverse=True)
+    return slots
+
+
+def parse_remove_slot_response(
+    status: int,
+    body: bytes | dict[str, Any] | None,
+    *,
+    guid: str,
+) -> dict[str, Any]:
+    """Validate and parse a removeDeviceSlot HTTP response."""
+    doc = _decode_remote_body(body)
+    if _is_reauth_required(status, doc):
+        raise NetError(
+            f"远端设备槽位解绑需要新鲜认证：{REMOTE_SLOT_REAUTH_GUIDANCE}",
+            status=status,
+        )
+    if status not in (200, 204):
+        detail = _extract_remote_error(doc)
+        msg = f"远端设备槽位解绑失败 (HTTP {status})"
+        if detail:
+            msg += f": {detail}"
+        raise NetError(msg, status=status)
+    if isinstance(doc, dict):
+        err_detail = _extract_remote_error(doc)
+        if err_detail:
+            raise NetError(f"远端设备槽位解绑被拒绝: {err_detail}", status=status)
+        if doc.get("success") is False or doc.get("removed") is False:
+            raise NetError("远端设备槽位解绑返回失败状态", status=status)
+    return {
+        "removed": True,
+        "http_status": status,
+        "guid_preview": _mask_identifier(guid),
+        "response": doc if isinstance(doc, dict) else {},
+    }
+
+
+def _match_slot_target(
+    slots: list[RemoteDeviceSlot],
+    *,
+    guid: str | None = None,
+    slot_index: int | None = None,
+) -> tuple[int, RemoteDeviceSlot]:
+    """Select exactly one slot by 1-based index or exact/prefix GUID."""
+    clean_guid = str(guid or "").strip()
+    if clean_guid and slot_index is not None:
+        raise ConfigError("specify either guid or slot_index, not both")
+    if not clean_guid and slot_index is None:
+        raise ConfigError("must specify a target --guid or --index to unbind")
+    if not slots:
+        raise ConfigError("account currently has no bound remote device slots")
+
+    if slot_index is not None:
+        if slot_index < 1 or slot_index > len(slots):
+            raise ConfigError(f"slot index {slot_index} out of range (1..{len(slots)})")
+        return slot_index, slots[slot_index - 1]
+
+    target_lower = clean_guid.lower()
+    for idx, slot in enumerate(slots, 1):
+        if slot.guid.lower() == target_lower:
+            return idx, slot
+
+    if len(clean_guid) < MIN_GUID_PREFIX_LEN:
+        raise ConfigError(
+            f"no exact GUID match and prefix too short (need at least {MIN_GUID_PREFIX_LEN} characters)"
+        )
+    matches = [(idx, slot) for idx, slot in enumerate(slots, 1) if slot.guid.lower().startswith(target_lower)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ConfigError(
+            f"GUID prefix matched {len(matches)} slots; provide a longer prefix or full GUID"
+        )
+    raise ConfigError(f"no remote device slot matches GUID {_mask_identifier(clean_guid)}")
+
+
+def _collect_local_device_guids(*dirs: Path | str | None) -> set[str]:
+    """Collect lowercase local guid/store_guid identifiers to highlight the current device."""
+    found: set[str] = set()
+    for raw_dir in dirs:
+        if not raw_dir:
+            continue
+        dev_path = Path(raw_dir).expanduser() / DEVICE_FILE
+        if not dev_path.is_file():
+            continue
+        data, err = _read_json_dict(dev_path)
+        if err is not None or not isinstance(data, dict):
+            continue
+        for key in ("guid", "store_guid"):
+            val = str(data.get(key) or "").strip()
+            if val:
+                found.add(val.lower())
+    return found
+
+
+def _response_location(response: Any) -> str:
+    headers = getattr(response, "raw_headers", None) or getattr(response, "headers", None) or {}
+    items = headers.items() if hasattr(headers, "items") else headers
+    for key, value in items:
+        if str(key).lower() == "location":
+            return str(value or "").strip()
+    return ""
+
+
+def _request_with_redirects(
+    client: Any,
+    session: Any,
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes = b"",
+    headers: dict[str, str] | None = None,
+    max_redirects: int = 2,
+) -> tuple[Any, str]:
+    current_url = url
+    for _ in range(max_redirects + 1):
+        resp = client.request(session, current_url, body, method, headers)
+        status = int(getattr(resp, "status", 0) or 0)
+        if status not in (301, 302, 303, 307, 308):
+            return resp, current_url
+        loc = _response_location(resp)
+        if not loc:
+            return resp, current_url
+        if loc.startswith("/"):
+            parsed = urlparse(current_url)
+            loc = f"{parsed.scheme}://{parsed.netloc}{loc}"
+        parsed_loc = urlparse(loc)
+        host = (parsed_loc.hostname or "").lower()
+        if parsed_loc.scheme != "https" or not host.endswith(".apple.com"):
+            return resp, current_url
+        current_url = loc
+    return resp, current_url
+
+
+def _resolve_store_profile_for_slots(
+    *,
+    state: Path | str = "state",
+    store_state: Path | str | None = None,
+    session_path: Path | None = None,
+    required: bool = False,
+) -> DeviceProfile | None:
+    from .backends.port import load_profile, validate_store_profile
+
+    if store_state is not None:
+        dev_file = Path(store_state).expanduser() / DEVICE_FILE
+        if not dev_file.is_file():
+            raise ConfigError(f"store 状态目录缺少 device.json: {dev_file}")
+        profile = load_profile(dev_file)
+        try:
+            validate_store_profile(profile)
+        except Exception as exc:
+            raise ConfigError(str(exc)) from exc
+        return profile
+
+    candidates: list[Path] = []
+    if session_path is not None:
+        candidates.append(session_path.parent / DEVICE_FILE)
+    candidates.append(Path(state).expanduser() / DEVICE_FILE)
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.resolve() if candidate.exists() else candidate
+        if resolved in seen or not candidate.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            profile = load_profile(candidate)
+            validate_store_profile(profile)
+            return profile
+        except Exception:
+            continue
+    if required:
+        raise ConfigError(
+            "现场认证需要有效的 store 设备档案（device.json），请指定 --store-state <dir> 或 --state <dir>"
+        )
+    return None
+
+
+def _open_remote_slot_context(
+    *,
+    session_path: Path | str | None = None,
+    state: Path | str = "state",
+    store_state: Path | str | None = None,
+    email: str | None = None,
+    password: str | None = None,
+    two_factor: Any = None,
+    pod: str | None = None,
+    bag_url: str | None = None,
+    use_sap: bool = True,
+    client: Any = None,
+    session: Any = None,
+    bag: dict[str, Any] | None = None,
+    http: Any = None,
+    clock: Any = None,
+    proxy: str | None = None,
+    cafile: str | None = None,
+    insecure: bool = False,
+    timeout: float = 25.0,
+    retries: int = 1,
+) -> tuple[Any, Any, dict[str, Any], str | None]:
+    """Build (StoreClient, StoreSession, bag_dict, pod) from injected objects, fresh login, or session.json."""
+    if client is not None and session is not None:
+        resolved_bag = bag if isinstance(bag, dict) else (getattr(client, "bag", None) or {})
+        resolved_pod = pod or resolve_store_pod(session)
+        return client, session, resolved_bag, resolved_pod
+
+    from .auth_types import SessionProfile
+    from .backends.port import STORE_BAG_URL, StoreClient, StoreSession, open_sap_session
+    from .net import Clock, HttpClient
+    from .session import DEFAULT_AGENT, read_run_session_dict, resolve_session_target
+
+    clock_obj = clock if clock is not None else Clock()
+    now_fn = clock_obj if callable(clock_obj) else clock_obj.now
+    if http is None:
+        http_client = HttpClient(
+            clock_obj if not callable(clock_obj) else Clock(),
+            timeout=timeout,
+            proxy=proxy,
+            cafile=cafile,
+            insecure=insecure,
+            retries=retries,
+        )
+        raw_http = lambda url, body=b"", headers=None, method="POST": http_client.request(
+            method, url, headers=headers, body=body or None
+        )
+    elif callable(http):
+        raw_http = http
+    else:
+        raw_http = lambda url, body=b"", headers=None, method="POST": http.request(
+            method, url, headers=headers, body=body or None
+        )
+
+    resolved_bag_url = bag_url or STORE_BAG_URL
+    fresh_auth = bool(email and password)
+    resolved_session_path: Path | None = None
+    if not fresh_auth:
+        resolved_session_path = resolve_session_target(session_path, state=state)
+
+    profile = _resolve_store_profile_for_slots(
+        state=state,
+        store_state=store_state,
+        session_path=resolved_session_path,
+        required=fresh_auth,
+    )
+
+    if fresh_auth:
+        store_client = StoreClient(
+            raw_http,
+            profile=profile,
+            sap=None,
+            clock=now_fn,
+            bag_url=resolved_bag_url,
+        )
+        loaded_bag = bag if isinstance(bag, dict) else store_client.load_bag()
+        sap_headers = {
+            key: value
+            for key, value in store_client.base_headers().items()
+            if key not in ("X-Apple-AMD", "X-Apple-AMD-M", "X-Apple-Store-Front")
+        }
+        store_client.sap = open_sap_session(raw_http, loaded_bag, sap_headers, platform="android")
+        try:
+            store_session = store_client.login(str(email), str(password), two_factor=two_factor)
+        except Exception as exc:
+            raise NetError(f"现场直连登录失败: {exc}") from exc
+        resolved_pod = pod or resolve_store_pod(store_session)
+        return store_client, store_session, loaded_bag, resolved_pod
+
+    assert resolved_session_path is not None
+    sess_dict = read_run_session_dict(resolved_session_path)
+    store_session = StoreSession.from_dict(sess_dict)
+    if not store_session.dsid or not store_session.password_token:
+        raise ConfigError(
+            "会话文件缺少 dsid 或 passwordToken，请先运行 `hiro login` 重新登录，"
+            "或提供 --email 与 --password-file 现场认证"
+        )
+    ua = store_session.user_agent or DEFAULT_AGENT
+    if profile is not None:
+        store_client = StoreClient(
+            raw_http,
+            profile=profile,
+            sap=None,
+            clock=now_fn,
+            user_agent=ua,
+            bag_url=resolved_bag_url,
+        )
+    else:
+        sp = SessionProfile(
+            guid=store_session.guid or "0",
+            machine_id=str(store_session.machine_id or ""),
+            storefront=store_session.storefront,
+            user_agent=ua,
+        )
+        store_client = StoreClient(
+            raw_http,
+            guid=sp.store_id or "0",
+            machine_id_header=sp.machine_id_header(),
+            otp_header=sp.otp_header,
+            sap=None,
+            clock=now_fn,
+            user_agent=ua,
+            bag_url=resolved_bag_url,
+        )
+
+    loaded_bag: dict[str, Any] = dict(bag) if isinstance(bag, dict) else {}
+    if use_sap:
+        try:
+            if not loaded_bag:
+                loaded_bag = store_client.load_bag()
+            sap_headers = {
+                key: value
+                for key, value in store_client.base_headers().items()
+                if key not in ("X-Apple-AMD", "X-Apple-AMD-M", "X-Apple-Store-Front")
+            }
+            store_client.sap = open_sap_session(raw_http, loaded_bag, sap_headers, platform="android")
+        except Exception:
+            # Keep proceeding without SAP if handshake fails on an existing session; server response will report auth status.
+            store_client.sap = None
+    resolved_pod = pod or resolve_store_pod(store_session)
+    return store_client, store_session, loaded_bag, resolved_pod
+
+
+def list_remote_device_slots(
+    *,
+    session_path: Path | str | None = None,
+    state: Path | str = "state",
+    store_state: Path | str | None = None,
+    email: str | None = None,
+    password: str | None = None,
+    two_factor: Any = None,
+    pod: str | None = None,
+    bag_url: str | None = None,
+    full_guid: bool = False,
+    use_sap: bool = True,
+    client: Any = None,
+    session: Any = None,
+    bag: dict[str, Any] | None = None,
+    http: Any = None,
+    clock: Any = None,
+    proxy: str | None = None,
+    cafile: str | None = None,
+    insecure: bool = False,
+    timeout: float = 25.0,
+    retries: int = 1,
+) -> dict[str, Any]:
+    """Query remote account bound device slots via manageDevicesSlotInfo."""
+    store_client, store_session, loaded_bag, resolved_pod = _open_remote_slot_context(
+        session_path=session_path,
+        state=state,
+        store_state=store_state,
+        email=email,
+        password=password,
+        two_factor=two_factor,
+        pod=pod,
+        bag_url=bag_url,
+        use_sap=use_sap,
+        client=client,
+        session=session,
+        bag=bag,
+        http=http,
+        clock=clock,
+        proxy=proxy,
+        cafile=cafile,
+        insecure=insecure,
+        timeout=timeout,
+        retries=retries,
+    )
+    list_url, _ = resolve_device_slot_urls(pod=resolved_pod, bag=loaded_bag)
+    resp, final_url = _request_with_redirects(
+        store_client,
+        store_session,
+        list_url,
+        method="GET",
+        body=b"",
+        headers={"Accept": "application/json"},
+    )
+    status = int(getattr(resp, "status", 0) or 0)
+    slots = parse_device_slots_response(status, getattr(resp, "body", b""), url=final_url)
+    local_guids = _collect_local_device_guids(
+        store_state,
+        state,
+        Path(session_path).expanduser().parent if session_path else None,
+    )
+    removable_count = sum(1 for item in slots if item.removable)
+    locked_count = len(slots) - removable_count
+    return {
+        "endpoint": final_url,
+        "pod": resolved_pod,
+        "total": len(slots),
+        "limit": MAX_DEVICE_SLOTS,
+        "removable_count": removable_count,
+        "locked_count": locked_count,
+        "at_limit": len(slots) >= MAX_DEVICE_SLOTS,
+        "slots": [
+            item.to_dict(
+                index=idx,
+                full_guid=full_guid,
+                is_current_device=(item.guid.lower() in local_guids),
+            )
+            for idx, item in enumerate(slots, 1)
+        ],
+    }
+
+
+def remove_remote_device_slot(
+    *,
+    guid: str | None = None,
+    slot_index: int | None = None,
+    remote: bool = False,
+    yes: bool = False,
+    dry_run: bool = False,
+    skip_preflight: bool = False,
+    method: str = "POST",
+    session_path: Path | str | None = None,
+    state: Path | str = "state",
+    store_state: Path | str | None = None,
+    email: str | None = None,
+    password: str | None = None,
+    two_factor: Any = None,
+    pod: str | None = None,
+    bag_url: str | None = None,
+    use_sap: bool = True,
+    client: Any = None,
+    session: Any = None,
+    bag: dict[str, Any] | None = None,
+    http: Any = None,
+    clock: Any = None,
+    proxy: str | None = None,
+    cafile: str | None = None,
+    insecure: bool = False,
+    timeout: float = 25.0,
+    retries: int = 1,
+) -> dict[str, Any]:
+    """Unbind a remote device slot via removeDeviceSlot/{guid}.
+
+    Requires remote=True and (dry_run=True or yes=True). By default queries
+    manageDevicesSlotInfo first to verify target existence, resolve prefix/index,
+    and fail fast on cooldown-locked slots (isUnlinkDisabled=True).
+    """
+    if not remote:
+        raise ConfigError("远端解绑设备槽位必须显式传入 --remote")
+    if not dry_run and not yes:
+        raise ConfigError("远端解绑设备槽位为不可逆操作，必须显式传入 --yes 确认（或使用 --dry-run 预演）")
+
+    clean_guid = str(guid or "").strip()
+    if clean_guid and slot_index is not None:
+        raise ConfigError("不能同时指定 --guid 和 --index")
+    if not clean_guid and slot_index is None:
+        raise ConfigError("必须指定 --guid 或 --index 以选择要解绑的设备槽位")
+    if skip_preflight and not clean_guid:
+        raise ConfigError("--index 需要先查询槽位列表，不能与 skip_preflight 同用")
+
+    store_client, store_session, loaded_bag, resolved_pod = _open_remote_slot_context(
+        session_path=session_path,
+        state=state,
+        store_state=store_state,
+        email=email,
+        password=password,
+        two_factor=two_factor,
+        pod=pod,
+        bag_url=bag_url,
+        use_sap=use_sap,
+        client=client,
+        session=session,
+        bag=bag,
+        http=http,
+        clock=clock,
+        proxy=proxy,
+        cafile=cafile,
+        insecure=insecure,
+        timeout=timeout,
+        retries=retries,
+    )
+    list_url, remove_template = resolve_device_slot_urls(pod=resolved_pod, bag=loaded_bag)
+
+    matched_index: int | None = slot_index
+    matched_slot: RemoteDeviceSlot | None = None
+    total_before: int | None = None
+
+    if not skip_preflight:
+        list_resp, list_final = _request_with_redirects(
+            store_client,
+            store_session,
+            list_url,
+            method="GET",
+            body=b"",
+            headers={"Accept": "application/json"},
+        )
+        slots = parse_device_slots_response(
+            int(getattr(list_resp, "status", 0) or 0),
+            getattr(list_resp, "body", b""),
+            url=list_final,
+        )
+        total_before = len(slots)
+        matched_index, matched_slot = _match_slot_target(slots, guid=clean_guid or None, slot_index=slot_index)
+        clean_guid = matched_slot.guid
+
+    remove_url = format_remove_slot_url(remove_template, clean_guid)
+    local_guids = _collect_local_device_guids(
+        store_state,
+        state,
+        Path(session_path).expanduser().parent if session_path else None,
+    )
+    target_summary = (
+        matched_slot.to_dict(
+            index=matched_index,
+            full_guid=False,
+            is_current_device=(matched_slot.guid.lower() in local_guids),
+        )
+        if matched_slot is not None
+        else {
+            "guid_preview": _mask_identifier(clean_guid),
+            "guid_shape": classify_guid_shape(clean_guid),
+            "guid_length": len(clean_guid),
+            "is_current_device": clean_guid.lower() in local_guids,
+        }
+    )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "removed": False,
+            "pod": resolved_pod,
+            "total_slots": total_before,
+            "would_call": {"method": method.upper(), "endpoint": remove_template},
+            "target": target_summary,
+            "blocked_by_cooldown": bool(matched_slot and matched_slot.unlink_disabled),
+        }
+
+    if matched_slot is not None and matched_slot.unlink_disabled:
+        rem = f"（{matched_slot.days_remaining}）" if matched_slot.days_remaining else ""
+        raise ConfigError(
+            f"目标设备 {matched_slot.device_name or _mask_identifier(clean_guid)} 处于解绑冷却锁定期{rem}，当前不可移除"
+        )
+
+    primary_method = str(method or "POST").upper()
+    attempt_methods = [primary_method]
+    if primary_method == "POST":
+        attempt_methods.append("DELETE")
+    elif primary_method == "DELETE":
+        attempt_methods.append("POST")
+
+    last_resp = None
+    used_method = primary_method
+    for idx_m, http_method in enumerate(attempt_methods):
+        used_method = http_method
+        req_body = b"{}" if http_method == "POST" else b""
+        req_headers = {"Accept": "application/json"}
+        if req_body:
+            req_headers["Content-Type"] = "application/json"
+        resp, _ = _request_with_redirects(
+            store_client,
+            store_session,
+            remove_url,
+            method=http_method,
+            body=req_body,
+            headers=req_headers,
+        )
+        last_resp = resp
+        if int(getattr(resp, "status", 0) or 0) == 405 and idx_m + 1 < len(attempt_methods):
+            continue
+        break
+
+    assert last_resp is not None
+    parsed = parse_remove_slot_response(
+        int(getattr(last_resp, "status", 0) or 0),
+        getattr(last_resp, "body", b""),
+        guid=clean_guid,
+    )
+    return {
+        "removed": True,
+        "method": used_method,
+        "http_status": parsed["http_status"],
+        "pod": resolved_pod,
+        "endpoint": remove_template,
+        "target": target_summary,
+        "total_slots_before": total_before,
+        "response": parsed["response"],
     }

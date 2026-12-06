@@ -594,3 +594,245 @@ def check_session_online(
         "reason": reason,
         "guidance": None if valid else RELOGIN_GUIDANCE,
     }
+
+
+SESSION_EXPIRED_CODES = frozenset({
+    "2002",
+    "2019",
+    "2034",
+    "2042",
+    "2059",
+    "5000",
+    "5002",
+    "9006",
+    "9610",
+    "-5000",
+    "401",
+})
+NON_EXPIRED_SERVICE_CODES = frozenset({"3058", "-29004", "-22947"})
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
+
+
+def _clean_code(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    return str(value).strip()
+
+
+def classify_session_failure(
+    *,
+    doc: dict | None = None,
+    http_status: int | None = None,
+    error: BaseException | None = None,
+) -> dict | None:
+    """Classify whether an HTTP status, store document, or error indicates an expired session."""
+    if http_status in (401, 403):
+        return {
+            "expired": True,
+            "reason": f"HTTP {http_status}",
+            "http_status": int(http_status),
+            "failure_type": "",
+            "error_code": "",
+        }
+
+    if isinstance(doc, dict):
+        failure = _clean_code(doc.get("failureType"))
+        error_code = _clean_code(doc.get("errorCode"))
+        doc_status = _clean_code(doc.get("status"))
+        codes = {c for c in (failure, error_code, doc_status) if c}
+        if codes & NON_EXPIRED_SERVICE_CODES:
+            return None
+        if codes & SESSION_EXPIRED_CODES:
+            f_disp = failure or "-"
+            e_disp = error_code or "-"
+            return {
+                "expired": True,
+                "reason": f"store rejected session (failure={f_disp}, errorCode={e_disp})",
+                "http_status": http_status,
+                "failure_type": failure,
+                "error_code": error_code,
+            }
+        has_nonzero_err = bool(error_code and error_code != "0")
+        has_nonzero_status = bool(doc_status and doc_status != "0")
+        if (failure or has_nonzero_err or has_nonzero_status) and not doc.get("songList"):
+            detail_parts = []
+            if failure:
+                detail_parts.append(f"failure={failure}")
+            if has_nonzero_err:
+                detail_parts.append(f"errorCode={error_code}")
+            if has_nonzero_status and not detail_parts:
+                detail_parts.append(f"status={doc_status}")
+            return {
+                "expired": True,
+                "reason": "store rejected session (" + ", ".join(detail_parts) + ")",
+                "http_status": http_status,
+                "failure_type": failure,
+                "error_code": error_code,
+            }
+
+    if error is not None:
+        message = str(error)
+        lowered = message.lower()
+        if "fps certificate" in lowered:
+            return None
+        detail = getattr(error, "detail", None)
+        detail_dict = detail if isinstance(detail, dict) else {}
+        err_codes = {
+            c
+            for c in (
+                _clean_code(detail_dict.get("failure_type")),
+                _clean_code(detail_dict.get("failureType")),
+                _clean_code(detail_dict.get("error_code")),
+                _clean_code(detail_dict.get("errorCode")),
+                _clean_code(detail_dict.get("code")),
+                _clean_code(detail_dict.get("status")),
+            )
+            if c
+        }
+        if err_codes & NON_EXPIRED_SERVICE_CODES:
+            return None
+        detected_status: int | None = None
+        for key in ("http_status", "status"):
+            raw = detail_dict.get(key)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw in (401, 403):
+                detected_status = raw
+                break
+        if detected_status is None:
+            match = _HTTP_STATUS_RE.search(message)
+            if match:
+                parsed = int(match.group(1))
+                if parsed in (401, 403):
+                    detected_status = parsed
+        if detected_status in (401, 403):
+            return {
+                "expired": True,
+                "reason": f"HTTP {detected_status}",
+                "http_status": detected_status,
+                "failure_type": "",
+                "error_code": "",
+            }
+        if err_codes & SESSION_EXPIRED_CODES:
+            code_val = sorted(err_codes & SESSION_EXPIRED_CODES)[0]
+            return {
+                "expired": True,
+                "reason": f"store rejected session (code={code_val})",
+                "http_status": None,
+                "failure_type": _clean_code(detail_dict.get("failure_type") or detail_dict.get("failureType")),
+                "error_code": code_val,
+            }
+    return None
+
+
+def build_relogin_command(
+    *,
+    state: str | Path = "state",
+    store_state: str | Path | None = None,
+    session_path: str | Path | None = None,
+) -> str:
+    """Build a copy-pasteable, credential-free `hiro login` command for relogin guidance."""
+    parts = [
+        "hiro login --email <email>",
+        f"--state {state}",
+    ]
+    effective_store = store_state if store_state is not None else state
+    parts.append(f"--store-state {effective_store}")
+    if session_path is not None:
+        parts.append(f"--session-out {session_path}")
+    return " ".join(parts)
+
+
+def inspect_relogin_readiness(
+    *,
+    state: str | Path = "state",
+    store_state: str | Path | None = None,
+    session_path: str | Path | None = None,
+    email: str | None = None,
+    password_file: str | Path | None = None,
+    has_password_provider: bool = False,
+) -> dict:
+    """Inspect whether local state and caller inputs can perform automatic relogin (zero secrets)."""
+    resolved_session = resolve_session_target(session=session_path, state=state)
+    has_store_profile = False
+    store_profile_error: str | None = None
+    try:
+        profile = _resolve_optional_store_profile(
+            resolved_session,
+            store_state=store_state,
+            state=state,
+        )
+        has_store_profile = profile is not None
+        if not has_store_profile:
+            store_profile_error = "未找到有效的 store 设备档案（device.json）"
+    except ConfigError as exc:
+        store_profile_error = str(exc)
+
+    has_email = bool(isinstance(email, str) and email.strip())
+    password_file_ok = False
+    password_file_error: str | None = None
+    if password_file is not None:
+        pf = Path(password_file).expanduser()
+        if pf.is_file():
+            password_file_ok = True
+        else:
+            password_file_error = f"密码文件不存在或不可读: {pf}"
+    has_password_source = password_file_ok or bool(has_password_provider)
+
+    missing: list[str] = []
+    if not has_store_profile:
+        missing.append("store_profile")
+    if not has_email:
+        missing.append("email")
+    if not has_password_source:
+        missing.append("password")
+
+    command = build_relogin_command(
+        state=state,
+        store_state=store_state,
+        session_path=session_path,
+    )
+    return {
+        "has_store_profile": has_store_profile,
+        "store_profile_error": store_profile_error,
+        "has_email": has_email,
+        "has_password_source": has_password_source,
+        "password_file_error": password_file_error,
+        "can_auto_relogin": has_store_profile and has_email and has_password_source,
+        "missing": missing,
+        "command": command,
+    }
+
+
+def format_session_expired_guidance(
+    failure_info: dict,
+    readiness: dict,
+    *,
+    relogin_requested: bool = False,
+) -> str:
+    """Format clear diagnosis and one-line relogin guidance when a session expires mid-run."""
+    reason = str(failure_info.get("reason") or "session expired")
+    command = str(readiness.get("command") or RELOGIN_GUIDANCE)
+    if not readiness.get("has_store_profile"):
+        detail = readiness.get("store_profile_error") or "缺少有效的 store 设备档案"
+        return (
+            f"会话已失效（{reason}），且当前状态目录无可重登的 store 设备档案（{detail}）；"
+            "请先通过 `hiro device new` / `hiro device import` 准备 store 档案，再运行 "
+            f"`{command}` 重新登录。"
+        )
+    if relogin_requested:
+        missing_parts: list[str] = []
+        if not readiness.get("has_email"):
+            missing_parts.append("--email <email>")
+        if not readiness.get("has_password_source"):
+            if readiness.get("password_file_error"):
+                missing_parts.append(str(readiness["password_file_error"]))
+            else:
+                missing_parts.append("--password-file <path>（或交互式终端输入密码）")
+        missing_desc = "、".join(missing_parts) or "认证凭据"
+        return (
+            f"会话已失效（{reason}），已启用 --relogin 但缺少自动重登所需凭据（{missing_desc}）；"
+            f"请补充参数重试，或先手工运行 `{command}` 重新登录（密码不会被缓存）。"
+        )
+    return (
+        f"会话已失效（{reason}）；检测到可用的 store 设备档案，可直接运行 `{command}` 重新登录，"
+        "或在 `hiro run` 中附加 `--relogin --email <email> --password-file <path>`（或交互输入密码）自动重登。"
+    )

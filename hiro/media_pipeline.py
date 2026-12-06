@@ -4,11 +4,15 @@ import contextlib
 import contextvars
 import errno
 import os
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
+from urllib.parse import urljoin
 
+from . import m3u8 as playlist_mod
 from .crypto import BLOCK, cbc_encrypt
-from .errors import MediaError
-from .log import format_bytes, get_logger
+from .errors import ConfigError, MediaError, NetError, PlaylistError
+from .log import format_bytes, get_logger, sanitize_url
 from .media import (
     Box,
     FASTSTART_HEAD_TYPES,
@@ -332,6 +336,241 @@ def write_plaintext_stream(
         else:
             _log.info('segments: %d downloaded/decrypted (%s)', count, format_bytes(written_bytes))
     return target
+
+
+DEFAULT_CONCURRENCY = 4
+MIN_CONCURRENCY = 1
+MAX_CONCURRENCY = 8
+DEFAULT_SEGMENT_RETRIES = 2
+DEFAULT_SEGMENT_BACKOFF = 0.5
+RETRYABLE_SEGMENT_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def validate_concurrency(value: int) -> int:
+    """Validate segment download concurrency (1..8)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(
+            f'concurrency must be an integer between {MIN_CONCURRENCY} and {MAX_CONCURRENCY}',
+            concurrency=value,
+        )
+    if value < MIN_CONCURRENCY or value > MAX_CONCURRENCY:
+        raise ConfigError(
+            f'concurrency must be between {MIN_CONCURRENCY} and {MAX_CONCURRENCY}',
+            concurrency=value,
+        )
+    return value
+
+
+def _is_ssl_error_text(error: BaseException) -> bool:
+    text = str(error).lower()
+    return (
+        'certificate_verify_failed' in text
+        or 'certificate verify failed' in text
+        or 'unable to get local issuer certificate' in text
+        or 'self-signed certificate' in text
+        or 'self signed certificate' in text
+        or 'ssl:' in text
+    )
+
+
+def _fetch_range_with_retry(
+    http,
+    url: str,
+    headers: dict | None,
+    byte_range: tuple[int, int] | None = None,
+    *,
+    label: str = 'segment',
+    retries: int = DEFAULT_SEGMENT_RETRIES,
+    backoff_base: float = DEFAULT_SEGMENT_BACKOFF,
+    sleep_fn=time.sleep,
+) -> bytes:
+    """Fetch an idempotent GET/Range media resource with bounded retry on transient failures."""
+    req_headers = dict(headers or {})
+    if byte_range is not None:
+        start, length = byte_range
+        req_headers['Range'] = 'bytes=%d-%d' % (start, start + length - 1)
+    max_retries = max(0, int(retries))
+    attempt = 0
+    while True:
+        try:
+            response = http(url, b'', req_headers, 'GET')
+        except (NetError, OSError) as exc:
+            if attempt < max_retries and not _is_ssl_error_text(exc):
+                delay = float(backoff_base) * (2 ** attempt)
+                attempt += 1
+                _log.debug(
+                    'segment retry %d/%d after %.2fs for %s %s (%s)',
+                    attempt,
+                    max_retries,
+                    delay,
+                    label,
+                    sanitize_url(url),
+                    type(exc).__name__,
+                )
+                if delay > 0:
+                    sleep_fn(delay)
+                continue
+            raise
+        status = int(getattr(response, 'status', 0) or 0)
+        if status in (200, 206):
+            return response.body
+        if status in RETRYABLE_SEGMENT_STATUSES and attempt < max_retries:
+            delay = float(backoff_base) * (2 ** attempt)
+            attempt += 1
+            _log.debug(
+                'segment retry %d/%d after %.2fs for %s %s (HTTP %d)',
+                attempt,
+                max_retries,
+                delay,
+                label,
+                sanitize_url(url),
+                status,
+            )
+            if delay > 0:
+                sleep_fn(delay)
+            continue
+        raise PlaylistError(f'{label} HTTP {status}', status=status)
+
+
+def iter_segments_concurrent(
+    parts,
+    fetch_part,
+    *,
+    concurrency: int = DEFAULT_CONCURRENCY,
+):
+    """Fetch segments concurrently via ThreadPoolExecutor and yield bodies strictly in part index order."""
+    workers = validate_concurrency(concurrency)
+    items = list(parts)
+    total = len(items)
+    if total == 0:
+        return
+    if workers == 1 or total == 1:
+        for idx, part in enumerate(items):
+            yield fetch_part(idx, part)
+        return
+
+    max_workers = min(workers, total)
+    max_window = max(max_workers * 2, max_workers)
+    pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='hiro-seg')
+    in_flight: dict[Future, int] = {}
+    ready: dict[int, bytes] = {}
+    next_submit = 0
+    next_emit = 0
+    failed = False
+    try:
+        while next_emit < total:
+            while (
+                next_submit < total
+                and len(in_flight) < max_workers
+                and (next_submit - next_emit) < max_window
+            ):
+                idx = next_submit
+                fut = pool.submit(fetch_part, idx, items[idx])
+                in_flight[fut] = idx
+                next_submit += 1
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done:
+                idx = in_flight.pop(fut)
+                ready[idx] = fut.result()
+            while next_emit in ready:
+                yield ready.pop(next_emit)
+                next_emit += 1
+    except BaseException:
+        failed = True
+        for fut in in_flight:
+            fut.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=not failed, cancel_futures=failed)
+
+
+def _join_media_url(base_url: str, uri: str) -> str:
+    if uri.startswith(('http://', 'https://')):
+        return uri
+    return urljoin(base_url, uri)
+
+
+def download_and_decrypt_segments(
+    http,
+    media,
+    key: bytes,
+    iv: bytes,
+    base_url: str,
+    out_path,
+    headers: dict | None = None,
+    *,
+    keys_by_uri: dict | None = None,
+    overwrite: bool = False,
+    keep_part_on_error: bool = False,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = False,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    segment_retries: int = DEFAULT_SEGMENT_RETRIES,
+    segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
+    sleep_fn=time.sleep,
+) -> Path:
+    """Download HLS/fMP4 segments (optionally concurrently), decrypt in index order, and commit atomically."""
+    workers = validate_concurrency(concurrency)
+    target = Path(out_path)
+    _check_output_target(target, overwrite=overwrite)
+
+    init_bytes = b''
+    if media.map_uri:
+        map_range = playlist_mod.parse_range(media.map_range) if getattr(media, 'map_range', '') else None
+        init_bytes = _fetch_range_with_retry(
+            http,
+            _join_media_url(base_url, media.map_uri),
+            headers,
+            map_range,
+            label='init segment',
+            retries=segment_retries,
+            backoff_base=segment_backoff,
+            sleep_fn=sleep_fn,
+        )
+
+    parts = getattr(media, 'parts', ()) or tuple(playlist_mod.MediaPart(uri=uri) for uri in media.segments)
+
+    def _fetch_part(idx: int, part) -> bytes:
+        byte_range = (part.offset, part.length) if getattr(part, 'ranged', False) else None
+        return _fetch_range_with_retry(
+            http,
+            _join_media_url(base_url, part.uri),
+            headers,
+            byte_range,
+            label=f'segment {idx}',
+            retries=segment_retries,
+            backoff_base=segment_backoff,
+            sleep_fn=sleep_fn,
+        )
+
+    segment_keys = None
+    if keys_by_uri:
+        def _part_keys():
+            for part in parts:
+                uri = part.key.uri if getattr(part, 'key', None) else ''
+                entry = keys_by_uri.get(uri)
+                if entry is None:
+                    yield key, iv
+                elif hasattr(entry, 'key') and hasattr(entry, 'iv'):
+                    yield entry.key, entry.iv
+                else:
+                    yield entry[0], entry[1]
+        segment_keys = _part_keys()
+
+    bodies = iter_segments_concurrent(parts, _fetch_part, concurrency=workers)
+    return write_plaintext_stream(
+        target,
+        init_bytes,
+        bodies,
+        key,
+        iv,
+        segment_keys=segment_keys,
+        total_segments=len(parts),
+        overwrite=overwrite,
+        keep_part_on_error=keep_part_on_error,
+        metadata=metadata,
+        faststart=faststart,
+    )
 
 
 def build_box(box_type: str, payload: bytes) -> bytes:

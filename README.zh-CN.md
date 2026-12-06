@@ -62,12 +62,20 @@ hiro doctor
 
 ### 2. 创建或检查设备档案
 
-在 `state/`（或 `--state <dir>` 指定目录）创建本地设备档案，并列举或校验其完整性：
+在 `state/`（或 `--state <dir>` 指定目录）创建本地设备档案、列举或校验其完整性，
+并可查询或解绑账号远端设备槽位（用于排查和解除 `3058` 槽位已满上限）：
 
 ```bash
 hiro device new --username you@example.com
 hiro device list
 hiro device verify
+
+# 查询账号已绑定的远端设备槽位（建议配合新鲜登录态；默认输出脱敏 GUID 摘要）
+hiro device slots --state state/store_dev --email you@example.com --password-file pw.txt
+
+# 预演或解绑可移除的远端槽位（--remote + --dry-run 预演，确认移除需加 --yes）
+hiro device unbind --remote --index 9 --dry-run --state state/store_dev --email you@example.com --password-file pw.txt
+hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/store_dev --email you@example.com --password-file pw.txt
 ```
 
 ### 3. 登录并生成会话
@@ -125,13 +133,22 @@ hiro run "<media-link>" \
   -o out.m4a
 ```
 
+**分片并发下载与会话过期自动重登：** 分片拉取默认使用 4 并发线程池（`--concurrency 1`–`8` 可调），
+支持幂等 Range 分片失败重试，并按片号顺序重组写入 `.part` 原子提交。若运行过程中检测到会话失效
+（HTTP 401 或特定 `failureType`），默认输出清晰报错与一键 `hiro login` 指引；传入 `--relogin --email <email>`
+并配合 `--password-file <path>`（或交互式终端输入密码，密码绝不缓存或落盘）可自动重登一次并继续下载：
+
+```bash
+hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> --password-file password.txt -o out.m4a
+```
+
 ## CLI 参考
 
 | 命令 | 用途 |
 |---|---|
-| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、缺证书时自动拉取缓存、获取密钥并输出含 MP4 标签/封面与 faststart 的解密媒体（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
+| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）并输出含 MP4 标签/封面与 faststart 的解密媒体（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
 | `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
-| `hiro device <subcmd>` | 管理设备目录：`new`、`import`、`list`、`show`、`verify`、`export`、`remove`。 |
+| `hiro device <subcmd>` | 管理本地设备目录（`new`、`import`、`list`、`show`、`verify`、`export`、`remove`）与账号远端设备槽位（`slots`、`unbind --remote`，支持 `--email`/`--password-file` 现场认证、`--dry-run` 预演与 `--yes` 确认，用于排查/解除 `3058`）。 |
 | `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
 | `hiro doctor` | 检查本地能力就绪状态；`--state <dir>` / `--cert <path>` 检查工作区就绪；`--net` 探测五个远端端点（bag、GSA lookup、AMP web、播放主机、证书 CDN；支持 `--timeout`、`--retries`）。 |
 | `hiro identity` | 根据 `--username` 或 `--android-id` 离线派生设备标识。 |
@@ -139,9 +156,9 @@ hiro run "<media-link>" \
 | `hiro spc` | 构建 SPC v2 请求消息与会话材料（`--cert`、`--key-uri`、`--adam-id`、`-o/--out`）。 |
 | `hiro ckc` | 使用已保存的 SPC 材料解包 CKC 载荷（`--ckc`、`--materials`）。 |
 
-联网命令（`run`、`login`、`session check`、`doctor --net`、`device new`、`device import`）
+联网命令（`run`、`login`、`session check`、`doctor --net`、`device new`、`device import`、`device slots`、`device unbind`）
 均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项；
-`run`、`login`、`session check`、`doctor` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
+`run`、`login`、`session check`、`doctor`、`device slots`、`device unbind` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
 
 所有命令均支持全局日志选项（过程日志统一输出至 `stderr`，保持 `stdout` JSON 纯净）：
 默认输出简洁单行阶段进度（`INFO`），`-v`/`--verbose` 开启 `DEBUG` 并显示脱敏后的逐请求
