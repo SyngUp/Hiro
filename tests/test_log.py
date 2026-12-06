@@ -166,7 +166,7 @@ class LoggingLevelAndCliTests(unittest.TestCase):
                 out = io.StringIO()
                 err = io.StringIO()
                 with patch.object(Runtime, "run", fake_run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = cli.main(flags + ["run", "https://example.com/song/1"])
+                    rc = cli.main(flags + ["run", "https://example.com/song/1", "--json"])
                 self.assertEqual(rc, 0)
                 parsed = json.loads(out.getvalue())
                 self.assertTrue(parsed["ok"])

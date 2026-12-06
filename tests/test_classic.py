@@ -594,7 +594,7 @@ class ClassicPipelineAndRuntimeTests(unittest.TestCase):
             )
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = cli.main(["classic", "decrypt", str(in_p), "-o", str(out_p), "--keys-json", str(keys_p)])
+                rc = cli.main(["classic", "decrypt", str(in_p), "-o", str(out_p), "--keys-json", str(keys_p), "--json"])
             self.assertEqual(rc, 0)
             res = json.loads(buf.getvalue())
             self.assertEqual(res["tracks_decrypted"], {"audio": 1})

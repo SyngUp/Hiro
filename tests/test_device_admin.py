@@ -371,7 +371,7 @@ class DeviceCliTests(unittest.TestCase):
             dev_a = state_root / "a"
 
             # Reference dir import delegates through runtime.import_device
-            rc, out = self._run_cli(["device", "import", str(src_ref), "--state", str(dev_a)])
+            rc, out = self._run_cli(["device", "import", str(src_ref), "--state", str(dev_a), "--json"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["profile"], hex(PROFILE_STORE))
 
@@ -407,7 +407,7 @@ class DeviceCliTests(unittest.TestCase):
             self.assertEqual(rc_no, 2)
             self.assertTrue(dev_a.exists())
 
-            rc_yes, out = self._run_cli(["device", "remove", "--state", str(dev_a), "--yes"])
+            rc_yes, out = self._run_cli(["device", "remove", "--state", str(dev_a), "--yes", "--json"])
             self.assertEqual(rc_yes, 0)
             self.assertFalse(dev_a.exists())
             self.assertTrue(Path(json.loads(out)["backup"]).is_dir())
@@ -427,7 +427,7 @@ class DeviceCliTests(unittest.TestCase):
                     return fake_profile
             fake = _FakeRuntime()
             with patch("hiro.device_cli.Runtime.create", return_value=fake) as mock_create:
-                rc, out = self._run_cli(["device", "new", "--username", "bob", "--state", tmp])
+                rc, out = self._run_cli(["device", "new", "--username", "bob", "--state", tmp, "--json"])
             self.assertEqual(rc, 0)
             mock_create.assert_called_once()
             payload = json.loads(out)

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import json
 from pathlib import Path
 import sys
 
@@ -11,6 +10,8 @@ from . import __version__
 from .device_admin import (
     DEFAULT_STOREFRONT,
     DEVICE_FILE,
+    _mask_identifier,
+    classify_guid_shape,
     detect_directory_layout,
     export_device,
     import_device_dir,
@@ -22,7 +23,7 @@ from .device_admin import (
     verify_device,
 )
 from .errors import ConfigError, HiroError
-from .log import get_logger, setup_logging
+from .log import emit_action_output, get_logger, print_json, setup_logging
 from .runtime import Runtime
 
 DEFAULT_STATE = Path("state")
@@ -43,17 +44,18 @@ def _device_new(args) -> int:
         backend=getattr(args, "backend", "port"),
     )
     profile = runtime.provision_device(args.username, start_url=args.start_url)
-    print(
-        json.dumps(
-            {
-                "android_id": profile.android_id,
-                "guid": profile.guid,
-                "storefront": profile.storefront,
-                "state": str(runtime.state_dir),
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
+    payload = {
+        "android_id": profile.android_id,
+        "guid": profile.guid,
+        "storefront": profile.storefront,
+        "state": str(runtime.state_dir),
+    }
+    guid_shape = classify_guid_shape(profile.guid)
+    guid_preview = _mask_identifier(profile.guid)
+    emit_action_output(
+        args,
+        payload,
+        f"device new: state={runtime.state_dir} | storefront={profile.storefront} | android_id={profile.android_id} | guid={guid_shape} ({guid_preview})",
     )
     return 0
 
@@ -71,17 +73,18 @@ def _device_import(args) -> int:
         )
         storefront = args.storefront or "143441-1,29"
         profile = runtime.import_device(args.directory, args.name, storefront=storefront)
-        print(
-            json.dumps(
-                {
-                    "guid": profile.guid,
-                    "storefront": profile.storefront,
-                    "profile": hex(profile.state.profile),
-                    "state": str(runtime.state_dir),
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+        payload = {
+            "guid": profile.guid,
+            "storefront": profile.storefront,
+            "profile": hex(profile.state.profile),
+            "state": str(runtime.state_dir),
+        }
+        guid_shape = classify_guid_shape(profile.guid)
+        guid_preview = _mask_identifier(profile.guid)
+        emit_action_output(
+            args,
+            payload,
+            f"device import: state={runtime.state_dir} | storefront={profile.storefront} | profile={hex(profile.state.profile)} | guid={guid_shape} ({guid_preview})",
         )
         return 0
 
@@ -92,32 +95,30 @@ def _device_import(args) -> int:
         storefront=args.storefront,
         overwrite=getattr(args, "overwrite", False),
     )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    emit_action_output(
+        args,
+        result,
+        f"device import: state={result.get('state')} | layout={result.get('source_layout')} | storefront={result.get('storefront')} | profile={result.get('profile')} | guid={result.get('guid_shape')} | verified={'yes' if result.get('verified') else 'no'}",
+    )
     return 0
 
 
 def _device_list(args) -> int:
     root = _resolve_target(args)
     devices = list_devices(root)
-    print(
-        json.dumps(
-            {"state_root": str(root), "count": len(devices), "devices": devices},
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
+    print_json({"state_root": str(root), "count": len(devices), "devices": devices})
     return 0
 
 
 def _device_show(args) -> int:
     summary = show_device(_resolve_target(args))
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    print_json(summary)
     return 0
 
 
 def _device_verify(args) -> int:
     result = verify_device(_resolve_target(args), adi_name=getattr(args, "name", None))
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print_json(result)
     return 0 if result["ok"] else 1
 
 
@@ -128,13 +129,17 @@ def _device_export(args) -> int:
         include_sessions=getattr(args, "include_sessions", False),
         overwrite=getattr(args, "overwrite", False),
     )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print_json(result)
     return 0
 
 
 def _device_remove(args) -> int:
     result = remove_device(_resolve_target(args), yes=getattr(args, "yes", False))
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    emit_action_output(
+        args,
+        result,
+        f"device remove: removed={result.get('removed')} | backup={result.get('backup')} | files={result.get('files_backed_up')}",
+    )
     return 0
 
 
@@ -330,7 +335,7 @@ def _device_slots(args) -> int:
         timeout=float(args.timeout),
         retries=int(args.retries),
     )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    print_json(result)
     return 0
 
 
@@ -358,7 +363,19 @@ def _device_unbind(args) -> int:
         timeout=float(args.timeout),
         retries=int(args.retries),
     )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if bool(args.dry_run):
+        print_json(result)
+    else:
+        raw_target = result.get("target")
+        target: dict[str, object] = raw_target if isinstance(raw_target, dict) else {}
+        label = target.get("device_name") or target.get("guid_preview") or "unknown"
+        shape = target.get("guid_shape") or ""
+        target_str = f"{label} ({shape})" if shape else str(label)
+        emit_action_output(
+            args,
+            result,
+            f"device unbind: target={target_str} | pod={result.get('pod')} | method={result.get('method')} | status={result.get('http_status')}",
+        )
     return 0
 
 
@@ -380,11 +397,24 @@ def _add_logging_arguments(parser: argparse.ArgumentParser, *, suppress_default:
     )
 
 
+def _add_json_argument(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    if "--json" in getattr(parser, "_option_string_actions", {}):
+        return
+    default = argparse.SUPPRESS if suppress_default else False
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=default,
+        help="Output full result as JSON on stdout instead of a concise summary.",
+    )
+
+
 def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for subparser in action.choices.values():
                 _add_logging_arguments(subparser, suppress_default=True)
+                _add_json_argument(subparser, suppress_default=True)
                 _attach_logging_to_subparsers(subparser)
 
 
@@ -393,6 +423,7 @@ def build_device_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hiro", description="Hiro device identity management.")
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
     _add_logging_arguments(parser, suppress_default=False)
+    _add_json_argument(parser, suppress_default=False)
     sub = parser.add_subparsers(dest="command", required=True)
     register_device_commands(sub)
     _attach_logging_to_subparsers(parser)

@@ -85,6 +85,7 @@ class CliIntegrationTests(unittest.TestCase):
                     'login', '--email', 'u@example.com', '--password-file', str(pw),
                     '--state', str(Path(tmp) / 'st'),
                     '--session-out', str(out_path),
+                    '--json',
                 ])
         self.assertEqual(rc, 0)
         self.assertEqual(captured['session_out'], str(out_path))

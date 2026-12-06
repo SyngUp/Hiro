@@ -1,6 +1,8 @@
 """Structured stderr logging and secret redaction for Hiro CLI and runtime."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+import json
 import logging
 import re
 import sys
@@ -295,3 +297,30 @@ def setup_logging(verbose: bool = False, quiet: bool = False, *, stream=None) ->
     handler.addFilter(RedactingFilter())
     root.addHandler(handler)
     return root
+
+
+def print_stdout(text: str) -> None:
+    """Print text to stdout, falling back cleanly on strict legacy encodings."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
+        print(safe)
+
+
+def print_json(payload: object) -> None:
+    """Print a JSON payload to stdout with legacy-encoding fallback."""
+    print_stdout(json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def emit_action_output(args: object, payload: object, summary: str | Sequence[str]) -> None:
+    """Emit JSON when ``--json`` is set, else emit human-readable summary unless ``--quiet``."""
+    if bool(getattr(args, "json", False)):
+        print_json(payload)
+        return
+    if bool(getattr(args, "quiet", False)):
+        return
+    text = summary if isinstance(summary, str) else "\n".join(line for line in summary if line)
+    if text:
+        print_stdout(text)

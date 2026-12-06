@@ -36,7 +36,7 @@ from .live import (
     request_master_playlist,
     request_media_user_token,
 )
-from .log import get_logger, sanitize_url, setup_logging
+from .log import emit_action_output, format_bytes, get_logger, print_json, redact_text, sanitize_url, setup_logging
 from .media_pipeline import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY, validate_concurrency
 from .net import DEFAULT_RETRIES
 from .runtime import (
@@ -71,13 +71,95 @@ _log = get_logger('cli')
 
 def _print_json(payload: object) -> None:
     """Print JSON payload to stdout, falling back cleanly on strict legacy encodings."""
-    text = json.dumps(payload, indent=2, ensure_ascii=False)
-    try:
-        print(text)
-    except UnicodeEncodeError:
-        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-        safe = text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
-        print(safe)
+    print_json(payload)
+
+
+def _format_login_summary(result: dict[str, Any]) -> str:
+    storefront = str(result.get("storefront") or "")
+    session_path = str(result.get("session") or "")
+    guid_shape = str(result.get("guid_shape") or "")
+    if not guid_shape and session_path:
+        target = Path(session_path).expanduser()
+        if target.is_file():
+            try:
+                guid_shape = str((summarize_session_file(target).get("guid") or {}).get("shape") or "")
+            except Exception:
+                guid_shape = ""
+    parts: list[str] = []
+    if storefront:
+        parts.append(f"storefront={storefront}")
+    if guid_shape:
+        parts.append(f"guid={guid_shape}")
+    if session_path:
+        parts.append(f"session={session_path}")
+    return f"login: {' | '.join(parts)}" if parts else "login: ok"
+
+
+def _format_run_summary(summary: dict[str, Any]) -> str:
+    if summary.get("mode") == "batch":
+        total = int(summary.get("total", 0) or 0)
+        succ = int(summary.get("succeeded_count", 0) or 0)
+        fail = int(summary.get("failed_count", 0) or 0)
+        out_dir = str(summary.get("output_dir") or "")
+        quality = str(summary.get("quality") or "")
+        succ_items = [item for item in (summary.get("succeeded") or ()) if isinstance(item, dict)]
+        failed_items = [item for item in (summary.get("failed") or ()) if isinstance(item, dict)]
+        parts = [f"{succ}/{total} succeeded, {fail} failed"]
+        if out_dir:
+            parts.append(f"dir={out_dir}")
+        if quality:
+            parts.append(f"quality={quality}")
+        total_bytes = sum(int(item.get("bytes", 0) or 0) for item in succ_items)
+        if total_bytes > 0:
+            parts.append(f"size={format_bytes(total_bytes)}")
+        if succ_items:
+            art_ok = sum(1 for item in succ_items if item.get("artwork_embedded"))
+            lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") == "embedded")
+            parts.append(f"artwork={art_ok}/{len(succ_items)}")
+            parts.append(f"lyrics={lyr_ok}/{len(succ_items)}")
+        lines = [f"run: {' | '.join(parts)}"]
+        for item in failed_items[:5]:
+            ident = item.get("title") or item.get("adam_id") or item.get("url") or "unknown"
+            err = redact_text(str(item.get("error") or item.get("error_type") or "failed"))
+            lines.append(f"  failed: {ident}: {err}")
+        if len(failed_items) > 5:
+            lines.append(f"  ... and {len(failed_items) - 5} more failed")
+        return "\n".join(lines)
+
+    parts = []
+    output = summary.get("output")
+    if output:
+        parts.append(str(output))
+    num_bytes = summary.get("bytes")
+    if num_bytes is not None:
+        parts.append(format_bytes(int(num_bytes)))
+    quality = str(summary.get("quality") or "")
+    protocol = str(summary.get("protocol") or "")
+    raw_ver = summary.get("verification")
+    ver: dict[str, Any] = raw_ver if isinstance(raw_ver, dict) else {}
+    raw_actual = ver.get("actual")
+    actual: dict[str, Any] = raw_actual if isinstance(raw_actual, dict) else {}
+    duration_ms = actual.get("duration_ms")
+    sample_rate = actual.get("sample_rate")
+    classic_info = summary.get("classic") if isinstance(summary.get("classic"), dict) else None
+    if protocol == "classic" or classic_info:
+        variant = str(summary.get("variant") or "")
+        classic_label = f"classic({variant})" if variant else "classic"
+        parts.append(f"{quality} {classic_label}".strip() if quality else classic_label)
+    elif quality:
+        parts.append(f"{quality} {sample_rate}Hz" if sample_rate else quality)
+    if duration_ms:
+        parts.append(f"duration={float(duration_ms) / 1000.0:.2f}s")
+    if "artwork_embedded" in summary:
+        parts.append(f"artwork={'yes' if summary.get('artwork_embedded') else 'no'}")
+    if summary.get("lyrics_status"):
+        parts.append(f"lyrics={summary['lyrics_status']}")
+    if "faststart" in summary:
+        parts.append(f"faststart={'yes' if summary.get('faststart') else 'no'}")
+    warnings = ver.get("warnings") if isinstance(ver.get("warnings"), list) else []
+    if warnings:
+        parts.append(f"warnings={len(warnings)}")
+    return f"run: {' | '.join(parts)}" if parts else "run: ok"
 
 
 def _identity(args) -> int:
@@ -86,12 +168,12 @@ def _identity(args) -> int:
         if args.username
         else build_identity(args.android_id)
     )
-    print(json.dumps(identity.to_dict(), indent=2, ensure_ascii=False))
+    _print_json(identity.to_dict())
     return 0
 
 
 def _link(args) -> int:
-    print(json.dumps(parse_link(args.url).to_dict(), indent=2, ensure_ascii=False))
+    _print_json(parse_link(args.url).to_dict())
     return 0
 
 
@@ -103,7 +185,12 @@ def _spc(args) -> int:
     Path(args.out).write_bytes(artifact.data)
     materials = Path(args.out).with_suffix('.materials.json')
     materials.write_text(json.dumps(artifact.materials.to_dict(), indent=2), encoding='utf-8')
-    print(json.dumps({'spc': args.out, 'materials': str(materials), 'bytes': len(artifact.data)}, indent=2))
+    payload = {'spc': args.out, 'materials': str(materials), 'bytes': len(artifact.data)}
+    emit_action_output(
+        args,
+        payload,
+        f"spc: {payload['spc']} | materials={payload['materials']} | size={format_bytes(len(artifact.data))}",
+    )
     return 0
 
 
@@ -112,7 +199,8 @@ def _ckc(args) -> int:
     message = ckc_mod.parse_ckc(Path(args.ckc).read_bytes())
     result = ckc_mod.unwrap_ckc(message, r1=materials.r1,
                                anti_replay_seed=materials.anti_replay_seed, sk=materials.sk)
-    print(json.dumps({'key_hex': result.key.hex(), 'iv_hex': result.iv.hex()}, indent=2))
+    payload = {'key_hex': result.key.hex(), 'iv_hex': result.iv.hex()}
+    emit_action_output(args, payload, f"ckc: key={payload['key_hex']} | iv={payload['iv_hex']}")
     return 0
 
 
@@ -201,7 +289,7 @@ def _login(args) -> int:
         kwargs['platform'] = args.platform
     result = runtime.login(args.email, password, _two_factor(args.two_factor),
                            _verification(args), **kwargs)
-    print(json.dumps(result, indent=2))
+    emit_action_output(args, result, _format_login_summary(result))
     return 0
 
 
@@ -755,7 +843,11 @@ def _run(args) -> int:
             _log.info('FPS certificate loaded from cache: %s', cert_loc)
         elif cert_source == 'explicit':
             _log.info('FPS certificate loaded from --cert: %s', cert_loc)
-    _print_json(summary)
+    emit_action_output(
+        args,
+        summary,
+        _format_run_summary(summary) if isinstance(summary, dict) else "run: ok",
+    )
     if isinstance(summary, dict) and summary.get('mode') == 'batch' and int(summary.get('failed_count', 0)) > 0:
         return 1
     return 0
@@ -848,12 +940,25 @@ def _add_config_argument(parser: argparse.ArgumentParser, *, suppress_default: b
     )
 
 
+def _add_json_argument(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
+    if "--json" in getattr(parser, "_option_string_actions", {}):
+        return
+    default = argparse.SUPPRESS if suppress_default else False
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=default,
+        help="Output full result as JSON on stdout instead of a concise summary.",
+    )
+
+
 def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for subparser in action.choices.values():
                 _add_logging_arguments(subparser, suppress_default=True)
                 _add_config_argument(subparser, suppress_default=True)
+                _add_json_argument(subparser, suppress_default=True)
                 _attach_logging_to_subparsers(subparser)
 
 
@@ -866,6 +971,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
     _add_config_argument(parser, suppress_default=False)
     _add_logging_arguments(parser, suppress_default=False)
+    _add_json_argument(parser, suppress_default=False)
     sub = parser.add_subparsers(dest="command", required=True)
 
     identity = sub.add_parser("identity", help="Derive android_id and GUID from an identifier.")
@@ -1168,13 +1274,18 @@ def _classic_derive(args) -> int:
         raise ConfigError('sinf2 file not found', path=str(sinf2_path))
     sinf2_bytes = sinf2_path.read_bytes()
     key, iv, steps = derive_track_key_iv(sinf2_bytes, track=args.track)
-    _print_json({
+    payload = {
         'track': args.track,
         'key': key.hex(),
         'iv': iv.hex(),
         'steps': steps,
         'sinf2_bytes': len(sinf2_bytes),
-    })
+    }
+    emit_action_output(
+        args,
+        payload,
+        f"classic derive: track={args.track} | key={payload['key']} | iv={payload['iv']} | sinf2={len(sinf2_bytes)} B",
+    )
     return 0
 
 
@@ -1229,13 +1340,24 @@ def _classic_decrypt(args) -> int:
     except BaseException:
         _cleanup_part(part)
         raise
-    _print_json({
+    payload = {
         'input': str(src),
         'output': str(target),
         'tracks_decrypted': stats['tracks_decrypted'],
         'boxes_patched': stats['boxes_patched'],
         'bytes': stats['total_bytes'],
-    })
+    }
+    tracks_desc = ",".join(f"{k}:{v}" for k, v in stats['tracks_decrypted'].items()) or "0"
+    raw_patched = stats['boxes_patched']
+    if isinstance(raw_patched, dict):
+        patched_desc = ",".join(f"{k}:{v}" for k, v in raw_patched.items() if v) or "0"
+    else:
+        patched_desc = str(raw_patched)
+    emit_action_output(
+        args,
+        payload,
+        f"classic decrypt: {target} | {format_bytes(stats['total_bytes'])} | tracks={tracks_desc} | boxes_patched={patched_desc}",
+    )
     return 0
 
 def main(argv: list[str] | None = None) -> int:

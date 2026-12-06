@@ -79,6 +79,7 @@ class CliStoreStateTests(unittest.TestCase):
                     'login', '--email', 'user@example.com',
                     '--password-file', str(pw_file),
                     '--state', str(state_dir),
+                    '--json',
                 ])
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out.getvalue()), {'status': 'ok'})
@@ -240,7 +241,7 @@ class CliPackagingTests(unittest.TestCase):
                 out = io.StringIO()
                 err = io.StringIO()
                 with patch.object(Runtime, 'run', fake_run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = cli.main(['run', 'https://example.com/song/1'])
+                    rc = cli.main(['run', 'https://example.com/song/1', '--json'])
                 self.assertEqual(rc, 0)
                 parsed = json.loads(out.getvalue())
                 self.assertEqual(parsed['fps_cert']['source'], source)

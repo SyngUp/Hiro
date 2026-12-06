@@ -126,8 +126,8 @@ fail fast before network requests). For `music-video` links and Classic non-frag
 fetched automatically via the `apiToken` → `createMusicToken` chain (`--lyrics` enabled by default;
 disable with `--no-lyrics`), cached in `session.json` (summarized without secrets by `hiro session show`),
 and embedded into `©lyr` (tracks without lyrics are marked `unavailable` and skipped gracefully). Individual track failures do not abort
-the rest of the batch; Hiro prints a JSON summary with `succeeded`/`failed` lists and exits
-non-zero if any item failed.
+the rest of the batch; Hiro prints a concise human-readable summary by default (or the full
+JSON summary with `succeeded`/`failed` lists when `--json` is passed) and exits non-zero if any item failed.
 
 ```bash
 # Download an entire album or a track subset into a directory
@@ -194,10 +194,16 @@ Common network flags supported by online commands (`run`, `login`, `session chec
 `device new`, `device import`, `device slots`, `device unbind`): `--proxy <url>`, `--cacert <pem>`, `--insecure`;
 `run`, `login`, `session check`, `doctor`, `device slots`, and `device unbind` also accept `--timeout <seconds>` and `--retries <n>`.
 
-Global logging flags supported by all commands (emitted to `stderr`, keeping `stdout`
-pure JSON): default shows concise single-line stage progress (`INFO`), `-v`/`--verbose`
-enables `DEBUG` with sanitized per-request HTTP summaries, and `-q`/`--quiet` suppresses
-progress output (errors only).
+Global output and logging flags supported by all commands (progress logs are emitted to `stderr`,
+leaving `stdout` clean for results):
+- **Output policy (`--json`):** action commands (`run`, `login`, `spc`, `ckc`, `classic derive`/`decrypt`,
+  `device new`/`import`/`remove`/`unbind`) print a concise human-readable summary to `stdout` by default;
+  pass `--json` to print the full structured JSON payload. Inspection/query commands (`identity`, `link`,
+  `doctor`, `session show`/`check`, `device list`/`show`/`verify`/`export`/`slots`, `run --dry-run`,
+  `run --list-variants`, `device unbind --dry-run`) print JSON by default.
+- **Logging (`-v`/`--verbose`, `-q`/`--quiet`):** default shows concise single-line stage progress (`INFO`);
+  `-v`/`--verbose` enables `DEBUG` with sanitized per-request HTTP summaries; `-q`/`--quiet` suppresses
+  progress output and human-readable completion summaries (errors only; combine `-q --json` for pure JSON).
 
 ### Global configuration (`hiro.toml`)
 

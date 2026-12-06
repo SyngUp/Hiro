@@ -116,7 +116,7 @@ hiro run "<song-link>" --quality alac -o out.m4a
 封面图片（JPEG/PNG）嵌入与 faststart 重封装（`moov` 前置至 `mdat` 之前）。`--quality` 仅接受枚举值
 `alac`、`hi-res`、`atmos`、`ac3`、`aac`、`auto`（非法档位在联网前即清晰报错）。对 `music-video` 链接与 Classic 非分片资产（`sinf2` + `.m4v`/`.m4p`），Hiro 自动调用内置纯 Python Classic `sinf2` VM 推导视频/音频/字幕密钥、校验分段 MD5、完成非分片多轨解密（视频偏移 16 / 步长 512 / 块 32 连续 CBC，音频/字幕整样本 CBC）与盒修补（`drms`→`mp4a`、`drmi`→`avc1`、`sinf`→`free`），支持 `--video-quality best|1080p|720p|480p|sd`（别名 `hdmv`/`sdmv`）选择清晰度。
 TTML 歌词默认通过 `apiToken` → `createMusicToken` 令牌链自动获取并缓存 `Media-User-Token` 至 `session.json`（`--lyrics` 默认开启，可用 `--no-lyrics` 关闭；`hiro session show` 仅输出脱敏状态），写入 `©lyr`；无歌词曲目标注 `unavailable` 跳过，令牌不可用时自动跳过不阻塞主流程。批量中单曲失败不会中断整批，
-最终输出包含 `succeeded` / `failed` 清单的 JSON 汇总，并在存在失败项时返回非零退出码。
+默认输出简洁人类可读完成摘要（传入 `--json` 时输出包含 `succeeded` / `failed` 清单的完整 JSON），并在存在失败项时返回非零退出码。
 
 ```bash
 # 下载整张专辑/歌单，或通过 --tracks 选择子集
@@ -177,9 +177,15 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项；
 `run`、`login`、`session check`、`doctor`、`device slots`、`device unbind` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
 
-所有命令均支持全局日志选项（过程日志统一输出至 `stderr`，保持 `stdout` JSON 纯净）：
-默认输出简洁单行阶段进度（`INFO`），`-v`/`--verbose` 开启 `DEBUG` 并显示脱敏后的逐请求
-HTTP 摘要（method/url/status/耗时），`-q`/`--quiet` 静默进度仅保留错误输出。
+所有命令均支持全局输出与日志选项（过程日志统一输出至 `stderr`，`stdout` 仅输出最终结果）：
+- **输出策略（`--json`）：** 操作型命令（`run`、`login`、`spc`、`ckc`、`classic derive`/`decrypt`、
+  `device new`/`import`/`remove`/`unbind`）默认向 `stdout` 输出简洁的人类可读摘要；传入 `--json` 时
+  输出完整结构化 JSON。查询型命令（`identity`、`link`、`doctor`、`session show`/`check`、
+  `device list`/`show`/`verify`/`export`/`slots`、`run --dry-run`、`run --list-variants`、
+  `device unbind --dry-run`）保持默认输出 JSON。
+- **日志级别（`-v`/`--verbose`、`-q`/`--quiet`）：** 默认输出简洁单行阶段进度（`INFO`）；
+  `-v`/`--verbose` 开启 `DEBUG` 并显示脱敏后的逐请求 HTTP 摘要；`-q`/`--quiet` 静默进度与人类可读
+  完成摘要，仅保留错误输出（脚本场景可组合 `-q --json` 获取纯净 JSON）。
 
 ### 全局配置文件（`hiro.toml`）
 

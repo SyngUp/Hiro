@@ -152,7 +152,7 @@ class ImportCommandTest(unittest.TestCase):
             state = Path(folder) / "state"
             buffer = io.StringIO()
             with contextlib.redirect_stdout(buffer):
-                code = main(["device", "import", str(root), "--state", str(state)])
+                code = main(["device", "import", str(root), "--state", str(state), "--json"])
             self.assertEqual(code, 0)
             summary = json.loads(buffer.getvalue())
             self.assertEqual(summary["guid"], GUID)
