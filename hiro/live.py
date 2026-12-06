@@ -5,12 +5,13 @@ import json
 import plistlib
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urljoin
 
 from . import ckc as ckc_mod
 from . import m3u8 as playlist_mod
 from . import spc as spc_mod
 from .errors import FpsError, PlaylistError
-from .tokens import scrape_developer_token
+from .tokens import AMP_WEB, scrape_developer_token
 from .media_pipeline import write_plaintext_stream
 
 PLAY_HOST = 'https://play.itunes.apple.com'
@@ -18,11 +19,85 @@ FPS_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/music/fps'
 FPS_CERT_URL = 'https://s.mzstatic.com/skdtool_2021_certbundle.bin'
 WEBPLAYBACK_URL = 'https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback'
 AMP_TOKEN_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/wa/createMusicToken'
+AMP_API_HOST = 'https://amp-api.music.apple.com'
+AMP_CATALOG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/%(collection)s/%(resource_id)s'
+ITUNES_LOOKUP_URL = 'https://itunes.apple.com/lookup?id=%(resource_id)s&entity=song&country=%(storefront)s'
 SF_API_TOKEN_URL = ('https://sf-api-token-service.itunes.apple.com'
                      '/apiToken?clientId=%(client)s&version=%(version)d')
 CLIENT_ID = 'musicAndroid'
 BUNDLE_ID = 'com.apple.android.music'
 BUNDLE_VERSION = 'Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)'
+
+STOREFRONT_COUNTRY_CODES: dict[str, str] = {
+    '143441': 'us',
+    '143442': 'fr',
+    '143443': 'de',
+    '143444': 'gb',
+    '143445': 'at',
+    '143446': 'be',
+    '143447': 'fi',
+    '143448': 'gr',
+    '143449': 'ie',
+    '143450': 'it',
+    '143451': 'lu',
+    '143452': 'nl',
+    '143453': 'pt',
+    '143454': 'es',
+    '143455': 'ca',
+    '143456': 'se',
+    '143457': 'no',
+    '143458': 'dk',
+    '143459': 'ch',
+    '143460': 'au',
+    '143461': 'nz',
+    '143462': 'jp',
+    '143463': 'hk',
+    '143464': 'sg',
+    '143465': 'cn',
+    '143466': 'kr',
+    '143467': 'in',
+    '143468': 'mx',
+    '143470': 'tw',
+    '143503': 'br',
+}
+
+
+@dataclass(frozen=True)
+class CatalogTrack:
+    adam_id: str
+    title: str = ''
+    track_number: int | None = None
+    disc_number: int | None = None
+    kind: str = 'songs'
+
+    def to_dict(self) -> dict:
+        return {
+            'adam_id': self.adam_id,
+            'title': self.title,
+            'track_number': self.track_number,
+            'disc_number': self.disc_number,
+            'kind': self.kind,
+        }
+
+
+@dataclass(frozen=True)
+class CatalogCollection:
+    kind: str
+    resource_id: str
+    storefront: str
+    title: str
+    tracks: tuple[CatalogTrack, ...]
+    source: str
+
+    def to_dict(self) -> dict:
+        return {
+            'kind': self.kind,
+            'id': self.resource_id,
+            'storefront': self.storefront,
+            'title': self.title,
+            'catalog_source': self.source,
+            'total_tracks': len(self.tracks),
+        }
 
 
 @dataclass
@@ -257,7 +332,8 @@ def _fetch_range(http, url: str, headers: dict | None, byte_range: tuple | None 
 
 
 def download_and_decrypt(http, media, key: bytes, iv: bytes, base_url: str, out_path,
-                         headers: dict | None = None, *, keys_by_uri: dict | None = None) -> Path:
+                         headers: dict | None = None, *, keys_by_uri: dict | None = None,
+                         overwrite: bool = False) -> Path:
     # Segments stream straight into the output file so a long lossless track never
     # holds the whole ciphertext and plaintext in memory at once.
     init_bytes = b''
@@ -292,7 +368,205 @@ def download_and_decrypt(http, media, key: bytes, iv: bytes, base_url: str, out_
                     yield entry[0], entry[1]
         segment_keys = _part_keys()
 
-    return write_plaintext_stream(out_path, init_bytes, bodies(), key, iv, segment_keys=segment_keys)
+    return write_plaintext_stream(out_path, init_bytes, bodies(), key, iv, segment_keys=segment_keys, overwrite=overwrite)
+
+
+def storefront_country_code(storefront: str | None, fallback: str = 'us') -> str:
+    """Normalize a URL storefront ('jp') or numeric store header ('143462-1,31') to a 2-letter code."""
+    if not storefront:
+        return fallback
+    raw = str(storefront).strip()
+    if not raw:
+        return fallback
+    if len(raw) == 2 and raw.isalpha():
+        return raw.lower()
+    head = raw.split('-', 1)[0].split(',', 1)[0].strip()
+    if head in STOREFRONT_COUNTRY_CODES:
+        return STOREFRONT_COUNTRY_CODES[head]
+    if len(head) == 2 and head.isalpha():
+        return head.lower()
+    return fallback
+
+
+def _parse_amp_track_entry(entry: dict) -> CatalogTrack | None:
+    if not isinstance(entry, dict):
+        return None
+    attrs = entry.get('attributes') if isinstance(entry.get('attributes'), dict) else {}
+    play_params = attrs.get('playParams') if isinstance(attrs.get('playParams'), dict) else {}
+    candidate_id = play_params.get('catalogId') or entry.get('id') or play_params.get('id')
+    if candidate_id is None:
+        return None
+    adam_id = str(candidate_id).strip()
+    if not adam_id.isdigit():
+        return None
+    raw_track = attrs.get('trackNumber')
+    raw_disc = attrs.get('discNumber')
+    return CatalogTrack(
+        adam_id=adam_id,
+        title=str(attrs.get('name') or ''),
+        track_number=int(raw_track) if isinstance(raw_track, int) else None,
+        disc_number=int(raw_disc) if isinstance(raw_disc, int) else None,
+        kind=str(entry.get('type') or 'songs'),
+    )
+
+
+def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
+                             developer_token: str, *, max_pages: int = 20) -> CatalogCollection:
+    """Fetch ordered album or playlist tracks from the AMP web catalog API."""
+    collection_map = {'album': 'albums', 'playlist': 'playlists'}
+    collection_path = collection_map.get(kind)
+    if not collection_path:
+        raise PlaylistError('unsupported catalog collection kind', kind=kind)
+    sf = storefront_country_code(storefront)
+    url = AMP_CATALOG_URL % {
+        'storefront': sf,
+        'collection': collection_path,
+        'resource_id': resource_id,
+    }
+    headers = {
+        'Authorization': 'Bearer ' + developer_token,
+        'Origin': AMP_WEB,
+        'Accept': 'application/json',
+    }
+    response = http(url, b'', headers, 'GET')
+    if response.status != 200:
+        raise PlaylistError('amp catalog HTTP %d' % response.status, kind=kind, id=resource_id)
+    try:
+        doc = _json(response.body)
+    except Exception as exc:
+        raise PlaylistError('amp catalog returned invalid JSON', kind=kind, id=resource_id) from exc
+    data = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+        raise PlaylistError('amp catalog returned no collection data', kind=kind, id=resource_id)
+    root_item = data[0]
+    root_attrs = root_item.get('attributes') if isinstance(root_item.get('attributes'), dict) else {}
+    title = str(root_attrs.get('name') or '')
+    relationships = root_item.get('relationships') if isinstance(root_item.get('relationships'), dict) else {}
+    tracks_rel = relationships.get('tracks') if isinstance(relationships.get('tracks'), dict) else {}
+    tracks: list[CatalogTrack] = []
+    page_items = tracks_rel.get('data') if isinstance(tracks_rel.get('data'), list) else []
+    for item in page_items:
+        parsed = _parse_amp_track_entry(item)
+        if parsed is not None:
+            tracks.append(parsed)
+    next_path = tracks_rel.get('next')
+    pages = 1
+    while isinstance(next_path, str) and next_path and pages < max_pages:
+        next_url = urljoin(AMP_API_HOST + '/', next_path)
+        next_resp = http(next_url, b'', headers, 'GET')
+        if next_resp.status != 200:
+            raise PlaylistError('amp catalog page HTTP %d' % next_resp.status, kind=kind, id=resource_id)
+        try:
+            page_doc = _json(next_resp.body)
+        except Exception as exc:
+            raise PlaylistError('amp catalog page returned invalid JSON', kind=kind, id=resource_id) from exc
+        for item in (page_doc.get('data') or []):
+            parsed = _parse_amp_track_entry(item)
+            if parsed is not None:
+                tracks.append(parsed)
+        next_path = page_doc.get('next')
+        pages += 1
+    if not tracks:
+        raise PlaylistError('catalog collection contains no playable tracks', kind=kind, id=resource_id)
+    return CatalogCollection(
+        kind=kind,
+        resource_id=str(resource_id),
+        storefront=sf,
+        title=title,
+        tracks=tuple(tracks),
+        source='amp-catalog',
+    )
+
+
+def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> CatalogCollection:
+    """Fallback public album track lookup via the unauthenticated lookup API."""
+    sf = storefront_country_code(storefront)
+    url = ITUNES_LOOKUP_URL % {'resource_id': album_id, 'storefront': sf}
+    response = http(url, b'', {'Accept': 'application/json'}, 'GET')
+    if response.status != 200:
+        raise PlaylistError('lookup API HTTP %d' % response.status, kind='album', id=album_id)
+    try:
+        doc = _json(response.body)
+    except Exception as exc:
+        raise PlaylistError('lookup API returned invalid JSON', kind='album', id=album_id) from exc
+    results = doc.get('results') if isinstance(doc, dict) else None
+    if not isinstance(results, list) or not results:
+        raise PlaylistError('lookup API returned no results', kind='album', id=album_id)
+    title = ''
+    indexed: list[tuple[tuple[int, int, int], CatalogTrack]] = []
+    for pos, row in enumerate(results):
+        if not isinstance(row, dict):
+            continue
+        wrapper = row.get('wrapperType')
+        if wrapper == 'collection' and not title:
+            title = str(row.get('collectionName') or '')
+            continue
+        if wrapper != 'track':
+            continue
+        raw_id = row.get('trackId')
+        if raw_id is None or not str(raw_id).isdigit():
+            continue
+        raw_disc = row.get('discNumber')
+        raw_track = row.get('trackNumber')
+        disc_num = int(raw_disc) if isinstance(raw_disc, int) else None
+        track_num = int(raw_track) if isinstance(raw_track, int) else None
+        kind_str = 'music-videos' if row.get('kind') == 'music-video' else 'songs'
+        indexed.append((
+            (disc_num or 1, track_num or (pos + 1), pos),
+            CatalogTrack(
+                adam_id=str(raw_id),
+                title=str(row.get('trackName') or ''),
+                track_number=track_num,
+                disc_number=disc_num,
+                kind=kind_str,
+            ),
+        ))
+    indexed.sort(key=lambda pair: pair[0])
+    tracks = tuple(pair[1] for pair in indexed)
+    if not tracks:
+        raise PlaylistError('lookup API returned no tracks for album', kind='album', id=album_id)
+    return CatalogCollection(
+        kind='album',
+        resource_id=str(album_id),
+        storefront=sf,
+        title=title,
+        tracks=tracks,
+        source='itunes-lookup',
+    )
+
+
+def resolve_catalog_tracks(http, kind: str, resource_id: str, storefront: str = 'us', *,
+                           developer_token: str | None = None,
+                           get_developer_token=None) -> tuple[CatalogCollection, str | None]:
+    """Resolve album/playlist tracks via AMP catalog API with lookup fallback for albums."""
+    token = developer_token
+    amp_error = None
+    try:
+        if not token:
+            if get_developer_token is not None:
+                token = get_developer_token()
+            else:
+                token = scrape_developer_token()
+        collection = fetch_amp_catalog_tracks(http, kind, resource_id, storefront, token)
+        return collection, token
+    except Exception as exc:
+        amp_error = exc
+        if kind != 'album':
+            if isinstance(exc, PlaylistError):
+                raise
+            raise PlaylistError(
+                f'failed to resolve {kind} catalog via AMP API: {exc}',
+                kind=kind,
+                id=resource_id,
+            ) from exc
+    try:
+        return fetch_itunes_lookup_tracks(http, resource_id, storefront), token
+    except Exception as fallback_exc:
+        raise PlaylistError(
+            f'failed to resolve album catalog (AMP API: {amp_error}; lookup fallback: {fallback_exc})',
+            kind=kind,
+            id=resource_id,
+        ) from fallback_exc
 
 
 def _json(body: bytes):

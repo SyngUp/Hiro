@@ -25,7 +25,7 @@ from .backends.port import (
     require_store_profile,
 )
 from .auth_types import SessionProfile
-from .errors import ConfigError, FpsError, PlaylistError, service_error_hint
+from .errors import ConfigError, FpsError, LinkError, PlaylistError, service_error_hint
 from .identity import DeviceIdentity, identity_from_username
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media_pipeline import segment_progress_context
@@ -38,16 +38,19 @@ from .live import (
     request_developer_token,
     request_master_playlist,
     request_media_user_token,
+    resolve_catalog_tracks,
     select_variant,
+    storefront_country_code,
 )
-from .net import Clock, HttpClient, Response
+from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
 from .session import session_path_for, write_run_session
 from .subplayback import (
     content_key as dispatch_content_key,
     dispatch_document,
     playlist_url as dispatch_playlist_url,
 )
-from .urls import parse_link
+from .tokens import scrape_developer_token
+from .urls import StoreLink, parse_link, parse_track_selection, select_tracks
 
 
 class _CallableClock:
@@ -150,14 +153,18 @@ class Runtime:
     @classmethod
     def create(cls, state_dir, http=None, clock=None, user_agent=None, proxy=None,
                cafile=None, insecure=False, store_state=None,
-               backend: str = 'port') -> 'Runtime':
+               backend: str = 'port', timeout: float = 30.0,
+               retries: int = DEFAULT_RETRIES) -> 'Runtime':
         path = Path(state_dir).expanduser()
         path.mkdir(parents=True, exist_ok=True)
         if clock is None:
             clock = Clock()
         elif not hasattr(clock, 'now'):
             clock = _CallableClock(clock)
-        http = http or HttpClient(clock, proxy=proxy, cafile=cafile, insecure=insecure)
+        http = http or HttpClient(
+            clock, timeout=timeout, proxy=proxy, cafile=cafile,
+            insecure=insecure, retries=retries,
+        )
         store_path = Path(store_state).expanduser() if store_state is not None else None
         from .backends.port import DEFAULT_AGENT
         return cls(state_dir=path, http=http, clock=clock,
@@ -428,25 +435,22 @@ class Runtime:
         return load_store_session(self._path('store.json'))
 
     # ---- chain ----
-    def run(self, url: str, quality: str = 'alac', out: str | None = None, *,
-            spck: bytes | None = None, seed: int | None = None,
-            store_state=None, source: str = 'subplayback',
-            session_path=None, cert_path=None) -> dict:
+    def _prepare_run_context(self, *, store_state=None, source: str = 'subplayback',
+                             session_path=None, cert_path=None) -> dict:
         normalized_source = _normalize_run_source(source)
         store_profile = self._require_store_profile(store_state=store_state)
         control_requests: list[dict] = []
-        media_request_count = 0
+        stats = {'media_request_count': 0}
         base_http = self._http_callable()
 
         def traced_http(req_url, body, headers, method='POST'):
-            nonlocal media_request_count
             response = base_http(req_url, body, headers, method)
             parsed = urlparse(str(req_url))
             req_headers = headers or {}
             has_range = any(k.lower() == 'range' for k in req_headers)
             is_media = has_range or parsed.path.lower().endswith(('.m4s', '.mp4', '.m4a', '.ts'))
             if is_media:
-                media_request_count += 1
+                stats['media_request_count'] += 1
             else:
                 control_requests.append({
                     'method': str(method).upper(),
@@ -473,20 +477,66 @@ class Runtime:
             session.guid = store_profile.guid
 
         self._fps_cert_logged = False
-        link = parse_link(url)
-        adam_id = link.track_id or link.resource_id
-        _log.info(
-            'link: kind=%s id=%s quality=%s source=%s',
-            link.kind,
-            adam_id,
-            quality,
-            normalized_source,
-        )
-        certificate, cert_info = _resolve_fps_certificate(self, cert_path=cert_path, http=traced_http)
-        _log_fps_cert(cert_info)
-        self._fps_cert_logged = True
-        target = out or 'out.mp4'
-        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        return {
+            'normalized_source': normalized_source,
+            'store_profile': store_profile,
+            'control_requests': control_requests,
+            'stats': stats,
+            'traced_http': traced_http,
+            'client': client,
+            'session': session,
+            'cert_path': cert_path,
+            'certificate': None,
+            'cert_info': None,
+            'developer_token': None,
+        }
+
+    def _ensure_run_certificate(self, ctx: dict) -> tuple[bytes, dict]:
+        if ctx['certificate'] is None:
+            certificate, cert_info = _resolve_fps_certificate(
+                self, cert_path=ctx['cert_path'], http=ctx['traced_http'],
+            )
+            _log_fps_cert(cert_info)
+            self._fps_cert_logged = True
+            ctx['certificate'] = certificate
+            ctx['cert_info'] = cert_info
+        return ctx['certificate'], ctx['cert_info']
+
+    def _resolve_catalog(self, ctx: dict, link: StoreLink):
+        session = ctx['session']
+        storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
+        clock = getattr(self, 'clock', None)
+        saved_offset = getattr(clock, 'offset', None)
+
+        def _get_dev_token() -> str:
+            return scrape_developer_token(_LoggingHttpProxy(self.http))
+
+        try:
+            collection, token = resolve_catalog_tracks(
+                ctx['traced_http'],
+                link.kind,
+                link.resource_id,
+                storefront,
+                developer_token=ctx.get('developer_token'),
+                get_developer_token=_get_dev_token,
+            )
+            if token:
+                ctx['developer_token'] = token
+            return collection
+        finally:
+            if saved_offset is not None and hasattr(clock, 'offset'):
+                clock.offset = saved_offset
+
+    def _execute_single_track(self, ctx: dict, *, link: StoreLink, adam_id: str,
+                              quality: str, target: Path, spck: bytes | None = None,
+                              seed: int | None = None, overwrite: bool = False) -> dict:
+        normalized_source = ctx['normalized_source']
+        store_profile = ctx['store_profile']
+        traced_http = ctx['traced_http']
+        client = ctx['client']
+        session = ctx['session']
+        certificate, cert_info = self._ensure_run_certificate(ctx)
+        target.parent.mkdir(parents=True, exist_ok=True)
 
         if normalized_source == 'subplayback':
             cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
@@ -553,7 +603,7 @@ class Runtime:
             with segment_progress_context(part_count):
                 path = download_and_decrypt(
                     traced_http, media, primary.key, primary.iv, variant_url, target,
-                    headers=cdn_headers, keys_by_uri=keys_by_uri,
+                    headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
                 )
             out_bytes = path.stat().st_size
             _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
@@ -566,12 +616,15 @@ class Runtime:
                 'key_uris': list(keys_by_uri.keys()),
                 'output': str(path),
                 'bytes': out_bytes,
-                'control_requests': control_requests,
-                'media_request_count': media_request_count,
+                'control_requests': ctx['control_requests'],
+                'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
             }
 
-        developer_token = request_developer_token(client, session, _LoggingHttpProxy(self.http))
+        developer_token = ctx.get('developer_token') or request_developer_token(
+            client, session, _LoggingHttpProxy(self.http),
+        )
+        ctx['developer_token'] = developer_token
         media_token = request_media_user_token(client, session, developer_token, self.clock.now())
         _log.info('dispatch: developer/media tokens acquired (id=%s)', adam_id)
         master_url = request_master_playlist(
@@ -600,7 +653,7 @@ class Runtime:
         _log.info('ckc: acquired 1 content key(s)')
         with segment_progress_context(part_count):
             path = download_and_decrypt(traced_http, media, material.key, material.iv,
-                                        variant_url, target)
+                                        variant_url, target, overwrite=overwrite)
         out_bytes = path.stat().st_size
         _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
@@ -612,10 +665,324 @@ class Runtime:
             'key_uris': [material.key_uri],
             'output': str(path),
             'bytes': out_bytes,
-            'control_requests': control_requests,
-            'media_request_count': media_request_count,
+            'control_requests': ctx['control_requests'],
+            'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
         }
+
+    def run(self, url: str, quality: str = 'alac', out: str | None = None, *,
+            spck: bytes | None = None, seed: int | None = None,
+            store_state=None, source: str = 'subplayback',
+            session_path=None, cert_path=None,
+            tracks: str | None = None, overwrite: bool = False) -> dict:
+        ctx = self._prepare_run_context(
+            store_state=store_state, source=source,
+            session_path=session_path, cert_path=cert_path,
+        )
+        link = parse_link(url)
+        if link.kind == 'artist':
+            raise LinkError(
+                'artist links are not directly downloadable; provide an album, playlist, or song link',
+                kind=link.kind,
+                id=link.resource_id,
+            )
+
+        if _is_collection_link(link):
+            if tracks is not None:
+                parse_track_selection(tracks)
+            out_dir = _resolve_batch_output_dir(out)
+            _log.info(
+                'link: kind=%s id=%s quality=%s source=%s (collection)',
+                link.kind,
+                link.resource_id,
+                quality,
+                ctx['normalized_source'],
+            )
+            _, cert_info = self._ensure_run_certificate(ctx)
+            collection = self._resolve_catalog(ctx, link)
+            selected = select_tracks(collection.tracks, tracks)
+            _log.info(
+                'catalog: %s %s (%s) -> %d/%d tracks via %s',
+                collection.kind,
+                collection.resource_id,
+                collection.title or 'untitled',
+                len(selected),
+                len(collection.tracks),
+                collection.source,
+            )
+            succeeded: list[dict] = []
+            failed: list[dict] = []
+            for pos, track in enumerate(selected, 1):
+                target = out_dir / _track_filename(track.adam_id, track.kind)
+                _log.info(
+                    'track %d/%d: id=%s%s -> %s',
+                    pos,
+                    len(selected),
+                    track.adam_id,
+                    f' title={track.title!r}' if track.title else '',
+                    target,
+                )
+                track_link = StoreLink(
+                    kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                    resource_id=track.adam_id,
+                    storefront=collection.storefront,
+                    url=link.url,
+                    track_id=track.adam_id,
+                )
+                try:
+                    result = self._execute_single_track(
+                        ctx, link=track_link, adam_id=track.adam_id,
+                        quality=quality, target=target, spck=spck, seed=seed,
+                        overwrite=overwrite,
+                    )
+                    succeeded.append({
+                        'index': pos,
+                        'adam_id': track.adam_id,
+                        'title': track.title,
+                        'output': result['output'],
+                        'bytes': result['bytes'],
+                        'variant': result['variant'],
+                        'key_uri': result['key_uri'],
+                    })
+                except Exception as exc:
+                    _log.error(
+                        'track %d/%d failed (id=%s): %s',
+                        pos,
+                        len(selected),
+                        track.adam_id,
+                        exc,
+                    )
+                    failed.append({
+                        'index': pos,
+                        'adam_id': track.adam_id,
+                        'title': track.title,
+                        'output': str(target),
+                        'error_type': type(exc).__name__,
+                        'error': str(exc),
+                    })
+            _log.info(
+                'batch done: %d/%d succeeded, %d failed (dir=%s)',
+                len(succeeded),
+                len(selected),
+                len(failed),
+                out_dir,
+            )
+            return {
+                'mode': 'batch',
+                'source': ctx['normalized_source'],
+                'link': link.to_dict(),
+                'collection': {
+                    **collection.to_dict(),
+                    'selected_tracks': len(selected),
+                },
+                'quality': quality,
+                'output_dir': str(out_dir),
+                'total': len(selected),
+                'succeeded_count': len(succeeded),
+                'failed_count': len(failed),
+                'succeeded': succeeded,
+                'failed': failed,
+                'control_requests': ctx['control_requests'],
+                'media_request_count': ctx['stats']['media_request_count'],
+                'fps_cert': cert_info,
+            }
+
+        adam_id = link.track_id or link.resource_id
+        if tracks is not None:
+            select_tracks([adam_id], tracks)
+        _log.info(
+            'link: kind=%s id=%s quality=%s source=%s',
+            link.kind,
+            adam_id,
+            quality,
+            ctx['normalized_source'],
+        )
+        target = _resolve_single_output(out, adam_id, link.kind)
+        return self._execute_single_track(
+            ctx, link=link, adam_id=adam_id, quality=quality,
+            target=target, spck=spck, seed=seed, overwrite=overwrite,
+        )
+
+    def run_batch(self, urls: list[str] | tuple[str, ...], quality: str = 'alac',
+                  out: str | None = None, *, spck: bytes | None = None,
+                  seed: int | None = None, store_state=None,
+                  source: str = 'subplayback', session_path=None,
+                  cert_path=None, tracks: str | None = None,
+                  overwrite: bool = False) -> dict:
+        url_list = [u.strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
+        if not url_list:
+            raise ConfigError('at least one URL is required for batch run')
+        if tracks is not None:
+            parse_track_selection(tracks)
+        out_dir = _resolve_batch_output_dir(out)
+        ctx = self._prepare_run_context(
+            store_state=store_state, source=source,
+            session_path=session_path, cert_path=cert_path,
+        )
+        _, cert_info = self._ensure_run_certificate(ctx)
+
+        succeeded: list[dict] = []
+        failed: list[dict] = []
+        collections: list[dict] = []
+        queue: list[tuple[StoreLink, str, str, str]] = []
+
+        for raw_url in url_list:
+            try:
+                link = parse_link(raw_url)
+            except Exception as exc:
+                _log.error('batch input invalid (%s): %s', sanitize_url(raw_url), exc)
+                failed.append({
+                    'url': raw_url,
+                    'adam_id': None,
+                    'title': '',
+                    'error_type': type(exc).__name__,
+                    'error': str(exc),
+                })
+                continue
+            if link.kind == 'artist':
+                err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
+                _log.error('batch input unsupported (%s): %s', link.resource_id, err_msg)
+                failed.append({
+                    'url': link.url,
+                    'adam_id': link.resource_id,
+                    'title': '',
+                    'error_type': 'LinkError',
+                    'error': err_msg,
+                })
+                continue
+            if _is_collection_link(link):
+                try:
+                    collection = self._resolve_catalog(ctx, link)
+                    selected = select_tracks(collection.tracks, tracks)
+                except Exception as exc:
+                    _log.error('catalog resolution failed (%s %s): %s', link.kind, link.resource_id, exc)
+                    failed.append({
+                        'url': link.url,
+                        'adam_id': link.resource_id,
+                        'title': '',
+                        'error_type': type(exc).__name__,
+                        'error': str(exc),
+                    })
+                    continue
+                collections.append({
+                    **collection.to_dict(),
+                    'selected_tracks': len(selected),
+                })
+                _log.info(
+                    'catalog: %s %s (%s) -> %d/%d tracks via %s',
+                    collection.kind,
+                    collection.resource_id,
+                    collection.title or 'untitled',
+                    len(selected),
+                    len(collection.tracks),
+                    collection.source,
+                )
+                for track in selected:
+                    track_link = StoreLink(
+                        kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                        resource_id=track.adam_id,
+                        storefront=collection.storefront,
+                        url=link.url,
+                        track_id=track.adam_id,
+                    )
+                    queue.append((track_link, track.adam_id, track.title, track.kind))
+            else:
+                adam_id = link.track_id or link.resource_id
+                queue.append((link, adam_id, '', link.kind))
+
+        total_items = len(queue) + len(failed)
+        for pos, (track_link, adam_id, title, kind) in enumerate(queue, 1):
+            target = out_dir / _track_filename(adam_id, kind)
+            _log.info(
+                'track %d/%d: id=%s%s -> %s',
+                pos,
+                len(queue),
+                adam_id,
+                f' title={title!r}' if title else '',
+                target,
+            )
+            try:
+                result = self._execute_single_track(
+                    ctx, link=track_link, adam_id=adam_id,
+                    quality=quality, target=target, spck=spck, seed=seed,
+                    overwrite=overwrite,
+                )
+                succeeded.append({
+                    'index': pos,
+                    'url': track_link.url,
+                    'adam_id': adam_id,
+                    'title': title,
+                    'output': result['output'],
+                    'bytes': result['bytes'],
+                    'variant': result['variant'],
+                    'key_uri': result['key_uri'],
+                })
+            except Exception as exc:
+                _log.error('track %d/%d failed (id=%s): %s', pos, len(queue), adam_id, exc)
+                failed.append({
+                    'index': pos,
+                    'url': track_link.url,
+                    'adam_id': adam_id,
+                    'title': title,
+                    'output': str(target),
+                    'error_type': type(exc).__name__,
+                    'error': str(exc),
+                })
+
+        _log.info(
+            'batch done: %d/%d succeeded, %d failed (dir=%s)',
+            len(succeeded),
+            total_items,
+            len(failed),
+            out_dir,
+        )
+        return {
+            'mode': 'batch',
+            'source': ctx['normalized_source'],
+            'inputs': url_list,
+            'collections': collections,
+            'quality': quality,
+            'output_dir': str(out_dir),
+            'total': total_items,
+            'succeeded_count': len(succeeded),
+            'failed_count': len(failed),
+            'succeeded': succeeded,
+            'failed': failed,
+            'control_requests': ctx['control_requests'],
+            'media_request_count': ctx['stats']['media_request_count'],
+            'fps_cert': cert_info,
+        }
+
+
+def _is_collection_link(link: StoreLink) -> bool:
+    return (link.kind == 'album' and link.track_id is None) or link.kind == 'playlist'
+
+
+def _track_filename(adam_id: str, kind: str = 'songs') -> str:
+    ext = '.mp4' if kind in ('music-video', 'music-videos') else '.m4a'
+    return f'{adam_id}{ext}'
+
+
+def _resolve_single_output(out: str | None, adam_id: str, kind: str) -> Path:
+    if out is None:
+        return Path('out.mp4')
+    raw = str(out)
+    path = Path(raw).expanduser()
+    if raw.endswith(('/', '\\')) or path.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+        return path / _track_filename(adam_id, kind)
+    return path
+
+
+def _resolve_batch_output_dir(out: str | None) -> Path:
+    target = Path('out') if out is None else Path(out).expanduser()
+    if target.exists() and not target.is_dir():
+        raise ConfigError(
+            'output path for album/playlist/batch download must be a directory',
+            path=str(target),
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    return target
 
 def _json_safe(value):
     if isinstance(value, dict):

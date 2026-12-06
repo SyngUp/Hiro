@@ -23,11 +23,12 @@ from . import __version__
 from . import ckc as ckc_mod
 from . import spc as spc_mod
 from .device_cli import register_device_commands
-from .errors import HiroError
+from .errors import ConfigError, HiroError
 from .identity import build_identity, identity_from_username
 from .log import get_logger, setup_logging
+from .net import DEFAULT_RETRIES
 from .runtime import Runtime
-from .urls import parse_link
+from .urls import parse_link, read_batch_file
 
 DEFAULT_STATE = Path('state')
 _log = get_logger('cli')
@@ -123,10 +124,23 @@ def _verification(args):
     return VerificationOptions(method=SMS, select_phone=select)
 
 
+def _validate_net_options(args, *, default_timeout: float) -> tuple[float, int]:
+    raw_timeout = getattr(args, 'timeout', None)
+    timeout = default_timeout if raw_timeout is None else float(raw_timeout)
+    if timeout <= 0:
+        raise ConfigError('--timeout must be > 0', timeout=timeout)
+    retries = int(getattr(args, 'retries', DEFAULT_RETRIES))
+    if retries < 0:
+        raise ConfigError('--retries must be >= 0', retries=retries)
+    return timeout, retries
+
+
 def _login(args) -> int:
+    timeout, retries = _validate_net_options(args, default_timeout=30.0)
     runtime = Runtime.create(args.state, proxy=args.proxy, cafile=args.cacert,
                              insecure=args.insecure,
-                             backend=getattr(args, 'backend', 'port'))
+                             backend=getattr(args, 'backend', 'port'),
+                             timeout=timeout, retries=retries)
     password = _read_secret(args.password_file, 'account password: ')
     store_state = getattr(args, 'store_state', None)
     if store_state is None:
@@ -146,9 +160,17 @@ def _login(args) -> int:
 
 
 def _run(args) -> int:
+    timeout, retries = _validate_net_options(args, default_timeout=30.0)
+    urls = list(getattr(args, 'urls', ()) or ())
+    batch_file = getattr(args, 'batch_file', None)
+    if batch_file:
+        urls.extend(read_batch_file(batch_file))
+    if not urls:
+        raise ConfigError('provide at least one URL or --batch-file <path>')
     runtime = Runtime.create(args.state, proxy=args.proxy, cafile=args.cacert,
                              insecure=args.insecure,
-                             backend=getattr(args, 'backend', 'port'))
+                             backend=getattr(args, 'backend', 'port'),
+                             timeout=timeout, retries=retries)
     store_state = getattr(args, 'store_state', None)
     if store_state is None:
         store_state = args.state
@@ -160,7 +182,14 @@ def _run(args) -> int:
         kwargs['session_path'] = args.session
     if getattr(args, 'cert', None):
         kwargs['cert_path'] = args.cert
-    summary = runtime.run(args.url, args.quality, args.out, **kwargs)
+    if getattr(args, 'tracks', None):
+        kwargs['tracks'] = args.tracks
+    if getattr(args, 'overwrite', False):
+        kwargs['overwrite'] = True
+    if batch_file or len(urls) > 1:
+        summary = runtime.run_batch(urls, args.quality, args.out, **kwargs)
+    else:
+        summary = runtime.run(urls[0], args.quality, args.out, **kwargs)
     fps_cert = summary.get('fps_cert') if isinstance(summary, dict) else None
     if isinstance(fps_cert, dict) and not getattr(runtime, '_fps_cert_logged', False):
         cert_source = fps_cert.get('source')
@@ -172,15 +201,18 @@ def _run(args) -> int:
         elif cert_source == 'explicit':
             _log.info('FPS certificate loaded from --cert: %s', cert_loc)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if isinstance(summary, dict) and summary.get('mode') == 'batch' and int(summary.get('failed_count', 0)) > 0:
+        return 1
     return 0
 
 
 def _doctor(args) -> int:
+    timeout, retries = _validate_net_options(args, default_timeout=15.0)
     if getattr(args, 'net', False):
         from .doctor import probe_endpoints
         from .net import HttpClient
-        http = HttpClient(timeout=15.0, proxy=args.proxy, cafile=args.cacert,
-                          insecure=args.insecure)
+        http = HttpClient(timeout=timeout, proxy=args.proxy, cafile=args.cacert,
+                          insecure=args.insecure, retries=retries)
         print(json.dumps(probe_endpoints(http), indent=2, ensure_ascii=False))
         return 0
     from .doctor import build_doctor_report
@@ -310,8 +342,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     login.set_defaults(func=_login, use_pet=None)
 
-    run = sub.add_parser("run", help="Resolve a media link, acquire the key, and decrypt.")
-    run.add_argument("url", help="Media link URL to process.")
+    run = sub.add_parser("run", help="Resolve song/album/playlist links, acquire keys, and decrypt.")
+    run.add_argument("urls", nargs="*", metavar="URL", help="One or more media link URLs (song, album, playlist, or video).")
+    run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
+    run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
     run.add_argument("--quality", default="alac", help="Preferred audio quality (default: alac).")
     run.add_argument(
         "--source",
@@ -319,7 +353,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="subplayback",
         help="Playback dispatch source (default: subplayback).",
     )
-    run.add_argument("-o", "--out", help="Output file path for decrypted media.")
+    run.add_argument("-o", "--out", help="Output file path (single track) or directory (album/playlist/batch; default dir: out).")
+    run.add_argument("--overwrite", action="store_true", help="Overwrite existing output files instead of refusing.")
     run.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
     run.add_argument(
         "--store-state",
@@ -355,6 +390,15 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--cert", default=None, help="Optional FPS certificate DER path to validate.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     doctor.set_defaults(func=_doctor)
+    for sub_p in (login, run, doctor):
+        sub_p.add_argument(
+            "--timeout", type=float, default=None,
+            help="HTTP request timeout in seconds (default: 30.0, doctor: 15.0).",
+        )
+        sub_p.add_argument(
+            "--retries", type=int, default=DEFAULT_RETRIES,
+            help="Max automatic retries for idempotent GET/HEAD connection/read-timeout errors (default: 2).",
+        )
     _attach_logging_to_subparsers(parser)
     return parser
 

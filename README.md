@@ -98,8 +98,24 @@ hiro login --use-pet --email you@example.com --platform auto --state state/gsa -
 
 ### 4. Acquire key and decrypt media
 
+**Single track:**
+
 ```bash
-hiro run "<media-link>" --quality alac -o out.m4a
+hiro run "<song-link>" --quality alac -o out.m4a
+```
+
+**Album, playlist, and batch downloads:** pass an album or playlist URL, multiple URLs, or a
+`--batch-file <urls.txt>` manifest (one URL per line, `#` comments ignored). Use `-o <dir>`
+for the output directory (default: `out/`, writing `<adamId>.m4a` per track) and `--tracks`
+to pick a 1-based subset. Individual track failures do not abort the rest of the batch; Hiro
+prints a JSON summary with `succeeded`/`failed` lists and exits non-zero if any item failed.
+
+```bash
+# Download an entire album or a track subset into a directory
+hiro run "<album-or-playlist-link>" --quality alac --tracks 1,3,5-7 -o downloads/
+
+# Download multiple URLs and/or a manifest file
+hiro run "<url-1>" "<url-2>" --batch-file urls.txt --quality alac -o downloads/
 ```
 
 The FPS certificate is fetched and cached automatically under `<state>/fps_cert.der` on first run.
@@ -118,17 +134,18 @@ hiro run "<media-link>" \
 
 | Command | Purpose |
 |---|---|
-| `hiro run <url>` | Resolve a media link, auto-fetch/cache FPS cert if missing, acquire keys, and write decrypted media (`--quality`, `-o/--out`, `--state`, `--store-state`, `--session`, `--cert` override). |
-| `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`). |
+| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), auto-fetch/cache FPS cert if missing, acquire keys, and write decrypted media (`--quality`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
+| `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
 | `hiro device <subcmd>` | Manage device directories: `new`, `import`, `list`, `show`, `verify`, `export`, `remove`. |
-| `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN). |
+| `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN; supports `--timeout`, `--retries`). |
 | `hiro identity` | Derive device identifiers offline from `--username` or `--android-id`. |
 | `hiro link <url>` | Parse a media URL into resource identifiers. |
 | `hiro spc` | Build an SPC v2 message and matching session materials (`--cert`, `--key-uri`, `--adam-id`, `-o/--out`). |
 | `hiro ckc` | Unwrap a CKC payload using saved SPC materials (`--ckc`, `--materials`). |
 
 Common network flags supported by online commands (`run`, `login`, `doctor --net`,
-`device new`, `device import`): `--proxy <url>`, `--cacert <pem>`, `--insecure`.
+`device new`, `device import`): `--proxy <url>`, `--cacert <pem>`, `--insecure`;
+`run`, `login`, and `doctor` also accept `--timeout <seconds>` and `--retries <n>`.
 
 Global logging flags supported by all commands (emitted to `stderr`, keeping `stdout`
 pure JSON): default shows concise single-line stage progress (`INFO`), `-v`/`--verbose`
