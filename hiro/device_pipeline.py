@@ -27,6 +27,7 @@ class KeyPair:
     skd_uri: str = ""
 
     def decrypt(self, sample: bytes) -> bytes:
+        """Decrypt whole 16-byte CBC blocks of ``sample``, leaving any trailing bytes intact."""
         # Samples are one CBC chain from the fixed IV; the tail keeps its plaintext
         # bytes because the cipher only covers whole blocks.
         head = len(sample) // 16 * 16
@@ -36,6 +37,7 @@ class KeyPair:
 
 
 def parse_key_document(document: dict) -> KeyPair:
+    """Validate and decode a hex ``key``/``iv`` dictionary into a ``KeyPair``."""
     try:
         key = bytes.fromhex(str(document["key"]))
         iv = bytes.fromhex(str(document["iv"]))
@@ -73,9 +75,11 @@ class RinhaRunner:
             raise FpsError("key extractor returned no JSON") from error
 
     def prefetch(self) -> KeyPair:
+        """Prefetch an initial key pair from the key extractor subprocess."""
         return parse_key_document(self._call(["prefetch"]))
 
     def extract(self, content_key: bytes, device_id: str) -> KeyPair:
+        """Extract a content key pair for ``device_id`` from raw CKC bytes."""
         payload = base64.b64encode(content_key).decode("ascii")
         document = self._call(["extract", "-", "-d", str(device_id)], stdin_text=payload)
         return parse_key_document(document)
@@ -167,6 +171,7 @@ def plan_fragment(segment: bytes) -> Fragment:
 
 
 def decrypt_fragment(fragment: Fragment, keys) -> bytes:
+    """Decrypt all media samples in ``fragment`` using the matching ``KeyPair``."""
     pair = keys.get(fragment.key_id) if isinstance(keys, dict) else None
     if pair is None:
         raise MediaError("no key for sample description index", index=fragment.key_id)

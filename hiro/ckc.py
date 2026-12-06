@@ -1,3 +1,5 @@
+"""FairPlay Content Key Context (CKC) TLV parsing and key-unwrap helpers."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -23,6 +25,8 @@ KNOWN_SLABS = {
 
 @dataclass(frozen=True)
 class CkcMessage:
+    """Parsed CKC container header, outer IV, and encrypted payload bytes."""
+
     version: int
     reserved: int
     iv: bytes
@@ -30,17 +34,21 @@ class CkcMessage:
 
     @property
     def payload_len(self) -> int:
+        """Return the byte length of the encrypted CKC payload."""
         return len(self.payload)
 
 
 @dataclass(frozen=True)
 class Slab:
+    """Single tag-length-value (TLV) block extracted from a decrypted CKC payload."""
+
     tag: int
     value: bytes
     total: int
 
     @property
     def name(self) -> str:
+        """Return the known slab name for ``tag``, or its hexadecimal representation."""
         for name, code in KNOWN_SLABS.items():
             if code == self.tag:
                 return name
@@ -49,6 +57,8 @@ class Slab:
 
 @dataclass(frozen=True)
 class CkcKey:
+    """Unwrapped FairPlay content key, IV, echoed R1 challenge, and parsed TLV slabs."""
+
     key: bytes
     iv: bytes
     r1: bytes
@@ -56,6 +66,7 @@ class CkcKey:
 
 
 def parse_ckc(data: bytes) -> CkcMessage:
+    """Parse a binary CKC message into a ``CkcMessage``, raising ``CkcError`` if malformed."""
     data = bytes(data)
     if len(data) < HEADER_LEN:
         raise CkcError('CKC is shorter than its header', length=len(data))
@@ -72,6 +83,7 @@ def parse_ckc(data: bytes) -> CkcMessage:
 
 
 def parse_slabs(buffer: bytes) -> tuple:
+    """Parse a decrypted CKC payload buffer into a tuple of ``Slab`` entries."""
     slabs = []
     offset = 0
     total_buffer = len(buffer)
@@ -94,6 +106,7 @@ def parse_slabs(buffer: bytes) -> tuple:
 
 
 def ckc_wrap_key(r1: bytes, anti_replay_seed: bytes) -> bytes:
+    """Derive the AES-CBC wrap key from ``r1`` and the 16-byte ``anti_replay_seed``."""
     # AES-ECB(SHA1(R1)[0:16], antiReplaySeed): the server derives the CBC key
     # from the seed the client put in the SPC, so the client can derive it too.
     if len(anti_replay_seed) != 16:
@@ -104,6 +117,7 @@ def ckc_wrap_key(r1: bytes, anti_replay_seed: bytes) -> bytes:
 
 
 def unwrap_ckc(ckc: CkcMessage, *, r1: bytes, anti_replay_seed: bytes, sk: bytes) -> CkcKey:
+    """Decrypt ``ckc`` using SPC session material and extract the content key and IV."""
     if len(sk) != 16:
         raise CkcError('session key must be 16 bytes', length=len(sk))
     wrap_key = ckc_wrap_key(r1, anti_replay_seed)
@@ -125,6 +139,7 @@ def unwrap_ckc(ckc: CkcMessage, *, r1: bytes, anti_replay_seed: bytes, sk: bytes
 
 
 def build_ckc_for_test(*, r1: bytes, anti_replay_seed: bytes, sk: bytes, content_key: bytes, content_iv: bytes, iv_seed: bytes = b'0123456789abcdef') -> bytes:
+    """Construct a synthetic binary CKC payload for offline unit tests."""
     # Server-side construction used only by tests: mirrors the reference
     # implementation so the client path can be checked without the network.
     if len(content_key) != 16 or len(content_iv) != 16 or len(iv_seed) != 16:
@@ -138,6 +153,7 @@ def build_ckc_for_test(*, r1: bytes, anti_replay_seed: bytes, sk: bytes, content
 
 
 def slab_bytes(tag: int, value: bytes) -> bytes:
+    """Encode a single 16-byte-padded CKC TLV slab for ``tag`` and ``value``."""
     total = ((len(value) // 16) + 1) * 16
     padding = b'\x00' * (total - len(value))
     return tag.to_bytes(8, 'big') + be32(total) + be32(len(value)) + value + padding

@@ -1,3 +1,5 @@
+"""Android GrandSlam (384-byte) opaque state decoding and device key extraction."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,12 +17,15 @@ ANDROID_KEY_OFFSETS = bytes(TABLES['adi/data/android_profile_data.hpp:key_offset
 
 @dataclass(frozen=True)
 class SecondaryCipherParameters:
+    """AES-CBC key, IV, whitening, and 4x8 output maps for GrandSlam secondary blocks."""
+
     key: bytes
     iv: bytes
     whitening: bytes
     output_maps: tuple
 
     def apply(self, index: int, value: int) -> int:
+        """Apply the output byte map selected by ``index % 4`` to ``value``."""
         columns = self.output_maps[index % 4]
         result = 0
         for bit in range(8):
@@ -30,6 +35,7 @@ class SecondaryCipherParameters:
 
 
 def android_secondary_parameters(data: bytes = ANDROID_SECONDARY) -> SecondaryCipherParameters:
+    """Parse the 80-byte Android secondary cipher parameter block."""
     if len(data) != 80:
         raise ValueError('expected the 80-byte android secondary cipher block')
     return SecondaryCipherParameters(
@@ -41,6 +47,7 @@ def android_secondary_parameters(data: bytes = ANDROID_SECONDARY) -> SecondaryCi
 
 
 def decode_gsa_secondary(ciphertext: bytes, parameters: SecondaryCipherParameters) -> bytes:
+    """Decrypt a GrandSlam secondary state block using ``parameters``."""
     if not ciphertext or len(ciphertext) % 16:
         raise ValueError('secondary cipher input must be complete AES blocks')
     previous = parameters.iv
@@ -64,6 +71,7 @@ def _linear(columns: bytes, value: int) -> int:
 
 
 def mix_android_key_state(state: bytes) -> bytes:
+    """Unmix the 384-byte decoded Android secondary state before key recovery."""
     if len(state) != 384:
         raise ValueError('expected a 384-byte android opaque state')
     value = bytearray((byte ^ 0x46) for byte in state)
@@ -86,6 +94,7 @@ def mix_android_key_state(state: bytes) -> bytes:
 
 
 def decode_android_final_round_key(mixed_state: bytes) -> bytes:
+    """Extract the 16-byte AES-128 final round key from a mixed 384-byte Android state."""
     if len(mixed_state) != 384:
         raise ValueError('expected a 384-byte mixed state')
     key = bytearray(ANDROID_KEY_OFFSETS)
@@ -97,6 +106,7 @@ def decode_android_final_round_key(mixed_state: bytes) -> bytes:
 
 
 def decode_android_device_key(opaque_state: bytes) -> bytes:
+    """Recover the 16-byte AES-128 OTP device key from a 384-byte Android state."""
     # opaque 384-byte secondary -> AES-128 device key used to key the OTP MAC.
     if len(opaque_state) != 384:
         raise ValueError('expected a 384-byte android opaque state')

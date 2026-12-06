@@ -173,6 +173,7 @@ def format_probe_result(result: ProbeResult) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for ``python -m hiro.auth.state_probe``."""
     parser = argparse.ArgumentParser(
         prog="python -m hiro.auth.state_probe",
         description="Probe a bound ADI state file against 20-byte hardware hash candidates.",
@@ -188,6 +189,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Probe a state file against candidate hardware hashes and return an exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

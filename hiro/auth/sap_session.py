@@ -1,3 +1,5 @@
+"""SAP session MAC key recovery, control program evaluation, and key unpacking."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -23,6 +25,7 @@ PAIR_PERMUTATION = tuple(TABLES['sap/mac_key.hpp:permutation'])
 
 
 def apply_byte_linear_map(columns, value: int) -> int:
+    """Apply an 8-column GF(2) linear bit map to one byte ``value``."""
     result = 0
     for bit in range(8):
         if (value >> bit) & 1:
@@ -31,6 +34,7 @@ def apply_byte_linear_map(columns, value: int) -> int:
 
 
 def aes_mix_columns(block) -> bytes:
+    """Apply the AES MixColumns transformation to a 16-byte state block."""
     from .backend import aes_multiply
     out = bytearray(block)
     for base in range(0, 16, 4):
@@ -47,6 +51,8 @@ def aes_mix_columns(block) -> bytes:
 
 @dataclass(frozen=True)
 class MacRound:
+    """Linear transformation columns and constant for one SAP MAC round."""
+
     word_columns: tuple
     pair_columns: tuple
     constant: bytes
@@ -54,11 +60,14 @@ class MacRound:
 
 @dataclass(frozen=True)
 class MacParameters:
+    """Word bias and eight-round transformation parameters for SAP MAC recovery."""
+
     word_bias: bytes
     rounds: tuple
 
 
 def mac_parameters(constants: bytes = DECODER_CONSTANTS) -> MacParameters:
+    """Parse ``MacParameters`` from the 596-byte SAP decoder constants buffer."""
     if len(constants) < 596:
         raise ValueError('decoder constants are too short for MAC parameters')
     cursor = 48
@@ -80,6 +89,7 @@ def mac_parameters(constants: bytes = DECODER_CONSTANTS) -> MacParameters:
 
 
 def mac_raw_round_words(field: bytes, bias: bytes) -> bytes:
+    """Assemble the 144 bytes of raw round words from a 576-byte SAP MAC field."""
     if len(field) != 576:
         raise ValueError('expected SAP MAC field576')
     sources = [MAC_RAW_SOURCES[row * 4:(row + 1) * 4] for row in range(9)]
@@ -96,6 +106,7 @@ def mac_raw_round_words(field: bytes, bias: bytes) -> bytes:
 
 
 def recover_mac_key_from_second_words(observed) -> bytes:
+    """Recover and verify the base AES-128 MAC key from observed round-key words."""
     # observed[i] is word 1 of round key 9-i; the redundant words are checked.
     second: list[bytes] = [b''] * 10
     for index, word in enumerate(observed):
@@ -146,6 +157,7 @@ def recover_mac_key_from_second_words(observed) -> bytes:
 
 
 def recover_mac_key(field: bytes, prepared_pool: bytes, parameters: MacParameters) -> bytes:
+    """Recover the 16-byte SAP MAC key from ``field`` and ``prepared_pool``."""
     if len(prepared_pool) != 576:
         raise ValueError('expected prepared SAP pool576')
     words = mac_raw_round_words(field, parameters.word_bias)
@@ -168,6 +180,7 @@ def recover_mac_key(field: bytes, prepared_pool: bytes, parameters: MacParameter
 
 
 def mac_control_program(field: bytes):
+    """Derive the 16x11 width schedule controlling SAP MAC pair summation."""
     if len(field) != 576:
         raise ValueError('expected SAP MAC field576')
     program = [[0] * 11 for _ in range(16)]
@@ -189,6 +202,7 @@ def mac_control_program(field: bytes):
 
 
 def prepare_mac_pair_sums(field: bytes, masks: bytes) -> bytes:
+    """Compute the 576-byte prepared pair-sum pool from ``field`` and ``masks``."""
     if len(masks) != 2304:
         raise ValueError('expected SAP pair masks2304')
     program = mac_control_program(field)
@@ -207,12 +221,14 @@ def prepare_mac_pair_sums(field: bytes, masks: bytes) -> bytes:
 
 
 def recover_mac_key_from_field(field: bytes, parameters: MacParameters, masks: bytes) -> bytes:
+    """Prepare pair sums for ``field`` and recover the 16-byte SAP MAC key."""
     return recover_mac_key(field, prepare_mac_pair_sums(field, masks), parameters)
 
 
 def decode_session_keys(encoded_material: bytes, loader: KeyMaterialParameters, position_mask: bytes,
                        parameters: MacParameters, pair_masks: bytes,
                        expected_nonce: bytes = b'') -> tuple:
+    """Decode SAP setup reply key material, check ``expected_nonce``, and return ``(mac, key)``."""
     logical = decode_key_material(encoded_material, loader)
     fields = parse_key_material_fields(logical, position_mask)
     if expected_nonce:

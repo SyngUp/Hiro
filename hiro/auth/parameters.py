@@ -1,3 +1,5 @@
+"""Binary algorithm parameter decoders and cached state/store parameter loaders."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -6,6 +8,7 @@ from .tables_gen import TABLES
 
 
 class Reader:
+    """Sequential big-endian reader over generated binary parameter blobs."""
     # Mirrors the reference Reader: sequential reads over a decoded blob.
 
     def __init__(self, data):
@@ -13,6 +16,7 @@ class Reader:
         self.cursor = 0
 
     def byte(self) -> int:
+        """Read and advance by one unsigned byte."""
         if self.cursor >= len(self.data):
             raise ValueError('truncated algorithm parameters')
         value = self.data[self.cursor]
@@ -20,12 +24,14 @@ class Reader:
         return value
 
     def word(self) -> int:
+        """Read and advance by one unsigned 32-bit big-endian integer."""
         value = 0
         for _ in range(4):
             value = (value << 8) | self.byte()
         return value
 
     def read(self, size: int) -> bytes:
+        """Read and advance by ``size`` raw bytes."""
         if size > len(self.data) - self.cursor:
             raise ValueError('truncated algorithm parameters')
         value = self.data[self.cursor:self.cursor + size]
@@ -35,6 +41,8 @@ class Reader:
 
 @dataclass(frozen=True)
 class BodyKey:
+    """AES key and whitening masks for ADI state-file body encryption."""
+
     program_key: bytes
     input_whitening: bytes
     output_whitening: bytes
@@ -42,6 +50,8 @@ class BodyKey:
 
 @dataclass(frozen=True)
 class Schema:
+    """Field mask and record tag identifiers for serialized ADI state bodies."""
+
     field_mask: bytes
     outer_tag: int
     record_tags: tuple
@@ -49,15 +59,20 @@ class Schema:
 
 @dataclass(frozen=True)
 class SeedCipher:
+    """AES-CBC key and IV protecting the encrypted OTP seed inside an ADI state."""
+
     key: bytes
     iv: bytes
 
 
 @dataclass(frozen=True)
 class LinearMap:
+    """8-column GF(2) byte linear map backed by an 8-byte basis."""
+
     basis: bytes
 
     def apply(self, value: int) -> int:
+        """Apply this GF(2) linear map to a single byte ``value``."""
         result = 0
         for bit in range(8):
             if value & (1 << bit):
@@ -67,6 +82,8 @@ class LinearMap:
 
 @dataclass(frozen=True)
 class SecondaryCipher:
+    """AES-CBC key, IV, whitening, and output linear maps for secondary blocks."""
+
     key: bytes
     iv: bytes
     whitening: bytes
@@ -75,6 +92,8 @@ class SecondaryCipher:
 
 @dataclass(frozen=True)
 class MixedKey:
+    """Index table, offsets, and linear map for mixed key extraction."""
+
     sources: tuple
     offsets: bytes
     mapped_sources: LinearMap
@@ -82,6 +101,8 @@ class MixedKey:
 
 @dataclass(frozen=True)
 class StateParameters:
+    """Complete decoded parameter bundle for general ADI state operations."""
+
     body_key: BodyKey
     schema: Schema
     seed_cipher: SeedCipher
@@ -91,6 +112,8 @@ class StateParameters:
 
 @dataclass(frozen=True)
 class StoreParameters:
+    """Complete decoded parameter bundle for store ADI state operations."""
+
     body_key: BodyKey
     schema: Schema
     seed_cipher: SeedCipher
@@ -158,6 +181,7 @@ _STORE = None
 
 
 def state() -> StateParameters:
+    """Return the cached ``StateParameters`` instance."""
     global _STATE
     if _STATE is None:
         _STATE = _read_state()
@@ -165,6 +189,7 @@ def state() -> StateParameters:
 
 
 def store() -> StoreParameters:
+    """Return the cached ``StoreParameters`` instance."""
     global _STORE
     if _STORE is None:
         _STORE = _read_store(state())

@@ -20,6 +20,7 @@ SESSION_NAME = 'session.plist'
 
 
 def default_binary_dir() -> Path:
+    """Return the configured or default directory containing native auth helper binaries."""
     override = os.environ.get('HIRO_AUTH_BIN')
     if override:
         return Path(override)
@@ -100,6 +101,7 @@ class NativeBackend:
 
     # ---- AuthBackend ----
     def availability(self) -> tuple[bool, tuple[str, ...]]:
+        """Check whether WSL and the required native helper binaries are executable."""
         missing: list[str] = []
         try:
             if not self.runner.exists():
@@ -119,6 +121,7 @@ class NativeBackend:
     def provision(self, state_dir: Path, *, device: str = 'mac',
                   username: str = '', start_url: str | None = None,
                   start_headers: dict | None = None) -> DeviceState:
+        """Provision device state via the native helper and export runtime identity files."""
         target = Path(state_dir).expanduser().resolve()
         target.mkdir(parents=True, exist_ok=True)
         wsl_state = self.runner.to_wsl_path(target)
@@ -182,6 +185,7 @@ class NativeBackend:
 
     def account_login(self, state_dir: Path, email: str, password: str,
                       two_factor=None, verification=None) -> AccountSession:
+        """Run native account sign-in in WSL and return the resulting account session."""
         target = Path(state_dir).expanduser().resolve()
         credentials = self._write_credentials(target, email, password)
         supplier = (lambda: str(two_factor())) if callable(two_factor) else None
@@ -207,6 +211,7 @@ class NativeBackend:
                     account: AccountSession | None = None,
                     email: str = '', password: str = '',
                     two_factor=None, mode: str = 'auto') -> StoreSessionInfo:
+        """Run native store sign-in in WSL, persist the store session JSON, and return session info."""
         target = Path(state_dir).expanduser().resolve()
         wsl_state = self.runner.to_wsl_path(target)
         session_path = target / SESSION_NAME

@@ -1,3 +1,5 @@
+"""High-level SAP session setup driver over an HTTP store bag."""
+
 from __future__ import annotations
 
 import base64
@@ -32,6 +34,7 @@ SAP_CONTENT_TYPES = {
 def open_sap_session(http, bag: dict, common_headers: dict, device_type: int = 66,
                      entropy: SapEntropy | None = None,
                      platform: str = 'android') -> SapSession:
+    """Fetch the SAP certificate, perform SAP setup exchange, and return a ready ``SapSession``."""
     content_type = SAP_CONTENT_TYPES.get(platform)
     if content_type is None:
         raise ValueError('unsupported SAP platform: ' + repr(platform))

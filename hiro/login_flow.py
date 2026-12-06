@@ -1,3 +1,5 @@
+"""Helpers for extracting store-login credentials from GrandSlam responses."""
+
 from __future__ import annotations
 
 from typing import Any

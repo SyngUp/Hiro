@@ -1,3 +1,5 @@
+"""CPIM provisioning request message assembly and body encryption helpers."""
+
 from __future__ import annotations
 
 import hashlib
@@ -8,6 +10,8 @@ from .adi_core import aes_block_decrypt, aes_block_encrypt
 
 @dataclass(frozen=True)
 class BodyEntropy:
+    """Random nonces and padding supplied by caller for a provisioning request body."""
+
     session_random: bytes
     first_nonce: bytes
     second_nonce: bytes
@@ -16,6 +20,8 @@ class BodyEntropy:
 
 @dataclass(frozen=True)
 class CipherParameters:
+    """AES-CBC key, IV, and 16-byte input mask for encrypting provisioning selector data."""
+
     key: bytes
     iv: bytes
     input_mask: bytes
@@ -23,6 +29,7 @@ class CipherParameters:
 
 def make_body(encrypted_material: bytes, device_tag: bytes, entropy: BodyEntropy, dsid: int,
               unix_seconds: int, platform: int = 2) -> bytes:
+    """Build the 160-byte plaintext provisioning start body."""
     if len(encrypted_material) != 32 or len(device_tag) != 20:
         raise ValueError('expected 32 bytes of material and a 20-byte device tag')
     if len(entropy.session_random) != 32 or len(entropy.first_nonce) != 20:
@@ -45,6 +52,7 @@ def make_body(encrypted_material: bytes, device_tag: bytes, entropy: BodyEntropy
 
 
 def encrypt_input(data: bytes, parameters: CipherParameters) -> bytes:
+    """Encrypt a 32-byte provisioning input block under ``parameters``."""
     if len(data) != 32:
         raise ValueError('expected a 32-byte provisioning input')
     previous = parameters.iv
@@ -60,6 +68,7 @@ def encrypt_input(data: bytes, parameters: CipherParameters) -> bytes:
 
 
 def assemble_cpim(nonce: bytes, response: bytes, echoed_server_field: bytes) -> bytes:
+    """Pack ``nonce``, encrypted ``response``, and ``echoed_server_field`` into a 276-byte CPIM packet."""
     if len(nonce) != 16 or len(response) != 192 or len(echoed_server_field) != 60:
         raise ValueError('invalid CPIM field lengths')
     packet = bytearray(276)
@@ -72,22 +81,26 @@ def assemble_cpim(nonce: bytes, response: bytes, echoed_server_field: bytes) -> 
 
 
 def decrypt_digest_parameter(ciphertext: bytes, key: bytes) -> bytes:
+    """Decrypt the 16-byte server challenge digest parameter using AES-ECB."""
     if len(ciphertext) != 16 or len(key) != 16:
         raise ValueError('digest parameter and key must be 16 bytes')
     return aes_block_decrypt(key, ciphertext)
 
 
 def payload_digest(ciphertext: bytes, parameter: bytes, suffix: bytes) -> bytes:
+    """Compute the SHA-256 integrity tag over ``ciphertext``, ``parameter``, and ``suffix``."""
     if len(ciphertext) != 160 or len(parameter) != 16 or len(suffix) != 24:
         raise ValueError('invalid provisioning payload digest inputs')
     return hashlib.sha256(ciphertext + parameter + suffix).digest()
 
 
 def make_payload(ciphertext: bytes, parameter: bytes, suffix: bytes) -> bytes:
+    """Append the 32-byte ``payload_digest`` to the 160-byte encrypted response body."""
     return bytes(ciphertext) + payload_digest(ciphertext, parameter, suffix)
 
 
 def encrypt_response_body(plaintext: bytes, key: bytes, nonce: bytes) -> bytes:
+    """Encrypt the 160-byte provisioning start body using AES-CBC under ``key`` and ``nonce``."""
     if len(plaintext) != 160 or len(nonce) != 16:
         raise ValueError('expected a 160-byte body and a 16-byte nonce')
     previous = bytes(nonce)
@@ -101,4 +114,5 @@ def encrypt_response_body(plaintext: bytes, key: bytes, nonce: bytes) -> bytes:
 
 def encrypt_response(plaintext: bytes, key: bytes, nonce: bytes, parameter: bytes,
                      suffix: bytes) -> bytes:
+    """Encrypt ``plaintext`` and append its SHA-256 payload digest."""
     return make_payload(encrypt_response_body(plaintext, key, nonce), parameter, suffix)

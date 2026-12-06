@@ -15,6 +15,8 @@ DEFAULT_BASE = 'http://127.0.0.1:12340'
 
 @dataclass(frozen=True)
 class DeviceKeys:
+    """Playlist URL and unwrapped FairPlay key material returned by a local key wrapper."""
+
     adam_id: str
     playlist_url: str
     key_uri: str
@@ -45,6 +47,7 @@ class DeviceKeyClient:
         return document.get("data") or {}
 
     def playlist(self, adam_id: str) -> tuple:
+        """Fetch the master playlist URL and asset metadata for ``adam_id``."""
         data = self._get("/m3u8", {"adamId": adam_id})
         url = data.get("m3u8") or ""
         if not url:
@@ -52,6 +55,7 @@ class DeviceKeyClient:
         return url, data.get("assets") or []
 
     def content_key(self, adam_id: str, key_uri: str) -> bytes:
+        """Request and base64-decode the content key for ``adam_id`` and ``key_uri``."""
         data = self._get("/key", {"adamId": adam_id, "uri": key_uri})
         encoded = data.get("contentKey") or ""
         if not encoded:
@@ -62,6 +66,7 @@ class DeviceKeyClient:
             raise FpsError("contentKey is not valid base64") from exc
 
     def keys_for(self, adam_id: str, key_uri: str) -> DeviceKeys:
+        """Fetch playlist, content key, and device ID into a ``DeviceKeys`` bundle."""
         playlist_url, _assets = self.playlist(adam_id)
         content_key = self.content_key(adam_id, key_uri)
         data = self._get("/key", {"adamId": adam_id, "uri": key_uri})

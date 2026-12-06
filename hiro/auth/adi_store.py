@@ -1,3 +1,5 @@
+"""Store secondary state decoding and device key extraction helpers."""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -25,14 +27,18 @@ def _linear(columns: Sequence[int], value: int) -> int:
 
 @dataclass(frozen=True)
 class AffineMap:
+    """8-bit affine transformation over GF(2) used during store key recovery."""
+
     offset: int
     basis: bytes
 
     def apply(self, value: int) -> int:
+        """Apply this affine map to a single byte value."""
         return self.offset ^ _linear(self.basis, value)
 
 
 def decode_store_secondary(ciphertext: bytes) -> bytes:
+    """Decrypt a secondary store state buffer using the configured cipher parameters."""
     # CBC-style decode with a byte permutation in the output placement.
     parameters = store_parameters().secondary_cipher
     if not ciphertext or len(ciphertext) % 16:
@@ -62,6 +68,7 @@ class _MatrixCodec(TypedDict):
 
 
 def decode_store_byte_maps(parameters: bytes) -> tuple[AffineMap, ...]:
+    """Expand a 64-byte matrix parameter block into four ``AffineMap`` instances."""
     if len(parameters) != 64:
         raise ValueError('expected a 64-byte matrix block')
     maps = []
@@ -77,6 +84,7 @@ def decode_store_byte_maps(parameters: bytes) -> tuple[AffineMap, ...]:
 
 
 def decode_store_device_key(secondary: bytes) -> bytes:
+    """Recover the 16-byte AES-128 store device key from a 272-byte secondary block."""
     if len(secondary) != 272:
         raise ValueError('expected a 272-byte store secondary block')
     maps = decode_store_byte_maps(secondary[208:272])

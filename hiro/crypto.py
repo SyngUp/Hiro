@@ -1,3 +1,5 @@
+"""AES-ECB/CBC, SHA/HMAC digest, base64, and big-endian integer primitives."""
+
 from __future__ import annotations
 
 import base64
@@ -11,6 +13,7 @@ BLOCK = 16
 
 
 def require_key(key: bytes) -> bytes:
+    """Validate that ``key`` is a 16-, 24-, or 32-byte AES key and return it as ``bytes``."""
     key = bytes(key)
     if len(key) not in (16, 24, 32):
         raise ValueError('AES key must be 16/24/32 bytes, got ' + str(len(key)))
@@ -18,6 +21,7 @@ def require_key(key: bytes) -> bytes:
 
 
 def ecb_encrypt(key: bytes, data: bytes) -> bytes:
+    """Encrypt block-aligned ``data`` with AES-ECB under ``key``."""
     key = require_key(key)
     if len(data) % BLOCK:
         raise ValueError('ECB data must be a multiple of 16 bytes')
@@ -26,6 +30,7 @@ def ecb_encrypt(key: bytes, data: bytes) -> bytes:
 
 
 def ecb_decrypt(key: bytes, data: bytes) -> bytes:
+    """Decrypt block-aligned ``data`` with AES-ECB under ``key``."""
     key = require_key(key)
     if len(data) % BLOCK:
         raise ValueError('ECB data must be a multiple of 16 bytes')
@@ -34,6 +39,7 @@ def ecb_decrypt(key: bytes, data: bytes) -> bytes:
 
 
 def cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    """Encrypt block-aligned ``data`` with AES-CBC under ``key`` and 16-byte ``iv``."""
     key = require_key(key)
     if len(iv) != BLOCK:
         raise ValueError('IV must be 16 bytes')
@@ -44,6 +50,7 @@ def cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
 
 
 def cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    """Decrypt block-aligned ``data`` with AES-CBC under ``key`` and 16-byte ``iv``."""
     key = require_key(key)
     if len(iv) != BLOCK:
         raise ValueError('IV must be 16 bytes')
@@ -54,6 +61,7 @@ def cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
 
 
 def cbc_encrypt_blockwise(key: bytes, iv: bytes, blocks: Iterable[bytes]) -> bytes:
+    """Encrypt 16-byte blocks independently with AES-CBC restarting from ``iv`` per block."""
     # SAMPLE-AES (cbcs): each 16-byte block restarts the chain under the same IV.
     key = require_key(key)
     if len(iv) != BLOCK:
@@ -67,6 +75,7 @@ def cbc_encrypt_blockwise(key: bytes, iv: bytes, blocks: Iterable[bytes]) -> byt
 
 
 def cbc_decrypt_blockwise(key: bytes, iv: bytes, blocks: Iterable[bytes]) -> bytes:
+    """Decrypt 16-byte blocks independently with AES-CBC restarting from ``iv`` per block."""
     key = require_key(key)
     if len(iv) != BLOCK:
         raise ValueError('IV must be 16 bytes')
@@ -79,34 +88,42 @@ def cbc_decrypt_blockwise(key: bytes, iv: bytes, blocks: Iterable[bytes]) -> byt
 
 
 def sha1(data: bytes) -> bytes:
+    """Return the raw SHA-1 digest of ``data``."""
     return hashlib.sha1(data).digest()
 
 
 def sha1_hex(data: bytes) -> str:
+    """Return the lowercase hexadecimal SHA-1 digest of ``data``."""
     return hashlib.sha1(data).hexdigest()
 
 
 def sha256(data: bytes) -> bytes:
+    """Return the raw SHA-256 digest of ``data``."""
     return hashlib.sha256(data).digest()
 
 
 def hmac_sha256(key: bytes, data: bytes) -> bytes:
+    """Compute the HMAC-SHA256 digest of ``data`` under ``key``."""
     return hmac.new(key, data, hashlib.sha256).digest()
 
 
 def b64decode(text: str) -> bytes:
+    """Decode base64 ``text``, tolerating missing ``=`` padding."""
     return base64.b64decode(text + '=' * (-len(text) % 4))
 
 
 def b64encode(data: bytes) -> str:
+    """Encode ``data`` as an ASCII base64 string."""
     return base64.b64encode(data).decode('ascii')
 
 
 def be32(value: int) -> bytes:
+    """Pack an unsigned 32-bit integer into big-endian 4-byte representation."""
     if not 0 <= value <= 0xFFFFFFFF:
         raise ValueError('value does not fit in u32')
     return value.to_bytes(4, 'big')
 
 
 def read_be32(data: bytes, offset: int = 0) -> int:
+    """Unpack an unsigned big-endian 32-bit integer at ``data[offset:offset + 4]``."""
     return int.from_bytes(data[offset:offset + 4], 'big')

@@ -8,11 +8,14 @@ from pathlib import Path
 
 
 class WslRunner:
+    """Helper for running commands and translating paths inside a WSL distribution."""
+
     def __init__(self, distro: str = 'Ubuntu-25.04', wsl_exe: str = 'wsl.exe') -> None:
         self.distro = distro
         self.wsl_exe = wsl_exe
 
     def exists(self) -> bool:
+        """Return ``True`` if the configured WSL distribution responds to a probe."""
         try:
             probe = subprocess.run([self.wsl_exe, '-d', self.distro, '--', 'true'],
                                    capture_output=True, timeout=30)
@@ -21,6 +24,7 @@ class WslRunner:
         return probe.returncode == 0
 
     def to_wsl_path(self, path) -> str:
+        """Convert a Windows path to its ``/mnt/<drive>/...`` WSL equivalent."""
         text = str(path)
         if text.startswith('/'):
             return text
@@ -32,6 +36,7 @@ class WslRunner:
 
     def run(self, argv, *, stdin_text: str | None = None,
             stdin_supplier=None, timeout: float = 180.0, cwd: str | None = None):
+        """Execute ``argv`` inside WSL, optionally feeding stdin from ``stdin_text`` or ``stdin_supplier``."""
         command = [self.wsl_exe, '-d', self.distro]
         if cwd:
             command += ['--cd', str(cwd)]

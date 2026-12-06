@@ -9,6 +9,7 @@ KNOWN_BACKENDS = ('port', 'native')
 
 
 def get_backend(name: str, **options) -> AuthBackend:
+    """Instantiate an authentication backend by name (``port`` or ``native``)."""
     if name == 'port':
         return port.PortBackend(**options)
     if name == 'native':
@@ -18,6 +19,7 @@ def get_backend(name: str, **options) -> AuthBackend:
 
 
 def available_backends() -> dict[str, tuple[bool, tuple[str, ...]]]:
+    """Probe each registered auth backend and return ``{name: (available, reasons)}``."""
     result: dict[str, tuple[bool, tuple[str, ...]]] = {}
     for name in KNOWN_BACKENDS:
         try:

@@ -1,3 +1,5 @@
+"""Device profile representation, OTP/AMD header generation, and store provisioning."""
+
 from __future__ import annotations
 
 import base64
@@ -55,6 +57,7 @@ CLIENT_ENVIRONMENTS = {
 
 
 def hardware_hash(android_id: str) -> bytes:
+    """Derive a deterministic 20-byte hardware binding digest from ``android_id``."""
     # Hiro's own binding domain. The value only has to be stable for a device:
     # it is hashed into the provisioning start body and never sent again.
     material = ('hiro:hardware:v1:' + android_id).encode('utf-8')
@@ -63,6 +66,8 @@ def hardware_hash(android_id: str) -> bytes:
 
 @dataclass
 class DeviceProfile:
+    """Bound store or GrandSlam device profile used to sign account and store headers."""
+
     android_id: str
     guid: str
     state: StateBody
@@ -74,10 +79,12 @@ class DeviceProfile:
     platform_name: str = 'store'
 
     def client_environment(self) -> tuple[str, str, str]:
+        """Return ``(user_agent, client_info, app_name)`` matched to ``platform_name``."""
         # User agent, client info and client app name for the login headers.
         return CLIENT_ENVIRONMENTS.get(self.platform_name, CLIENT_ENVIRONMENTS['mac'])
     @property
     def store_device_id(self) -> str:
+        """Return the 36-character UUID device identifier for store and control requests."""
         # The provisioning control channel sends a 36-character device
         # identifier; the GUID travels only inside the finish body.
         if len(self.device_id) == 36:
@@ -87,6 +94,7 @@ class DeviceProfile:
         return device_id_from_android_id(self.android_id)
     @property
     def store_id(self) -> str:
+        """Return the 12-character uppercase hex store GUID."""
         # Store requests carry the 12-character Android GUID; the wrapper GUID
         # that the 111-character identity carries is a different namespace.
         value = self.store_guid or (self.guid if len(self.guid) == STORE_GUID_LEN else '')
@@ -97,6 +105,7 @@ class DeviceProfile:
         return store_guid_from_android_id(self.android_id)
 
     def device_key(self) -> bytes:
+        """Recover the 16-byte AES-128 OTP device key for this profile."""
         if self.state.profile == PROFILE_STORE:
             return decode_store_device_key(decode_store_secondary(self.state.secondary))
         if len(self.state.secondary) == 384:
@@ -109,9 +118,11 @@ class DeviceProfile:
         )
 
     def machine_id_header(self) -> str:
+        """Return the base64-encoded ``profile_data`` machine identifier header."""
         return base64.b64encode(self.state.profile_data).decode('ascii')
 
     def otp_header(self, seconds: float | None = None) -> str:
+        """Generate a time-based base64 OTP header for ``seconds`` (default current time)."""
         import time
         now = time.time() if seconds is None else seconds
         if self.state.profile == PROFILE_STORE:
@@ -127,6 +138,7 @@ class DeviceProfile:
         return encode_otp_header(payload, grandslam=grandslam, platform=platform)
 
     def to_dict(self) -> dict:
+        """Serialize the device profile and embedded state body to a dictionary."""
         return {
             'android_id': self.android_id,
             'device_id': self.device_id,
@@ -141,6 +153,7 @@ class DeviceProfile:
 
     @classmethod
     def from_dict(cls, data: dict) -> 'DeviceProfile':
+        """Deserialize a ``DeviceProfile`` from a dictionary."""
         return cls(
             android_id=data['android_id'],
             guid=data['guid'],
@@ -175,6 +188,7 @@ def _status_ok(response: dict) -> None:
 def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: bytes | None = None,
                     entropy=None, storefront: str = '143441-1,29',
                     start_url: str | None = None, start_headers: dict | None = None) -> DeviceProfile:
+    """Execute the start/finish store provisioning flow and return a ``DeviceProfile``."""
     # http(url, body, headers, method) -> response with status/body/headers
     hardware = hardware or hardware_hash(identity.android_id)
     if entropy is None:

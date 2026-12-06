@@ -1,3 +1,5 @@
+"""Store provisioning session state machine, challenge verification, and parameter parsing."""
+
 from __future__ import annotations
 
 import hashlib
@@ -55,6 +57,8 @@ def _response_key(reader: Reader) -> ResponseKeyParameters:
 
 @dataclass(frozen=True)
 class SelectorParameters:
+    """AES-CBC key, IV, and input mask for provisioning selector encryption."""
+
     key: bytes
     iv: bytes
     input_mask: bytes
@@ -62,6 +66,8 @@ class SelectorParameters:
 
 @dataclass(frozen=True)
 class StartParameters:
+    """Decoded provisioning start-request parameters."""
+
     selector: SelectorParameters
     hardware: bytes
     spim: SpimParameters
@@ -72,6 +78,8 @@ class StartParameters:
 
 @dataclass(frozen=True)
 class EndPacketParametersFull:
+    """Decoded provisioning end-packet parameters including authentication key."""
+
     spim: SpimParameters
     response_key: ResponseKeyParameters
     key_derivation_key: bytes
@@ -79,6 +87,7 @@ class EndPacketParametersFull:
 
 
 def parse_start_parameters() -> StartParameters:
+    """Parse ``StartParameters`` from the static provisioning request parameter table."""
     reader = Reader(TABLES['adi/parameters.cpp:request_data'])
     selector = SelectorParameters(key=reader.read(16), iv=reader.read(16), input_mask=reader.read(16))
     hardware = reader.read(272)
@@ -99,6 +108,7 @@ def parse_start_parameters() -> StartParameters:
 
 
 def parse_selector_source() -> tuple:
+    """Return the ``(source_key, source_iv)`` pair from the request parameter table."""
     data = TABLES['adi/parameters.cpp:request_data']
     if len(data) != 1020:
         raise ValueError('request_data must be 1020 bytes')
@@ -106,6 +116,7 @@ def parse_selector_source() -> tuple:
 
 
 def parse_end_parameters() -> EndPacketParametersFull:
+    """Parse ``EndPacketParametersFull`` from the static provisioning end parameter table."""
     reader = Reader(TABLES['adi/parameters.cpp:end_data'])
     spim = SpimParameters(key=reader.read(16), iv=reader.read(16))
     response_key = _response_key(reader)
@@ -123,12 +134,15 @@ def parse_end_parameters() -> EndPacketParametersFull:
 
 @dataclass(frozen=True)
 class ChallengeFields:
+    """Slices extracted from a server SPIM provisioning challenge."""
+
     encrypted_material: bytes
     encrypted_digest_parameter: bytes
     echoed_server_field: bytes
 
 
 def read_challenge_fields(spim: bytes) -> ChallengeFields:
+    """Validate and slice a server SPIM challenge into ``ChallengeFields``."""
     if len(spim) < CHALLENGE_MIN:
         raise ValueError('provisioning challenge is truncated')
 
@@ -145,6 +159,7 @@ def read_challenge_fields(spim: bytes) -> ChallengeFields:
 
 
 def verify_challenge(spim: bytes, authentication_key: bytes) -> bool:
+    """Verify the length, layout markers, and MAC tag of a 347-byte SPIM challenge."""
     if len(spim) != 347:
         return False
 
@@ -165,6 +180,7 @@ def verify_challenge(spim: bytes, authentication_key: bytes) -> bool:
 
 
 def take_selector_entropy(random_bytes: bytes) -> bytes:
+    """Collect the first 32 nonzero bytes from ``random_bytes`` for selector seeding."""
     accepted = bytearray()
     for value in random_bytes:
         if value != 0:
@@ -175,6 +191,7 @@ def take_selector_entropy(random_bytes: bytes) -> bytes:
 
 
 def make_selector_input(random_bytes: bytes, source_key: bytes, source_iv: bytes, input_mask: bytes) -> bytes:
+    """Encrypt and mask 32 nonzero random bytes into a provisioning selector input."""
     parameters = CipherParameters(key=source_key, iv=source_iv, input_mask=bytes(16))
     output = bytearray(encrypt_input(random_bytes, parameters))
     for index in range(len(output)):
@@ -183,6 +200,7 @@ def make_selector_input(random_bytes: bytes, source_key: bytes, source_iv: bytes
 
 
 def hardware_tag(hardware_hash: bytes, parameters: bytes) -> bytes:
+    """Compute the 20-byte encrypted hardware binding tag from ``hardware_hash``."""
     if len(parameters) != 272:
         raise ValueError('hardware parameters must be 272 bytes')
     digest = bytearray(make_provisioning_hardware_digest(hardware_hash, parameters[:256]))
@@ -193,6 +211,7 @@ def hardware_tag(hardware_hash: bytes, parameters: bytes) -> bytes:
 
 def make_start_body(selector_input: bytes, hardware_hash: bytes, entropy: BodyEntropy, dsid: int,
                     seconds: int, parameters: StartParameters, platform: int = 2) -> bytes:
+    """Build the 160-byte provisioning start body with encrypted selector and hardware tag."""
     encrypted = encrypt_input(selector_input, CipherParameters(
         key=parameters.selector.key, iv=parameters.selector.iv, input_mask=parameters.selector.input_mask,
     ))
@@ -201,6 +220,8 @@ def make_start_body(selector_input: bytes, hardware_hash: bytes, entropy: BodyEn
 
 
 class StoreProvisioningSession:
+    """Single store provisioning exchange: SPIM challenge in, CPIM out, PTM finish in."""
+
     def __init__(self, challenge: bytes, selector_random: bytes, hardware_hash: bytes,
                  entropy: BodyEntropy, nonce: bytes, seconds: int) -> None:
         if len(nonce) != 16 or len(hardware_hash) != 20:
@@ -233,9 +254,11 @@ class StoreProvisioningSession:
         self.packet = bytes(packet)
 
     def request(self) -> bytes:
+        """Return the 260-byte provisioning packet to submit in ``finish-provisioning``."""
         return self.packet
 
     def finish(self, ptm: bytes, trust_key: bytes) -> StateBody:
+        """Verify the PTM response and return the resulting store ``StateBody``."""
         end = parse_end_parameters()
         if not verify_end_packet(ptm, end.authentication_key):
             raise ValueError('PTM packet framing or authentication is invalid')

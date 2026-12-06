@@ -1,3 +1,5 @@
+"""SAP X.509 certificate chain container parsing and RSA key parameter extraction."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -8,11 +10,14 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 
 @dataclass(frozen=True)
 class CertificateParameters:
+    """2048-bit RSA modulus and 8-byte serial identifier from a leaf SAP certificate."""
+
     modulus: bytes
     identifier: bytes
 
 
 def split_chain(data: bytes):
+    """Split a version-1 SAP certificate container into DER certificates and trailing bytes."""
     # Container: version=1 | count | (u32 len + DER)* | optional trailing bytes.
     if len(data) < 6 or data[0] != 1:
         raise ValueError('unsupported SAP certificate container')
@@ -34,6 +39,7 @@ def split_chain(data: bytes):
 
 
 def certificate_parameters(data: bytes) -> CertificateParameters:
+    """Validate the leaf RSA-2048 SAP certificate and extract its modulus and identifier."""
     chain, _ = split_chain(data)
     leaf = x509.load_der_x509_certificate(chain[-1])
     public_key = leaf.public_key()

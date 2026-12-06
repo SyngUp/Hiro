@@ -51,6 +51,7 @@ def _wrapped(step: int, offset: int, size: int) -> int:
 
 def prepare_file_key_buffer(hardware_digest: bytes, prefix: bytes,
                             binding_word: int | None = None) -> bytearray:
+    """Initialize the 255-byte file-key preparation buffer with ``hardware_digest`` and ``prefix``."""
     if len(hardware_digest) != 20:
         raise ValueError('hardware digest must be 20 bytes')
     if len(prefix) > 227:
@@ -69,6 +70,7 @@ def prepare_file_key_buffer(hardware_digest: bytes, prefix: bytes,
 
 def prepare_file_key_input(hardware_digest: bytes, prefix: bytes,
                            binding_word: int | None = None) -> bytes:
+    """Return the truncated file-key diffusion input slice for ``hardware_digest`` and ``prefix``."""
     prepared = prepare_file_key_buffer(hardware_digest, prefix, binding_word)
     return bytes(prepared[: 28 + len(prefix)])
 
@@ -76,6 +78,7 @@ def prepare_file_key_input(hardware_digest: bytes, prefix: bytes,
 def assemble_file_key_md5_message(hardware_digest: bytes, prefix: bytes,
                                   reduced: bytes,
                                   binding_word: int | None = None) -> bytes:
+    """Assemble the 255-byte masked MD5 message used to derive the bound file key."""
     message = prepare_file_key_buffer(hardware_digest, prefix, binding_word)
     for index in range(len(message)):
         message[index] ^= FILE_KEY_INPUT_TO_HASH_MASK[index % 16]
@@ -85,6 +88,7 @@ def assemble_file_key_md5_message(hardware_digest: bytes, prefix: bytes,
 
 
 def mix_file_key_state(state: bytearray, steps: int = 1276) -> bytearray:
+    """Run ``steps`` diffusion passes in-place over the 319-byte file-key state."""
     if steps > 4 * STATE_SIZE:
         raise ValueError('file-key diffusion step count exceeds four passes')
     for step in range(steps):
@@ -97,6 +101,7 @@ def mix_file_key_state(state: bytearray, steps: int = 1276) -> bytearray:
 
 
 def diffuse_file_key_input(data: bytes) -> bytearray:
+    """Tile ``data`` into a 319-byte state buffer and diffuse it."""
     if not data:
         raise ValueError('file-key diffusion needs a nonempty input')
     size = len(data)
@@ -105,6 +110,7 @@ def diffuse_file_key_input(data: bytes) -> bytearray:
 
 
 def fold_file_key_bytes(data: bytearray, values) -> None:
+    """XOR-fold ``values`` cyclically into ``data`` in-place."""
     if not data:
         raise ValueError('file-key folding needs a nonempty input')
     size = len(data)
@@ -113,6 +119,7 @@ def fold_file_key_bytes(data: bytearray, values) -> None:
 
 
 def mix_file_key_input(data: bytearray, steps: int = 256) -> None:
+    """Apply ``steps`` rotated XOR feedback passes over ``data`` in-place."""
     size = len(data)
     if not size or size > 0xFFFFFFFF or steps > 256:
         raise ValueError('invalid file-key input size or mixing step count')
@@ -125,6 +132,7 @@ def mix_file_key_input(data: bytearray, steps: int = 256) -> None:
 
 
 def reduce_file_key_state(data: bytearray, state, tables) -> None:
+    """Fold ``tables`` and ``state`` into ``data`` and mix the reduced buffer."""
     fold_file_key_bytes(data, tables[:64])
     fold_file_key_bytes(data, tables[64:])
     fold_file_key_bytes(data, state)
@@ -317,6 +325,7 @@ def mutate_file_key_state(initial, tables) -> tuple[bytearray, list[int], bytear
 
 def derive_file_key_digest(hardware_digest: bytes, prefix: bytes,
                            binding_word: int | None = None) -> bytes:
+    """Derive the 16-byte bound state-file first-stage MD5 digest."""
     prepared = prepare_file_key_input(hardware_digest, prefix, binding_word)
     state, tables, reduced = mutate_file_key_state(
         diffuse_file_key_input(prepared), FILE_KEY_INITIAL_TABLES)

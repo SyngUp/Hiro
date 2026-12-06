@@ -23,6 +23,8 @@ STATE_NAME = "adi.pb"
 
 @dataclass(frozen=True)
 class StoreIdentity:
+    """Parsed ``identity.json`` metadata from an external state directory."""
+
     version: int
     guid: str
     device_id: str
@@ -92,6 +94,7 @@ def load_state_directory(directory, name: str = STATE_NAME, *,
     return identity, state
 
 def profile_from(identity: StoreIdentity, state: StateBody, storefront: str) -> DeviceProfile:
+    """Construct a ``DeviceProfile`` combining ``identity``, ``state``, and ``storefront``."""
     platform_name = identity.platform or (
         "store" if state.profile == STORE_PROFILE else "grandslam")
     return DeviceProfile(android_id="", guid=identity.guid, state=state, storefront=storefront,

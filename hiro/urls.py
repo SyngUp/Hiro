@@ -1,3 +1,5 @@
+"""Store media link parsing and safe output filename/path helpers."""
+
 from __future__ import annotations
 
 import re
@@ -30,6 +32,8 @@ PATH_RE = re.compile(r'^/([a-zA-Z-]{2,10})?/?([a-z-]+)/(?:[^/]+/)?([A-Za-z0-9._-
 
 @dataclass(frozen=True)
 class StoreLink:
+    """Parsed store resource identifier with optional storefront and track id."""
+
     kind: str
     resource_id: str
     storefront: str | None
@@ -37,6 +41,7 @@ class StoreLink:
     track_id: str | None = None
 
     def to_dict(self) -> dict:
+        """Serialize the parsed link fields into a summary dictionary."""
         return {
             'kind': self.kind,
             'id': self.resource_id,
@@ -47,6 +52,7 @@ class StoreLink:
 
 
 def parse_link(url: str) -> StoreLink:
+    """Parse a store media URL into a ``StoreLink``, raising ``LinkError`` if invalid."""
     if not url or not isinstance(url, str):
         raise LinkError('empty link')
     parsed = urlparse(url.strip())

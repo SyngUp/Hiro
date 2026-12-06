@@ -305,14 +305,17 @@ def lease_stop(
 
 
 def playlist_url(document: dict) -> str:
+    """Extract the HLS playlist URL from a ``subPlaybackDispatch`` response document."""
     return dispatch_playlist_url(document)
 
 
 def content_key(document: dict) -> bytes | None:
+    """Extract and decode the inline CKC payload from a dispatch document, if present."""
     return dispatch_ckc(document)
 
 
 def key_bag(document: dict) -> bytes | None:
+    """Extract and base64-decode the subscription key bag from a dispatch document, if present."""
     for source in (document, (document.get('songList') or [{}])[0]):
         for key in ('subKeyBag', 'sub-key-bag', 'subscription-key-bag'):
             value = source.get(key) if isinstance(source, dict) else None

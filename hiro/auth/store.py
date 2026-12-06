@@ -1,3 +1,5 @@
+"""Store URL bag, HTTP cookie jar, session persistence, and signed store client."""
+
 from __future__ import annotations
 
 import json
@@ -17,11 +19,14 @@ PET_CLIENT_APPLICATION = 'com.apple.TestFlight'
 
 
 class StoreError(Exception):
+    """Error raised when a store bag, profile, login, or signed request fails."""
     pass
 
 
 @dataclass
 class Cookie:
+    """Single HTTP cookie entry with domain, path, and optional expiry timestamp."""
+
     name: str
     value: str
     domain: str
@@ -29,6 +34,7 @@ class Cookie:
     expires: float | None = None
 
     def matches(self, host: str, path: str, now: float) -> bool:
+        """Return ``True`` if this cookie is valid at ``now`` for ``host`` and ``path``."""
         if self.expires is not None and self.expires <= now:
             return False
         domain = self.domain.lstrip('.').lower()
@@ -51,10 +57,13 @@ def _dump_store_reply(body: bytes, attempt: str) -> None:
 
 
 class CookieJar:
+    """Minimal in-memory cookie jar supporting Set-Cookie updates and header formatting."""
+
     def __init__(self) -> None:
         self.cookies: list[Cookie] = []
 
     def update_from_headers(self, url: str, headers) -> None:
+        """Parse ``Set-Cookie`` headers from a response for ``url`` into the jar."""
         parsed = urlparse(url)
         host = parsed.hostname or ''
         path = parsed.path or '/'
@@ -84,6 +93,7 @@ class CookieJar:
             self.cookies.append(cookie)
 
     def header_for(self, url: str, now: float | None = None) -> str:
+        """Build the ``Cookie`` request header value matching ``url`` at ``now``."""
         now = time.time() if now is None else now
         parsed = urlparse(url)
         host = parsed.hostname or ''
@@ -93,6 +103,7 @@ class CookieJar:
         return '; '.join(cookie.name + '=' + cookie.value for cookie in matching)
 
     def to_list(self) -> list:
+        """Serialize all cookies in the jar into a list of dictionaries."""
         return [
             {'name': c.name, 'value': c.value, 'domain': c.domain, 'path': c.path, 'expires': c.expires}
             for c in self.cookies
@@ -100,6 +111,7 @@ class CookieJar:
 
     @classmethod
     def from_list(cls, items) -> 'CookieJar':
+        """Restore a ``CookieJar`` from a serialized list of cookie dictionaries."""
         jar = cls()
         for item in items or []:
             jar.cookies.append(Cookie(
@@ -119,6 +131,8 @@ def _parse_cookie_time(value: str) -> float | None:
 
 @dataclass
 class StoreSession:
+    """Authenticated store session carrying device headers, cookies, and account metadata."""
+
     guid: str
     user_agent: str
     machine_id: str
@@ -128,13 +142,16 @@ class StoreSession:
 
     @property
     def dsid(self) -> str:
+        """Return the account directory-services identifier (DSID)."""
         return str(self.account.get('dsPersonId', ''))
 
     @property
     def password_token(self) -> str:
+        """Return the store password token from ``account`` metadata."""
         return str(self.account.get('passwordToken', ''))
 
     def to_dict(self) -> dict:
+        """Serialize the store session into a JSON-compatible dictionary."""
         return {
             'guid': self.guid,
             'user_agent': self.user_agent,
@@ -146,6 +163,7 @@ class StoreSession:
 
     @classmethod
     def from_dict(cls, data: dict) -> 'StoreSession':
+        """Deserialize a ``StoreSession`` from a persisted session dictionary."""
         return cls(
             guid=data['guid'],
             user_agent=data.get('user_agent', DEFAULT_AGENT),
@@ -157,6 +175,7 @@ class StoreSession:
 
 
 def decode_store_body(body: bytes):
+    """Decode a JSON or XML plist store HTTP response body."""
     text = body.lstrip()
     if not text:
         raise StoreError('empty store response')
@@ -168,6 +187,7 @@ def decode_store_body(body: bytes):
 
 
 def storefront_from_bag(bag: dict) -> str:
+    """Format the storefront header string from a store URL bag dictionary."""
     if 'storeFrontId' not in bag:
         return DEFAULT_STOREFRONT
     suffix = bag.get('storefront-header-suffix', '')
@@ -175,6 +195,7 @@ def storefront_from_bag(bag: dict) -> str:
 
 
 def describe_profile_kind(profile) -> str:
+    """Return a human-readable label describing the device profile type."""
     state = getattr(profile, 'state', None)
     if state is None:
         return '未知档案（缺少 state）'
@@ -190,6 +211,7 @@ def describe_profile_kind(profile) -> str:
 
 
 def validate_store_profile(profile) -> None:
+    """Ensure ``profile`` is a store-capable device profile, raising ``StoreError`` otherwise."""
     state = getattr(profile, 'state', None)
     if state is None or getattr(state, 'profile', None) != PROFILE_STORE:
         raise StoreError(
@@ -198,6 +220,8 @@ def validate_store_profile(profile) -> None:
 
 
 class StoreClient:
+    """HTTP store client handling URL bags, login flows, cookies, and SAP request signing."""
+
     def __init__(self, http, *, guid: str | None = None, machine_id_header: str | None = None,
                  otp_header=None, sap=None, clock=None,
                  user_agent: str = DEFAULT_AGENT, protocol: str = 'android_amp',
@@ -232,6 +256,7 @@ class StoreClient:
         self.storefront = DEFAULT_STOREFRONT
 
     def load_bag(self) -> dict:
+        """Fetch and cache the store URL bag dictionary and storefront identifier."""
         if self.bag is not None:
             return self.bag
         response = self.http(self.bag_url, b'', {'User-Agent': self.user_agent}, 'GET')
@@ -247,6 +272,7 @@ class StoreClient:
         return self.bag
 
     def base_headers(self) -> dict:
+        """Build default store request headers including storefront and AMD proofs."""
         return {
             'User-Agent': self.user_agent,
             'Content-Type': 'application/x-apple-plist',
@@ -258,6 +284,7 @@ class StoreClient:
 
     def login(self, email: str, password: str, two_factor=None, *,
               guid: str | None = None, platform: str | None = None) -> StoreSession:
+        """Sign in to the store with account credentials and optional two-factor callback."""
         if not email or not password:
             raise StoreError('store login requires account name and password')
         bag = self.load_bag()
@@ -348,6 +375,7 @@ class StoreClient:
 
     def login_with_pet(self, email: str, dsid: str, pet: str, extra_headers=None,
                        *, guid: str | None = None, platform: str | None = None) -> StoreSession:
+        """Sign in to the store using a GrandSlam password-equivalent token (PET)."""
         if not email or not dsid or not pet:
             raise StoreError('store PET login requires account name, dsid, and password token')
         bag = self.load_bag()
@@ -459,6 +487,7 @@ class StoreClient:
     def request(self, session: StoreSession, url: str, body: bytes = b'', method: str = 'GET',
                 headers: dict | None = None, *, sign_data: bytes | None = None,
                 sign: bool = True):
+        """Send an authenticated store request, optionally signing payload/headers with SAP."""
         if '://' not in url:
             bag = self.load_bag()
             target = bag.get(url)

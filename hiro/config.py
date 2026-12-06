@@ -81,6 +81,7 @@ class HiroConfig:
 
     @property
     def is_empty(self) -> bool:
+        """Return ``True`` when neither global nor per-command settings are present."""
         return not self.global_values and not self.command_values
 
     def values_for(self, command_path: tuple[str, ...] = ()) -> dict[str, Any]:

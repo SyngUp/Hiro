@@ -107,9 +107,11 @@ class GrandSlamProvisioningSession:
         self.packet = assemble_cpim(bytes(nonce), response, fields.echoed_server_field)
 
     def request(self) -> bytes:
+        """Return the assembled CPIM start packet to post to the provisioning endpoint."""
         return self.packet
 
     def finish(self, ptm: bytes, trust_key: bytes) -> StateBody:
+        """Verify the PTM finish packet using ``trust_key`` and return the provisioned ``StateBody``."""
         if len(trust_key) != 16:
             raise ValueError("the trust key must be 16 bytes")
         end = parse_end_parameters()

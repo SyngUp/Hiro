@@ -1,3 +1,5 @@
+"""SAP session lifecycle: initial RSA-OAEP setup request, reply decoding, and signing."""
+
 from __future__ import annotations
 
 import os
@@ -26,12 +28,15 @@ PROFILE_PATTERN = bytes(TABLES['sap/session_blob.hpp:pattern'])
 
 @dataclass(frozen=True)
 class SapEntropy:
+    """Caller-supplied or OS-random entropy buffers for a SAP session handshake."""
+
     initial: bytes
     profile: bytes
     certificate: bytes
 
     @classmethod
     def random(cls) -> 'SapEntropy':
+        """Generate fresh OS-random entropy buffers for SAP initialization."""
         certificate = bytearray(os.urandom(16))
         for index, byte in enumerate(certificate):
             while byte == 0:
@@ -41,17 +46,20 @@ class SapEntropy:
 
 
 def make_profile_info(entropy: bytes) -> bytes:
+    """Slice a 16..32-byte profile info buffer from 33 bytes of entropy."""
     if len(entropy) != 33:
         raise ValueError('expected SAP profile entropy33')
     return entropy[:16 + entropy[32] % 17]
 
 
 def make_profile_certificate() -> bytes:
+    """Build the 256-byte SAP profile certificate blob from the repeating pattern."""
     return bytes(PROFILE_PATTERN[index % len(PROFILE_PATTERN)] for index in range(PROFILE_CERT_LEN))
 
 
 def make_session_blob(certificate: bytes, profile_info: bytes, profile_key: bytes,
                       server_ticket: bytes, device_type: int = 66) -> bytes:
+    """Assemble and pad the SAP session blob carried in subsequent request signatures."""
     if len(certificate) != PROFILE_CERT_LEN:
         raise ValueError('expected a 256-byte profile certificate')
     if not 16 <= len(profile_info) <= 32:
@@ -89,6 +97,8 @@ def make_session_blob(certificate: bytes, profile_info: bytes, profile_key: byte
 
 
 class SapSession:
+    """Stateful SAP handshake and request-signing session."""
+
     def __init__(self, certificate_container: bytes, entropy: SapEntropy | None = None,
                  device_type: int = 66) -> None:
         entropy = entropy or SapEntropy.random()
@@ -114,9 +124,11 @@ class SapSession:
         self.blob = b''
 
     def ready(self) -> bool:
+        """Return ``True`` once ``finish()`` has established the SAP session blob."""
         return bool(self.blob)
 
     def finish(self, reply: bytes) -> None:
+        """Process the 1428-byte SAP setup reply and establish signing keys and blob."""
         if self.ready():
             raise ValueError('SAP session is already completed')
         if len(reply) != REPLY_LEN or reply[0] != 2:
@@ -142,6 +154,7 @@ class SapSession:
         )
 
     def sign(self, body: bytes, nonce: bytes | None = None) -> bytes:
+        """Sign a request ``body`` with the established SAP session key and blob."""
         if not self.ready():
             raise ValueError('SAP session is not established')
         return sign_request(self.mac, nonce or os.urandom(16), self.blob, body)

@@ -1,3 +1,5 @@
+"""SRP-6a (2048-bit, SHA-256) client and test-double server for GrandSlam login."""
+
 from __future__ import annotations
 
 import hashlib
@@ -18,12 +20,14 @@ GENERATOR = 2
 
 
 def encode_number(value: int) -> bytes:
+    """Encode a non-negative integer as big-endian bytes without leading zero padding."""
     if value == 0:
         return b'\x00'
     return value.to_bytes((value.bit_length() + 7) // 8, 'big')
 
 
 def sha256(*parts: bytes) -> bytes:
+    """Compute the SHA-256 digest over concatenated byte ``parts``."""
     digest = hashlib.sha256()
     for part in parts:
         digest.update(part)
@@ -31,6 +35,7 @@ def sha256(*parts: bytes) -> bytes:
 
 
 def password_key(password: str, salt: bytes, iterations: int, hex_password: bool = False) -> bytes:
+    """Derive the 32-byte PBKDF2-HMAC-SHA256 SRP password key."""
     if not password or len(password) > 4096 or not salt or len(salt) > 1024:
         raise ValueError('invalid password derivation input')
     if not 0 < iterations <= 1000000:
@@ -42,6 +47,8 @@ def password_key(password: str, salt: bytes, iterations: int, hex_password: bool
 
 
 class SrpClient:
+    """SRP-6a client ephemeral state and proof computation."""
+
     def __init__(self, secret: bytes | None = None) -> None:
         secret = secret or os.urandom(32)
         if len(secret) > 32:
@@ -53,10 +60,12 @@ class SrpClient:
         self.public = pow(GENERATOR, self.a, GROUP_PRIME)
 
     def public_bytes(self) -> bytes:
+        """Return the big-endian encoded client ephemeral public key ``A``."""
         return encode_number(self.public)
 
     def compute_proof(self, server_public: bytes, salt: bytes, iterations: int, username: str,
                       password: str, protocol: str = 's2k') -> tuple:
+        """Compute ``(M1, M2, session_key)`` from the server SRP challenge."""
         if protocol not in ('s2k', 's2k_fo'):
             raise ValueError('invalid SRP challenge')
         server = int.from_bytes(server_public, 'big')
@@ -89,6 +98,8 @@ class SrpClient:
 
 
 class SrpServer:
+    """In-memory SRP-6a test-double server used to verify client exchanges offline."""
+
     # Test double mirroring the same formulas, used to check the client end to end.
 
     def __init__(self, username: str, password: str, salt: bytes, iterations: int, secret: bytes | None = None) -> None:
@@ -106,9 +117,11 @@ class SrpServer:
         self.public = (self.multiplier * self.verifier + pow(GENERATOR, self.b, GROUP_PRIME)) % GROUP_PRIME
 
     def public_bytes(self) -> bytes:
+        """Return the big-endian encoded server ephemeral public key ``B``."""
         return encode_number(self.public)
 
     def finish(self, client_public: bytes) -> tuple:
+        """Compute ``(M1, M2, session_key)`` given the client public value ``A``."""
         client = int.from_bytes(client_public, 'big')
         scrambling = int.from_bytes(sha256(encode_number(client), encode_number(self.public)), 'big')
         premaster = pow(client * pow(self.verifier, scrambling, GROUP_PRIME) % GROUP_PRIME, self.b, GROUP_PRIME)

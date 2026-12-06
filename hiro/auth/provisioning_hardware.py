@@ -1,3 +1,5 @@
+"""Hardware-hash seed expansion, mixing, and digest derivation for provisioning."""
+
 from __future__ import annotations
 
 import hashlib
@@ -31,6 +33,7 @@ def _mix_state(state: bytearray, distance_forward: bool) -> None:
 
 
 def make_provisioning_hardware_seed(hardware_hash: bytes, parameters: bytes) -> bytes:
+    """Expand a 20-byte ``hardware_hash`` into an intermediate provisioning hardware seed."""
     if len(hardware_hash) != 20 or len(parameters) != 128:
         raise ValueError('expected a 20-byte hardware hash and 128 parameters')
     length_sum = 43
@@ -56,6 +59,7 @@ def make_provisioning_hardware_seed(hardware_hash: bytes, parameters: bytes) -> 
 
 
 def mix_provisioning_hardware_seed(data: bytes, parameters: bytes) -> bytes:
+    """Mix an intermediate hardware seed buffer using the second 128-byte parameter block."""
     if not 80 <= len(data) <= 256 or len(parameters) != 128:
         raise ValueError('expected 80..256 input bytes and 128 parameters')
     size_input = len(data)
@@ -81,6 +85,7 @@ def mix_provisioning_hardware_seed(data: bytes, parameters: bytes) -> bytes:
 
 
 def make_provisioning_hardware_digest(hardware_hash: bytes, parameters: bytes) -> bytes:
+    """Derive the 20-byte provisioning hardware digest from ``hardware_hash`` and 256 parameters."""
     if len(parameters) != 256:
         raise ValueError('expected 256 parameters')
     seed = make_provisioning_hardware_seed(hardware_hash, parameters[:128])

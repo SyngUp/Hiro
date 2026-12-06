@@ -12,18 +12,73 @@ from tests.helpers import REPO
 
 COVERED_MODULES: tuple[str, ...] = (
     "hiro/__init__.py",
-    "hiro/errors.py",
-    "hiro/log.py",
-    "hiro/doctor.py",
-    "hiro/spc.py",
-    "hiro/net.py",
-    "hiro/media.py",
-    "hiro/media_pipeline.py",
-    "hiro/session.py",
+    "hiro/__main__.py",
+    "hiro/auth/__init__.py",
+    "hiro/auth/adi_arithmetic.py",
+    "hiro/auth/adi_core.py",
+    "hiro/auth/adi_device.py",
+    "hiro/auth/adi_mac.py",
+    "hiro/auth/adi_state.py",
+    "hiro/auth/adi_store.py",
+    "hiro/auth/amp_token.py",
+    "hiro/auth/backend.py",
+    "hiro/auth/file_key.py",
+    "hiro/auth/gsa.py",
+    "hiro/auth/gsa_provisioning.py",
+    "hiro/auth/parameters.py",
+    "hiro/auth/profile.py",
+    "hiro/auth/provisioning.py",
+    "hiro/auth/provisioning_adjust.py",
+    "hiro/auth/provisioning_hardware.py",
+    "hiro/auth/provisioning_messages.py",
+    "hiro/auth/provisioning_session.py",
+    "hiro/auth/sap.py",
+    "hiro/auth/sap_certificate.py",
+    "hiro/auth/sap_core.py",
+    "hiro/auth/sap_driver.py",
+    "hiro/auth/sap_initial.py",
+    "hiro/auth/sap_session.py",
+    "hiro/auth/sap_signing.py",
+    "hiro/auth/srp.py",
+    "hiro/auth/state_file.py",
+    "hiro/auth/state_import.py",
+    "hiro/auth/state_probe.py",
+    "hiro/auth/store.py",
+    "hiro/auth/store_tables.py",
+    "hiro/auth/tables_gen.py",
+    "hiro/auth_types.py",
+    "hiro/backends/__init__.py",
+    "hiro/backends/native.py",
+    "hiro/backends/port.py",
+    "hiro/backends/wsl.py",
+    "hiro/chain.py",
+    "hiro/ckc.py",
+    "hiro/classic.py",
+    "hiro/cli.py",
+    "hiro/config.py",
+    "hiro/crypto.py",
     "hiro/device_admin.py",
     "hiro/device_cli.py",
-    "hiro/sbsync.py",
+    "hiro/device_keys.py",
+    "hiro/device_pipeline.py",
+    "hiro/doctor.py",
+    "hiro/errors.py",
+    "hiro/identity.py",
     "hiro/kbsync.py",
+    "hiro/live.py",
+    "hiro/log.py",
+    "hiro/login_flow.py",
+    "hiro/m3u8.py",
+    "hiro/media.py",
+    "hiro/media_pipeline.py",
+    "hiro/net.py",
+    "hiro/runtime.py",
+    "hiro/sbsync.py",
+    "hiro/session.py",
+    "hiro/spc.py",
+    "hiro/subplayback.py",
+    "hiro/tokens.py",
+    "hiro/urls.py",
 )
 
 
@@ -108,6 +163,8 @@ class DocstringAndTypeConfigTests(unittest.TestCase):
 
     def test_covered_modules_have_complete_public_docstrings(self) -> None:
         paths = [REPO / rel for rel in COVERED_MODULES]
+        all_py = sorted((REPO / "hiro").rglob("*.py"))
+        self.assertEqual(sorted(paths), all_py)
         stats = measure_docstring_coverage(paths)
         self.assertEqual(stats.modules_documented, stats.modules_total, stats.missing)
         self.assertEqual(stats.missing, ())
@@ -118,7 +175,7 @@ class DocstringAndTypeConfigTests(unittest.TestCase):
         stats = measure_docstring_coverage(all_py)
         self.assertGreater(stats.modules_total, 0)
         self.assertGreater(stats.public_total, 0)
-        self.assertGreaterEqual(stats.public_coverage_pct, 39.0)
+        self.assertGreaterEqual(stats.public_coverage_pct, 95.0)
 
     def test_pyproject_configures_mypy_and_dev_extra(self) -> None:
         data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))

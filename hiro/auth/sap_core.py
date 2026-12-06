@@ -1,3 +1,5 @@
+"""SAP key-material stream unmasking, block decryption, and field parsing."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,6 +15,8 @@ KEY_MATERIAL_MASK = bytes(TABLES['sap/data/keys.hpp:key_material_mask'])
 
 @dataclass(frozen=True)
 class KeyStreamState:
+    """Four-word internal state for the SAP key-material stream cipher."""
+
     first: int
     second: int
     third: int
@@ -23,6 +27,7 @@ COEFFICIENTS = tuple(TABLES['sap/data/keys.hpp:key_stream_coefficients'])
 
 
 def decode_key_stream_byte(state: KeyStreamState, value: int):
+    """Advance ``KeyStreamState`` by one input byte and return ``(decoded, next_state)``."""
     a, b, c, d = state.first, state.second, state.third, state.fourth
     mixed = (a + value * COEFFICIENTS[0] + COEFFICIENTS[1]) & MASK32
     reduced = (mixed ^ (mixed % 257)) & MASK32
@@ -39,10 +44,12 @@ def decode_key_stream_byte(state: KeyStreamState, value: int):
 
 
 def initial_state() -> KeyStreamState:
+    """Return the initial ``KeyStreamState`` seeded from static SAP constants."""
     return KeyStreamState(*INITIAL_KEY_STREAM)
 
 
 def unmask_key_material(data: bytes) -> bytes:
+    """XOR-unmask a 1248-byte SAP key-material buffer using ``KEY_MATERIAL_MASK``."""
     if len(data) != 1248:
         raise ValueError('expected a 1248-byte SAP key-material block')
     mask = KEY_MATERIAL_MASK
@@ -51,6 +58,8 @@ def unmask_key_material(data: bytes) -> bytes:
 
 @dataclass(frozen=True)
 class KeyMaterialParameters:
+    """AES-CBC key, IV, and input/output whitening masks for SAP key-material blocks."""
+
     key: bytes
     iv: bytes
     input_mask: bytes
@@ -58,6 +67,7 @@ class KeyMaterialParameters:
 
 
 def decode_key_material_blocks(data: bytes, parameters: KeyMaterialParameters) -> bytes:
+    """Decrypt and unmask the 1248-byte staged SAP key-material blocks."""
     if len(data) != 1248:
         raise ValueError('expected a 1248-byte SAP key-material block')
     state = initial_state()
@@ -77,6 +87,7 @@ def decode_key_material_blocks(data: bytes, parameters: KeyMaterialParameters) -
 
 
 def decode_key_material(data: bytes, parameters: KeyMaterialParameters) -> bytes:
+    """Unmask, stream-decode, and block-decrypt a 1248-byte SAP key-material payload."""
     unmasked = unmask_key_material(data)
     state = initial_state()
     staged = bytearray(len(unmasked))
@@ -88,12 +99,15 @@ def decode_key_material(data: bytes, parameters: KeyMaterialParameters) -> bytes
 
 @dataclass(frozen=True)
 class KeyMaterialFields:
+    """Structured 16-byte and 576-byte fields parsed from decoded SAP key material."""
+
     small_fields: tuple
     large_fields: tuple
     final_field: bytes
 
 
 def parse_key_material_fields(material: bytes, position_mask: bytes) -> KeyMaterialFields:
+    """Unmask and parse the length-prefixed fields from 1248 bytes of key material."""
     if len(material) != 1248:
         raise ValueError('expected a 1248-byte SAP key-material block')
     offset = 0

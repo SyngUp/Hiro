@@ -1,3 +1,5 @@
+"""Live store/AMP catalog, token exchange, FairPlay CKC, and segment download helpers."""
+
 from __future__ import annotations
 
 import base64
@@ -75,6 +77,8 @@ STOREFRONT_COUNTRY_CODES: dict[str, str] = {
 
 @dataclass(frozen=True)
 class CatalogTrack:
+    """Normalized catalog metadata for a single track or music video."""
+
     adam_id: str
     title: str = ''
     track_number: int | None = None
@@ -99,6 +103,7 @@ class CatalogTrack:
 
     @property
     def year(self) -> str:
+        """Return the four-digit release year parsed from ``release_date``, or ``""``."""
         raw = (self.release_date or '').strip()
         if len(raw) >= 4 and raw[:4].isdigit():
             return raw[:4]
@@ -111,6 +116,7 @@ class CatalogTrack:
         artwork_mime: str = '',
         lyrics: str = '',
     ) -> TrackMetadata:
+        """Convert this catalog entry into a ``TrackMetadata`` tag payload."""
         return TrackMetadata(
             title=self.title,
             artist=self.artist,
@@ -130,6 +136,7 @@ class CatalogTrack:
         )
 
     def to_dict(self) -> dict:
+        """Serialize core track fields into a JSON-friendly summary dictionary."""
         data = {
             'adam_id': self.adam_id,
             'title': self.title,
@@ -170,6 +177,8 @@ class CatalogTrack:
 
 @dataclass(frozen=True)
 class CatalogCollection:
+    """Resolved collection (album, playlist, or single track) with ordered tracks."""
+
     kind: str
     resource_id: str
     storefront: str
@@ -178,6 +187,7 @@ class CatalogCollection:
     source: str
 
     def to_dict(self) -> dict:
+        """Serialize collection metadata and track count into a summary dictionary."""
         return {
             'kind': self.kind,
             'id': self.resource_id,
@@ -190,6 +200,8 @@ class CatalogCollection:
 
 @dataclass
 class KeyMaterial:
+    """Unwrapped FairPlay content key, IV, key URI, and raw CKC response bytes."""
+
     key: bytes
     iv: bytes
     key_uri: str
@@ -210,6 +222,8 @@ SF_API_TOKEN_BASE_URL = 'https://sf-api-token-service.itunes.apple.com/apiToken'
 
 @dataclass(frozen=True)
 class AmpTokens:
+    """Pair of AMP API developer token and media-user token with optional expiry metadata."""
+
     api_token: str
     media_user_token: str
     api_token_expires_at: float | None = None
@@ -332,6 +346,7 @@ def _resolve_bag(store_client, bag: dict | None) -> dict | None:
 
 
 def decode_amp_reply(response) -> dict:
+    """Parse an AMP token endpoint reply as JSON or XML plist, raising ``FpsError`` on failure."""
     # The live endpoint answers JSON on success and a plist on refusal.
     try:
         document = _json(response.body)
@@ -346,6 +361,7 @@ def decode_amp_reply(response) -> dict:
 
 
 def media_token(document: dict) -> str:
+    """Extract the issued token string from a decoded AMP token response dictionary."""
     value = document.get('token')
     if isinstance(value, str) and value:
         return value
@@ -369,6 +385,7 @@ def exchange_api_token(
     version: int = 1,
     bag: dict | None = None,
 ) -> str:
+    """Request a signed AMP developer ``apiToken`` via ``store_client``."""
     resolved_bag = _resolve_bag(store_client, bag)
     base_url = (
         resolved_bag.get('sf-api-token-service-url')
@@ -410,6 +427,7 @@ def exchange_media_user_token(
     bundle_version: str = BUNDLE_VERSION,
     bag: dict | None = None,
 ) -> str:
+    """Exchange a developer ``assertion`` for a ``media-user-token`` via ``store_client``."""
     resolved_bag = _resolve_bag(store_client, bag)
     url = (
         resolved_bag.get('createMusicToken')
@@ -447,6 +465,7 @@ def acquire_amp_tokens(
     bundle_id: str = BUNDLE_ID,
     bundle_version: str = BUNDLE_VERSION,
 ) -> AmpTokens:
+    """Acquire both the AMP developer API token and media-user token in sequence."""
     import time as _time
     bag = _resolve_bag(store_client, None)
     if getattr(store_client, 'sap', None) is None and callable(open_sap):
@@ -468,6 +487,7 @@ def acquire_amp_tokens(
 
 
 def request_media_user_token(store_client, session, developer_token: str, seconds: float) -> str:
+    """Request a ``media-user-token`` using default bundle constants and ``developer_token``."""
     return exchange_media_user_token(
         store_client, session, developer_token, seconds,
         bundle_id=BUNDLE_ID, bundle_version=BUNDLE_VERSION,
@@ -475,10 +495,12 @@ def request_media_user_token(store_client, session, developer_token: str, second
 
 
 def request_api_token(store_client, session, *, version: int = 1) -> str:
+    """Request an AMP developer API token using the default client identifier."""
     return exchange_api_token(store_client, session, client_id=CLIENT_ID, version=version)
 
 
 def request_developer_token(store_client, session, http) -> str:
+    """Obtain a developer token via signed ``apiToken`` exchange, falling back to web scraping."""
     # Prefer the signed apiToken service; fall back to the public web player bundle.
     try:
         return request_api_token(store_client, session)
@@ -486,6 +508,7 @@ def request_developer_token(store_client, session, http) -> str:
         return scrape_developer_token(http)
 def request_master_playlist(http, developer_token: str, media_user_token: str, adam_id: str,
                             user_agent: str) -> str:
+    """Request the HLS master playlist URL for ``adam_id`` from the playback endpoint."""
     body = json.dumps({'salableAdamId': str(adam_id)}).encode()
     headers = {
         'Authorization': 'Bearer ' + developer_token,
@@ -513,6 +536,7 @@ def request_master_playlist(http, developer_token: str, media_user_token: str, a
 
 def select_variant(http, master_url: str, quality: str, headers: dict | None = None,
                    alac_max: int = 192000):
+    """Fetch ``master_url`` and select the variant matching ``quality`` and ``alac_max``."""
     quality = validate_quality(quality)
     response = http(master_url, b'', dict(headers or {}), 'GET')
     if response.status != 200:
@@ -575,11 +599,13 @@ def fetch_media_playlist_with_info(http, variant_url: str, headers: dict | None 
 
 
 def fetch_media_playlist(http, variant_url: str, headers: dict | None = None):
+    """Fetch and parse the media playlist at ``variant_url``."""
     media, _ = fetch_media_playlist_with_info(http, variant_url, headers=headers)
     return media
 
 
 def fetch_fps_certificate(http, headers: dict | None = None) -> bytes:
+    """Download the FairPlay Streaming certificate DER bytes, raising ``FpsError`` on failure."""
     response = http(FPS_CERT_URL, b'', dict(headers or {}), 'GET')
     if response.status != 200:
         raise FpsError('fps certificate HTTP %d' % response.status)
@@ -592,6 +618,7 @@ def request_ckc(store_client, session, key_uri: str, adam_id: str, cert_der: byt
                 *, config: str | None = None, spck: bytes | None = None, seed: int | None = None,
                 now: int | None = None, ckc: bytes | str | None = None,
                 materials: spc_mod.SpcMaterials | None = None) -> KeyMaterial:
+    """Acquire and unwrap the FairPlay content key for ``key_uri`` and ``adam_id``."""
     # External CKC bypass: when ckc is already supplied (e.g. from subPlaybackDispatch),
     # skip the /fps round trip and unwrap directly with the provided or derived SPC materials.
     if ckc is not None:
@@ -633,6 +660,7 @@ DISPATCH_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/wa/subPlaybackDispatch'
 def build_dispatch_body(guid: str, adam_id: str, *, kbsync: bytes = b'', sbsync: str = '',
                         price: str = '0', pricing_parameters: str = 'SUBS',
                         product_type: str = 'S') -> bytes:
+    """Build the XML plist request body for ``subPlaybackDispatch``."""
     # The Android client sends a plist here; the JSON form of the same call is
     # answered with an AMD refusal, so the plist shape is the supported one.
     document: dict[str, str | bytes] = {
@@ -652,6 +680,7 @@ def build_dispatch_body(guid: str, adam_id: str, *, kbsync: bytes = b'', sbsync:
 def request_sub_playback_dispatch(store_client, session, adam_id: str, *, kbsync: bytes = b'',
                                   sbsync: str = '', guid: str | None = None,
                                   require_items: bool = True) -> dict:
+    """Send a ``subPlaybackDispatch`` request and return the parsed response dictionary."""
     body = build_dispatch_body(guid or session.guid, adam_id, kbsync=kbsync, sbsync=sbsync)
     headers = {'Content-Type': 'application/x-apple-plist', 'Accept': '*/*'}
     response = store_client.request(session, DISPATCH_URL, body, 'POST', headers)
@@ -755,6 +784,7 @@ def dispatch_classic_assets(document: dict):
 
 
 def dispatch_playlist_url(document: dict) -> str:
+    """Extract the HLS playlist or asset URL from a ``subPlaybackDispatch`` dictionary."""
     item = (document.get('songList') or [{}])[0]
     for key in ('mp-hls-playlist-url', 'hls-playlist-url'):
         value = item.get(key)
@@ -767,6 +797,7 @@ def dispatch_playlist_url(document: dict) -> str:
 
 
 def dispatch_ckc(document: dict) -> bytes | None:
+    """Decode the inline CKC payload from a ``subPlaybackDispatch`` dictionary, if present."""
     item = (document.get('songList') or [{}])[0]
     encoded = item.get('ckc')
     if isinstance(encoded, str) and encoded:
@@ -785,6 +816,7 @@ def download_and_decrypt(http, media, key: bytes, iv: bytes, base_url: str, out_
                          headers: dict | None = None, *, keys_by_uri: dict | None = None,
                          overwrite: bool = False, metadata: TrackMetadata | None = None,
                          faststart: bool = False) -> Path:
+    """Stream, decrypt, and write HLS segments to ``out_path`` with optional tagging and faststart."""
     # Segments stream straight into the output file so a long lossless track never
     # holds the whole ciphertext and plaintext in memory at once.
     init_bytes = b''

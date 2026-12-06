@@ -858,6 +858,7 @@ def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser:
+    """Build the top-level ``hiro`` CLI argument parser, optionally seeded with ``config``."""
     parser = argparse.ArgumentParser(
         prog="hiro",
         description="Pure Python key acquisition and sample decryption toolkit.",
@@ -1238,6 +1239,7 @@ def _classic_decrypt(args) -> int:
     return 0
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments, dispatch the selected subcommand, and return a process exit code."""
     try:
         config_path = extract_config_flag(argv)
         config = load_config(config_path)

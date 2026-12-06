@@ -26,6 +26,7 @@ MAC_ROUND_CONSTANTS = tuple(TABLES['adi/data/mac_hash_data.hpp:round_constants']
 
 
 def mac_secondary_parameters(data: bytes = MAC_SECONDARY) -> SecondaryCipherParameters:
+    """Parse the 80-byte macOS secondary cipher parameter block."""
     if len(data) != 80:
         raise ValueError('expected the 80-byte mac secondary cipher block')
     return SecondaryCipherParameters(
@@ -37,6 +38,7 @@ def mac_secondary_parameters(data: bytes = MAC_SECONDARY) -> SecondaryCipherPara
 
 
 def mix_mac_key_state(state: bytes) -> bytes:
+    """Unmix the 400-byte decoded macOS secondary state before key recovery."""
     if len(state) != 400:
         raise ValueError('expected a 400-byte mac opaque state')
     value = bytearray(byte ^ 0x4D for byte in state)
@@ -57,6 +59,7 @@ def mix_mac_key_state(state: bytes) -> bytes:
 
 
 def decode_mac_final_round_key(mixed_state: bytes) -> bytes:
+    """Extract the 16-byte AES-128 final round key from a mixed 400-byte macOS state."""
     key = bytearray(MAC_KEY_OFFSETS)
     for index in range(16):
         base = index * 4
@@ -68,6 +71,7 @@ def decode_mac_final_round_key(mixed_state: bytes) -> bytes:
 
 
 def decode_mac_device_key(opaque_state: bytes) -> bytes:
+    """Recover the 16-byte AES-128 OTP device key from a 400-byte macOS state."""
     if len(opaque_state) != 400:
         raise ValueError('expected a 400-byte mac opaque state')
     decoded = decode_gsa_secondary(opaque_state, mac_secondary_parameters())
@@ -117,6 +121,7 @@ def _mac_hash_compress(initial, block: bytes):
 
 
 def mac_hash(message: bytes) -> bytes:
+    """Compute the 32-byte macOS profile custom digest of ``message``."""
     state = MAC_INITIAL_STATE
     complete = len(message) - len(message) % 64
     for offset in range(0, complete, 64):
@@ -135,6 +140,7 @@ def mac_hash(message: bytes) -> bytes:
 
 
 def derive_mac_hash_material(seed: bytes, counter: int):
+    """Derive the three macOS OTP hash inputs from ``seed`` and ``counter``."""
     seed_hash = mac_hash(seed)
     return (
         seed_hash,
@@ -144,4 +150,5 @@ def derive_mac_hash_material(seed: bytes, counter: int):
 
 
 def generate_mac_otp(seed: bytes, counter: int, device_key: bytes) -> bytes:
+    """Compute the 16-byte macOS OTP MAC from ``seed``, ``counter``, and ``device_key``."""
     return compute_otp_mac(derive_mac_hash_material(seed, counter), device_key)

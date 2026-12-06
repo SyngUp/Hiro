@@ -160,11 +160,13 @@ class PortBackend:
 
     # ---- AuthBackend ----
     def availability(self) -> tuple[bool, tuple[str, ...]]:
+        """Return ``(True, ())`` since the pure-Python port backend is always available."""
         return True, ()
 
     def provision(self, state_dir: Path, *, device: str = 'mac',
                   username: str = '', start_url: str | None = None,
                   start_headers: dict | None = None) -> DeviceState:
+        """Provision a store device profile and persist identity/device JSON files."""
         target = Path(state_dir).expanduser()
         target.mkdir(parents=True, exist_ok=True)
         stored = _read_json(target / 'identity.json')
@@ -194,6 +196,7 @@ class PortBackend:
 
     def account_login(self, state_dir: Path, email: str, password: str,
                       two_factor=None, verification=None) -> AccountSession:
+        """Sign in via GrandSlam and persist ``account.json`` in ``state_dir``."""
         profile = self._device(Path(state_dir))
         gsa_headers, _ = self._identity_headers(profile)
         client = GrandSlamClient(self._require_http(), anisette=gsa_headers, clock=self._now)
@@ -326,6 +329,7 @@ def _resolve_store_platform(profile, *, use_pet: bool, platform: str | None) -> 
 
 
 def load_profile(path: Path) -> DeviceProfile:
+    """Load a ``DeviceProfile`` from a JSON state file, raising ``ConfigError`` if missing."""
     data = _read_json(Path(path))
     if data is None:
         raise ConfigError('missing device state: ' + str(path))
@@ -333,6 +337,7 @@ def load_profile(path: Path) -> DeviceProfile:
 
 
 def require_store_profile(path: Path) -> DeviceProfile:
+    """Load and validate that ``path`` holds a store-capable ``DeviceProfile``."""
     profile = load_profile(path)
     validate_store_profile(profile)
     return profile
@@ -341,6 +346,7 @@ def require_store_profile(path: Path) -> DeviceProfile:
 def make_store_client(http, profile, *,
                       sap=None, clock=None, user_agent: str | None = None,
                       protocol: str = 'android_amp', bag_url: str | None = None):
+    """Construct a ``StoreClient`` bound to ``profile`` and optional SAP/clock settings."""
     if profile is None:
         raise ConfigError('store client needs a device profile')
     resolved_bag = bag_url or STORE_BAG_URL
@@ -357,6 +363,7 @@ def make_store_client(http, profile, *,
 
 
 def open_sap(http, client, platform: str = 'android'):
+    """Open an authenticated SAP signing session using the store bag and client headers."""
     bag = client.load_bag()
     headers = {
         key: value for key, value in client.base_headers().items()
@@ -368,6 +375,7 @@ def open_sap(http, client, platform: str = 'android'):
 
 
 def load_store_session(path: Path):
+    """Load a persisted ``StoreSession`` from ``path`` with default agent/storefront fallbacks."""
     data = session_mod.read_run_session_dict(
         path,
         default_agent=DEFAULT_AGENT,

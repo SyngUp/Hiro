@@ -1,3 +1,5 @@
+"""HLS master and media playlist parsing and variant selection helpers."""
+
 from __future__ import annotations
 
 import re
@@ -20,6 +22,8 @@ def _attrs(line: str, tag: str) -> dict:
 
 @dataclass(frozen=True)
 class Variant:
+    """Single stream variant entry parsed from an ``#EXT-X-STREAM-INF`` tag."""
+
     uri: str
     bandwidth: int
     codecs: str
@@ -28,10 +32,12 @@ class Variant:
 
     @property
     def is_alac(self) -> bool:
+        """Return ``True`` if the variant uses the ALAC codec."""
         return 'alac' in self.codecs
 
     @property
     def sample_rate(self) -> int:
+        """Parse the audio sample rate in Hz from ``audio``, or return ``0``."""
         parts = self.audio.split('-')
         for part in reversed(parts):
             if part.isdigit() and int(part) in (44100, 48000, 88200, 96000, 176400, 192000):
@@ -40,6 +46,7 @@ class Variant:
 
     @property
     def bit_depth(self) -> int:
+        """Parse the audio bit depth from ``audio``, or return ``0``."""
         parts = self.audio.split('-')
         for part in reversed(parts):
             if part.isdigit() and int(part) in (16, 24, 32):
@@ -48,21 +55,26 @@ class Variant:
 
     @property
     def is_hi_res(self) -> bool:
+        """Return ``True`` for ALAC variants with sample rate above 48 kHz."""
         return self.is_alac and self.sample_rate > 48000
 
     @property
     def is_atmos(self) -> bool:
+        """Return ``True`` if the variant carries Dolby Atmos (``ec-3``) audio."""
         return 'ec-3' in self.codecs and 'atmos' in self.audio.lower()
 
     @property
     def is_ac3(self) -> bool:
+        """Return ``True`` if the variant uses the AC-3 codec."""
         return 'ac-3' in self.codecs
 
     @property
     def is_aac(self) -> bool:
+        """Return ``True`` if the variant uses an AAC (``mp4a``) codec."""
         return 'mp4a' in self.codecs
 
     def describe(self) -> str:
+        """Return a human-readable summary string for this stream variant."""
         bits = [self.audio or self.codecs, str(self.bandwidth)]
         if self.resolution:
             bits.append(self.resolution)
@@ -71,6 +83,8 @@ class Variant:
 
 @dataclass(frozen=True)
 class KeyInfo:
+    """Encryption key metadata parsed from an ``#EXT-X-KEY`` tag."""
+
     method: str
     uri: str
     iv: str = ''
@@ -78,11 +92,14 @@ class KeyInfo:
 
     @property
     def is_skd(self) -> bool:
+        """Return ``True`` when the key URI uses the ``skd://`` scheme."""
         return self.uri.lower().startswith('skd://')
 
 
 @dataclass(frozen=True)
 class MediaPlaylist:
+    """Parsed HLS media playlist containing segments, init map, and key descriptors."""
+
     segments: tuple
     key: KeyInfo | None
     map_uri: str = ''
@@ -90,6 +107,7 @@ class MediaPlaylist:
     parts: tuple = ()
 
     def key_for(self, index: int) -> KeyInfo | None:
+        """Return the ``KeyInfo`` active for segment ``index``, or ``None`` if clear."""
         # A playlist may switch keys between segments, so the key is a per-segment
         # property; the flat field only reports the last one seen.
         if index < len(self.parts):
@@ -99,9 +117,12 @@ class MediaPlaylist:
 
 @dataclass(frozen=True)
 class MasterPlaylist:
+    """Parsed HLS master playlist holding available stream variants."""
+
     variants: tuple = field(default_factory=tuple)
 
     def by_quality(self, quality: str, *, alac_max: int = 192000, atmos_max: int = 16) -> Variant | None:
+        """Select the best matching ``Variant`` for ``quality`` within ceiling limits."""
         if quality not in QUALITIES:
             raise PlaylistError('unknown quality', quality=quality)
         if quality == 'auto':
@@ -134,10 +155,12 @@ class MasterPlaylist:
 
 
 def is_master(text: str) -> bool:
+    """Return ``True`` if ``text`` appears to be an HLS master playlist."""
     return '#EXT-X-STREAM-INF' in text
 
 
 def parse_master(text: str, base_url: str = '') -> MasterPlaylist:
+    """Parse an HLS master playlist into a ``MasterPlaylist`` of ``Variant`` entries."""
     variants = []
     pending = None
     for raw in text.splitlines():
@@ -167,6 +190,8 @@ def parse_master(text: str, base_url: str = '') -> MasterPlaylist:
 
 @dataclass(frozen=True)
 class MediaPart:
+    """Single media segment reference with optional byte range and active ``KeyInfo``."""
+
     uri: str
     key: 'KeyInfo | None' = None
     offset: int = -1
@@ -174,10 +199,12 @@ class MediaPart:
 
     @property
     def ranged(self) -> bool:
+        """Return ``True`` if this media part carries an explicit byte range."""
         return self.offset >= 0 and self.length > 0
 
 
 def parse_range(value: str):
+    """Parse an ``EXT-X-BYTERANGE`` string into ``(offset, length)`` or ``None``."""
     # EXT-X-BYTERANGE is '<length>[@<offset>]'; the offset is relative to the
     # previous sub-range of the same URI when it is omitted.
     if not value:
@@ -191,6 +218,7 @@ def parse_range(value: str):
 
 
 def parse_media(text: str) -> MediaPlaylist:
+    """Parse an HLS media playlist into segments, parts, init map, and key info."""
     segments = []
     parts = []
     key = None

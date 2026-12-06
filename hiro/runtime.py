@@ -1,3 +1,5 @@
+"""High-level session runtime orchestrating auth, catalog lookup, and media decryption."""
+
 from __future__ import annotations
 
 import base64
@@ -207,6 +209,8 @@ class _ClockLike(Protocol):
 
 @dataclass
 class Runtime:
+    """Stateful facade for provisioning devices, signing in, and downloading media."""
+
     state_dir: Path
     http: object
     clock: _ClockLike
@@ -220,6 +224,7 @@ class Runtime:
                cafile=None, insecure=False, store_state=None,
                backend: str = 'port', timeout: float = 30.0,
                retries: int = DEFAULT_RETRIES) -> 'Runtime':
+        """Construct a ``Runtime`` bound to ``state_dir`` with default HTTP and clock helpers."""
         path = Path(state_dir).expanduser()
         path.mkdir(parents=True, exist_ok=True)
         if clock is None:
@@ -238,6 +243,7 @@ class Runtime:
 
     # ---- backend ----
     def backend(self):
+        """Return the cached auth backend for ``self.store_state_dir``."""
         if self._backend is None:
             self._backend = get_backend(
                 self.backend_name,
@@ -250,6 +256,7 @@ class Runtime:
         return self._backend
 
     def backend_for(self, store_state):
+        """Return the auth backend configured for ``store_state``, reusing ``backend()`` when unchanged."""
         # A different store state directory needs its own backend instance.
         path = Path(store_state).expanduser() if store_state is not None else self.store_state_dir
         if path is None or path == self.store_state_dir:
@@ -276,11 +283,13 @@ class Runtime:
         return self.state_dir / name
 
     def save_json(self, name: str, data: dict) -> Path:
+        """Serialize ``data`` as indented JSON into ``state_dir / name`` and return the path."""
         target = self._path(name)
         target.write_text(json.dumps(data, indent=2), encoding='utf-8')
         return target
 
     def load_json(self, name: str) -> dict:
+        """Load a JSON state file from ``state_dir``, raising ``ConfigError`` if absent."""
         target = self._path(name)
         if not target.exists():
             raise ConfigError('missing state file: ' + name)
@@ -293,6 +302,7 @@ class Runtime:
 
     # ---- device ----
     def identity(self) -> DeviceIdentity:
+        """Return the ``DeviceIdentity`` from ``identity.json`` or ``store-identity.json``."""
         # Devices provisioned here keep a username; devices imported from a
         # reference state directory keep only the store identity.
         legacy = self._path('identity.json')
@@ -307,6 +317,7 @@ class Runtime:
                               device_id=data.get('device_id', ''), origin='store')
 
     def device(self) -> DeviceProfile | None:
+        """Load ``device.json`` as a ``DeviceProfile``, or return ``None`` if not provisioned."""
         target = self._path('device.json')
         if not target.exists():
             return None
@@ -314,6 +325,7 @@ class Runtime:
 
     def provision_device(self, username: str, start_url: str | None = None,
                          start_headers: dict | None = None) -> DeviceProfile:
+        """Provision a new device profile in ``state_dir`` and return the loaded ``DeviceProfile``."""
         _log.info('device: provisioning new profile (state=%s, backend=%s)', self.state_dir, self.backend_name)
         self.backend().provision(self.state_dir, device='mac', username=username,
                                  start_url=start_url, start_headers=start_headers)
@@ -325,6 +337,7 @@ class Runtime:
 
     def import_device(self, directory, name: str = 'adi.pb', *,
                       storefront: str = '143441-1,29') -> DeviceProfile:
+        """Import an existing device state directory into ``state_dir`` and return its profile."""
         from .device_admin import DEVICE_FILE, detect_directory_layout, import_device_dir
 
         src = Path(directory).expanduser()
@@ -351,6 +364,7 @@ class Runtime:
         return profile
 
     def store_profile(self, store_state=None) -> DeviceProfile | None:
+        """Load the optional store-leg ``DeviceProfile`` from ``store_state`` or ``store_state_dir``."""
         # Second state directory, used by the store leg only.
         store_dir = Path(store_state).expanduser() if store_state is not None else self.store_state_dir
         if store_dir is None:
@@ -399,6 +413,7 @@ class Runtime:
         return call
 
     def store_client(self, profile: DeviceProfile, sap, *, platform: str = 'android'):
+        """Build a ``StoreClient`` for ``profile`` and ``sap`` targeting the requested ``platform``."""
         if platform == 'macos':
             return make_store_client(self._http_callable(), profile, sap=sap,
                                      clock=self.clock.now, user_agent=MACOS_USER_AGENT,
@@ -407,12 +422,14 @@ class Runtime:
                                  clock=self.clock.now, user_agent=self.user_agent)
 
     def open_sap(self, client, platform: str = 'android'):
+        """Open a SAP session for ``client`` on ``platform``."""
         return open_sap_via_port(self._http_callable(), client, platform)
 
     def login(self, email: str, password: str, two_factor=None, verification=None, *,
               store_state=None, use_pet: bool | None = None,
               session_out: Path | str | None = None,
               platform: str | None = None) -> dict:
+        """Sign in to the account and store, persist the run session, and return a summary dict."""
         # Fail fast on a missing or wrong store profile: no network traffic may
         # happen before the store leg is known to be usable.
         if self._backend_requires_store_profile(store_state):
@@ -497,6 +514,7 @@ class Runtime:
                 'session': str(session_file)}
 
     def store_session(self, client=None):
+        """Load the persisted store session from ``state_dir / store.json``."""
         return load_store_session(self._path('store.json'))
 
     # ---- chain ----
@@ -1533,6 +1551,7 @@ class Runtime:
             skip_precheck: bool = False,
             lease: bool = False,
             video_quality: str = 'best') -> dict:
+        """Resolve, download, decrypt, and tag a single track or collection URL."""
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
@@ -1739,6 +1758,7 @@ class Runtime:
                   skip_precheck: bool = False,
                   lease: bool = False,
                   video_quality: str = 'best') -> dict:
+        """Process multiple media URLs sequentially under shared session/lease state and return a summary."""
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)

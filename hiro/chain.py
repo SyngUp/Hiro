@@ -1,3 +1,5 @@
+"""High-level playback source selection, playlist resolution, and FairPlay CKC chain planning."""
+
 from __future__ import annotations
 
 import json
@@ -18,27 +20,41 @@ WEBPLAYBACK_URL = 'https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlay
 
 
 class SessionProvider(Protocol):
+    """Protocol supplying device identity, storefront, and signed auth tokens to the chain."""
     # Everything the chain needs from the logged-in side. Implemented by the
     # auth port; kept as a protocol so the pipeline can be exercised offline.
 
-    def identity(self) -> DeviceIdentity: ...
+    def identity(self) -> DeviceIdentity:
+        """Return the active ``DeviceIdentity``."""
+        ...
 
-    def storefront(self) -> str: ...
+    def storefront(self) -> str:
+        """Return the active storefront identifier."""
+        ...
 
-    def signed_headers(self, body: bytes) -> dict: ...
+    def signed_headers(self, body: bytes) -> dict:
+        """Return signed request headers for ``body``."""
+        ...
 
-    def developer_token(self) -> str: ...
+    def developer_token(self) -> str:
+        """Return the bearer developer token."""
+        ...
 
-    def media_user_token(self) -> str: ...
+    def media_user_token(self) -> str:
+        """Return the ``media-user-token`` header value."""
+        ...
 
 
 @dataclass(frozen=True)
 class PlaybackSource:
+    """Descriptor for a named playback dispatch source and its availability."""
+
     name: str
     available: bool
     missing: tuple = ()
 
     def require(self) -> None:
+        """Raise ``UnsupportedPath`` if this playback source is unavailable."""
         if not self.available:
             raise UnsupportedPath('playback source is not implemented', source=self.name, missing=list(self.missing))
 
@@ -50,12 +66,15 @@ PLAYBACK_SOURCE_ALIASES = {'subplayback-dispatch': 'subplayback'}
 
 
 def resolve_playback_source(source: str) -> PlaybackSource | None:
+    """Resolve a playback source name or alias to its ``PlaybackSource`` descriptor."""
     canonical = PLAYBACK_SOURCE_ALIASES.get(source, source)
     return PLAYBACK_SOURCES.get(canonical)
 
 
 @dataclass
 class ChainResult:
+    """Resolved playlist, variant, content key, and segment summary for a chain run."""
+
     link: StoreLink
     master_url: str
     variant_uri: str
@@ -67,6 +86,7 @@ class ChainResult:
     artifacts: dict = field(default_factory=dict)
 
     def summary(self) -> dict:
+        """Serialize key chain fields and hex-encoded key/IV into a summary dict."""
         return {
             'link': self.link.to_dict(),
             'master_url': self.master_url,
@@ -86,6 +106,7 @@ def resolve_m3u8(
     adam_id: str,
     source: PlaybackSource = ENHANCED_HLS,
 ) -> str:
+    """Resolve the master HLS playlist URL for ``adam_id`` via ``webPlayback``."""
     source.require()
     if source.name != 'enhanced-hls':
         raise UnsupportedPath('only enhancedHLS is implemented', source=source.name)
@@ -122,6 +143,7 @@ def fetch_key(
     cert_der: bytes,
     config: str | None = None,
 ) -> tuple:
+    """Build an SPC, exchange it at ``FPS_URL``, and return ``(artifact, message, key)``."""
     artifact = spc_mod.build_spc(cert_der, key_uri, int(adam_id), config=config)
     payload = {
         'guid': session.identity().guid,
@@ -160,6 +182,7 @@ def plan_chain(
     quality: str = 'alac',
     source: str = 'enhanced-hls',
 ) -> dict:
+    """Validate ``url``, ``quality``, and ``source`` and return a dry-run chain plan."""
     library = resolve_playback_source(source)
     if library is None:
         raise UnsupportedPath('unknown playback source', source=source)

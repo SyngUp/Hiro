@@ -1,3 +1,5 @@
+"""Bound ADI state file envelope, body serialization, encryption, and MAC verification."""
+
 from __future__ import annotations
 
 import hashlib
@@ -14,6 +16,8 @@ TAG_KEY_BASE = bytes(TABLES['adi/data/tables.hpp:state_file_tag_key_base_message
 
 @dataclass(frozen=True)
 class StateParameters:
+    """Cryptographic parameters and record tags for bound ADI state files."""
+
     program_key: bytes
     input_whitening: bytes
     output_whitening: bytes
@@ -23,6 +27,7 @@ class StateParameters:
 
 
 def state_parameters() -> StateParameters:
+    """Decode and return the static ``StateParameters`` descriptor."""
     if len(STATE_DATA) < 92:
         raise ValueError('state parameter blob is truncated')
     offset = 0
@@ -45,6 +50,8 @@ def state_parameters() -> StateParameters:
 
 @dataclass(frozen=True)
 class StateFileView:
+    """Parsed envelope view of a bound ADI state file."""
+
     version: int
     prefix: bytes
     iv: bytes
@@ -53,6 +60,7 @@ class StateFileView:
 
 
 def parse_state_file(data: bytes) -> StateFileView:
+    """Parse a raw bound ADI state file envelope into a ``StateFileView``."""
     minimum = 8 + 16 + 16 + 20
     if len(data) < minimum:
         raise ValueError('truncated ADI state file')
@@ -84,6 +92,7 @@ def _append_record(out: bytearray, tag: int, value: bytes) -> None:
 
 
 def serialize_state_body(state, padding: bytes, parameters: StateParameters | None = None) -> bytes:
+    """Serialize and mask a ``StateBody`` record block with explicit ``padding``."""
     parameters = parameters or state_parameters()
     secondary_size = len(state.secondary)
     store = state.profile == 0xFFFFFFFFFFFFFFFF and secondary_size == 272
@@ -116,6 +125,7 @@ def serialize_state_body(state, padding: bytes, parameters: StateParameters | No
 
 
 def parse_state_body(encoded: bytes, parameters: StateParameters | None = None):
+    """Unmask and parse a serialized ADI state body into a ``StateBody`` instance."""
     from .adi_state import StateBody
     parameters = parameters or state_parameters()
     if len(encoded) < 16 or len(encoded) % 16:
@@ -158,6 +168,7 @@ def parse_state_body(encoded: bytes, parameters: StateParameters | None = None):
                      encrypted_seed=encrypted_seed, extra_data=extra, option=option)
 
 def encode_state_file_body(body: bytes, key: bytes, iv: bytes) -> bytes:
+    """Encrypt a block-aligned state body under ``key`` and ``iv``."""
     if not body or len(body) % 16:
         raise ValueError('state-file body must contain complete AES blocks')
     previous = bytes(iv)
@@ -171,6 +182,7 @@ def encode_state_file_body(body: bytes, key: bytes, iv: bytes) -> bytes:
 
 
 def decode_state_file_body(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
+    """Decrypt a block-aligned state body ciphertext under ``key`` and ``iv``."""
     if not ciphertext or len(ciphertext) % 16:
         raise ValueError('state-file body must contain complete AES blocks')
     previous = bytes(iv)
@@ -185,17 +197,20 @@ def decode_state_file_body(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
 
 
 def compute_state_file_tag(data: bytes, key: bytes) -> bytes:
+    """Compute the 20-byte authentication tag for a state file envelope."""
     digest = hashlib.sha1(data[4:-20]).digest()
     return aes_block_encrypt(key, digest[:16]) + digest[16:20]
 
 
 def verify_state_file_tag(data: bytes, key: bytes) -> bool:
+    """Verify the trailing 20-byte authentication tag of ``data`` against ``key``."""
     view = parse_state_file(data)
     expected = compute_state_file_tag(data, key)
     return all(expected[index] == view.authentication_tag[index] for index in range(20))
 
 
 def derive_state_file_tag_key(digest: bytes) -> bytes:
+    """Derive the 16-byte tag authentication key from a 16-byte first-stage digest."""
     if len(digest) != 16:
         raise ValueError('first-stage digest must be 16 bytes')
     message = bytearray(TAG_KEY_BASE)
@@ -205,6 +220,7 @@ def derive_state_file_tag_key(digest: bytes) -> bytes:
 
 
 def derive_state_file_body_key(digest: bytes, parameters: StateParameters | None = None) -> bytes:
+    """Derive the 16-byte state-body AES key from a 16-byte first-stage digest."""
     parameters = parameters or state_parameters()
     if len(digest) != 16:
         raise ValueError('first-stage digest must be 16 bytes')
@@ -215,6 +231,7 @@ def derive_state_file_body_key(digest: bytes, parameters: StateParameters | None
 
 def encode_bound_state_file(digest: bytes, body: bytes, version: int, prefix: bytes, iv: bytes,
                             parameters: StateParameters | None = None) -> bytes:
+    """Encrypt, frame, and authenticate a complete bound ADI state file."""
     parameters = parameters or state_parameters()
     if version not in (1, 3):
         raise ValueError('unsupported ADI state file version')
@@ -233,6 +250,7 @@ def encode_bound_state_file(digest: bytes, body: bytes, version: int, prefix: by
 
 
 def decode_bound_state_file(digest: bytes, data: bytes, parameters: StateParameters | None = None) -> bytes:
+    """Authenticate and decrypt a bound ADI state file using ``digest``."""
     parameters = parameters or state_parameters()
     view = parse_state_file(data)
     if not verify_state_file_tag(data, derive_state_file_tag_key(digest)):
@@ -242,6 +260,7 @@ def decode_bound_state_file(digest: bytes, data: bytes, parameters: StateParamet
 
 
 def state_file_profile_hash(name: str) -> int | None:
+    """Extract the 32-bit profile hash from an ``adi-<hex>.pb`` filename, or ``None`` for ``adi.pb``."""
     if name == 'adi.pb':
         return None
     if len(name) != 15 or not name.startswith('adi-') or not name.endswith('.pb'):
@@ -250,4 +269,5 @@ def state_file_profile_hash(name: str) -> int | None:
 
 
 def native_state_binding(profile_hash: int) -> int:
+    """Compute the 32-bit native binding identifier for ``profile_hash``."""
     return (profile_hash + 0x6D50370C) & 0xFFFFFFFF

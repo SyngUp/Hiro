@@ -1,3 +1,5 @@
+"""Shared data structures and backend protocol for authentication and sessions."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -16,6 +18,7 @@ class DeviceState:
     profile_kind: str
 
     def to_dict(self) -> dict:
+        """Serialize the provisioned device state into a JSON-compatible dictionary."""
         return {
             'state_dir': str(self.state_dir),
             'guid': self.guid,
@@ -35,6 +38,7 @@ class AccountSession:
     raw: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
+        """Serialize the account session summary without raw transport blobs."""
         return {
             'email': self.email,
             'adsid': self.adsid,
@@ -54,6 +58,7 @@ class StoreSessionInfo:
     raw: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
+        """Serialize store session credentials and headers into a dictionary."""
         return {
             'dsid': self.dsid,
             'passwordToken': self.password_token,
@@ -74,15 +79,19 @@ class SessionProfile:
 
     @property
     def store_id(self) -> str:
+        """Return the uppercase GUID used as the store device identifier."""
         return self.guid.upper()
 
     def machine_id_header(self) -> str:
+        """Return the ``X-...-AMD-M`` header value carried by the session."""
         return self.machine_id
 
     def otp_header(self, _now=None) -> str:
+        """Return an empty OTP header string for reference-session profiles."""
         return ''
 
     def client_environment(self):
+        """Return the ``(user_agent, "", "")`` client environment tuple."""
         return self.user_agent, '', ''
 
 

@@ -1,3 +1,5 @@
+"""Generated state-adjustment transforms for provisioning hardware seed mixing."""
+
 from __future__ import annotations
 
 from .tables_gen import TABLES
@@ -29,6 +31,7 @@ def _rotl(value, count):
     return ((value << count) | (value >> (8 - count))) & 0xFF
 
 def adjust_hardware_seed(state, output, parameters):
+    """Apply the non-linear provisioning seed adjustment step over ``state`` and ``output``."""
     state = bytearray(state)
     initial = bytes(state)
     working = bytearray(_WORKING_BASE_SEED)
@@ -141,6 +144,7 @@ def adjust_hardware_seed(state, output, parameters):
     return initial, state, working, local, fixed, result_state, result_tables, result_input
 
 def adjust_hardware_mixer(state, output, parameters):
+    """Apply the non-linear provisioning mixer adjustment step over ``state`` and ``output``."""
     state = bytearray(state)
     initial = bytes(state)
     working = bytearray(_WORKING_BASE_MIXER)
