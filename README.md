@@ -68,15 +68,24 @@ hiro device verify
 
 ### 3. Sign in to obtain a session
 
-Sign in and write `session.json` into the state directory (using `--platform auto`
-to match the active device profile):
+**Default (direct Android native login, no GSA device profile required):**
 
 ```bash
-hiro login --email you@example.com --platform auto --password-file pw.txt --two-factor file:code.txt
+hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
 ```
 
-If `--password-file` is omitted, `hiro login` prompts securely via terminal input.
-If `--two-factor` is omitted, verification codes are read interactively.
+`hiro login` defaults to direct Android native password login (`--no-pet` is kept as a
+compatibility alias), using the full 111-byte store `guid` and writing `session.json` directly.
+Registered store devices sign in with 0 2FA prompts; new devices prompt for a 6-digit code
+(`-22947`) and retry automatically with `attempt=2`. If `--password-file` or `--two-factor` is
+omitted, Hiro prompts interactively.
+
+**Optional acceleration (GSA + PET):** pass `--use-pet` together with a main GSA device profile
+in `--state` for optional 2FA-reduction acceleration or bulk new-device provisioning workflows:
+
+```bash
+hiro login --use-pet --email you@example.com --platform auto --state state/gsa --store-state state/store_dev --password-file pw.txt
+```
 
 ### 4. Acquire key and decrypt media
 
@@ -100,7 +109,7 @@ hiro run "<media-link>" \
 | Command | Purpose |
 |---|---|
 | `hiro run <url>` | Resolve a media link, acquire keys, and write decrypted media (`--quality`, `-o/--out`, `--state`, `--store-state`, `--session`, `--cert`). |
-| `hiro login` | Sign in and save reusable session files (`--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`). |
+| `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`). |
 | `hiro device <subcmd>` | Manage device directories: `new`, `import`, `list`, `show`, `verify`, `export`, `remove`. |
 | `hiro doctor` | Inspect local capabilities; pass `--net` to probe remote endpoints. |
 | `hiro identity` | Derive device identifiers offline from `--username` or `--android-id`. |

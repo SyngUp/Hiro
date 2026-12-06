@@ -234,7 +234,7 @@ class PortBackendSessionOutputTests(unittest.TestCase):
                 out=out_store,
                 account=account,
                 email="user@example.com",
-                mode="auto",
+                mode="pet",
             )
             self.assertEqual(info.dsid, "999000")
             self.assertEqual(calls[0][0], "pet")
@@ -283,6 +283,77 @@ class PortBackendSessionOutputTests(unittest.TestCase):
             self.assertEqual(raw["dsid"], "444555")
             self.assertEqual(raw["passwordToken"], "ptok-pw")
 
+    def test_store_login_default_direct_and_pet_missing_credentials_raises(self) -> None:
+        from hiro.errors import ConfigError
+
+        account = AccountSession(
+            email="user@example.com",
+            adsid="001-adsid",
+            store_credentials={"dsid": "999000", "pet": "pet-abc", "guid": "112233445566"},
+        )
+        for label, extra in (
+            ("omitted", {}),
+            ("direct", {"mode": "direct"}),
+            ("auto", {"mode": "auto"}),
+            ("password", {"mode": "password"}),
+        ):
+            with self.subTest(mode=label), tempfile.TemporaryDirectory() as tmp:
+                calls: list = []
+                st = Path(tmp) / "st"
+                st.mkdir()
+                backend = PortBackend(
+                    sap_opener=lambda _client, platform: f"sap-{platform}",
+                    client_factory=self._fake_store_client_factory(calls),
+                )
+                backend._store_profile = lambda _dir: SimpleNamespace(store_id="112233445566")  # type: ignore[method-assign]
+                info = backend.store_login(
+                    state_dir=st,
+                    out=st / "session.json",
+                    account=account,
+                    email="user@example.com",
+                    password="pw",
+                    **extra,
+                )
+                self.assertEqual(info.dsid, "444555")
+                self.assertEqual(calls[0][0], "password")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            calls_err: list = []
+            st = Path(tmp) / "st"
+            st.mkdir()
+            backend = PortBackend(
+                sap_opener=lambda _client, platform: f"sap-{platform}",
+                client_factory=self._fake_store_client_factory(calls_err),
+            )
+            backend._store_profile = lambda _dir: SimpleNamespace(store_id="112233445566")  # type: ignore[method-assign]
+            with self.assertRaises(ConfigError) as ctx_none:
+                backend.store_login(
+                    state_dir=st,
+                    out=st / "s1.json",
+                    account=None,
+                    email="user@example.com",
+                    password="pw",
+                    mode="pet",
+                )
+            self.assertIn("PET", str(ctx_none.exception))
+            with self.assertRaises(ConfigError) as ctx_empty:
+                backend.store_login(
+                    state_dir=st,
+                    out=st / "s2.json",
+                    account=AccountSession(email="user@example.com", adsid="001", store_credentials=None),
+                    email="user@example.com",
+                    password="pw",
+                    mode="pet",
+                )
+            self.assertIn("PET", str(ctx_empty.exception))
+            with self.assertRaises(ConfigError):
+                backend.store_login(
+                    state_dir=st,
+                    out=st / "s3.json",
+                    email="user@example.com",
+                    mode="invalid-mode",
+                )
+            self.assertEqual(calls_err, [])
 
 class TwoFactorBranchTests(unittest.TestCase):
     def test_two_factor_state_detects_hsc_409_and_channels(self) -> None:

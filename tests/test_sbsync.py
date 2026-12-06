@@ -87,22 +87,23 @@ class SbsyncGenerationTests(unittest.TestCase):
         self.assertEqual(by_name['in_payload_60'], in60)
         self.assertEqual(by_name['nonce_4b'], nonce4)
         self.assertEqual(by_name['token_48b'], tlv8)
-        self.assertEqual(by_name['field_16b'], sbsync.DEFAULT_TLV9)
-        self.assertEqual(by_name['prov_blob_103'], sbsync.DEFAULT_TLV10)
-        self.assertEqual(by_name['fsi_expiry'], sbsync.DEFAULT_TLV11)
-        self.assertEqual(by_name['const_16b'], sbsync.DEFAULT_TLV12)
-        self.assertEqual(by_name['const_12b'], sbsync.DEFAULT_TLV13)
+        self.assertEqual(by_name['field_16b'], struct.pack('>QQ', 0, timestamp))
+        self.assertEqual(len(by_name['prov_blob_103']), sbsync.PROV_BLOB_DEFAULT_LEN)
+        self.assertEqual(by_name['fsi_expiry'], struct.pack('>Q', timestamp + sbsync.FSI_EXPIRY_WINDOW_SECONDS))
+        self.assertEqual(by_name['const_16b'], sbsync.TLV12_CONST16)
+        self.assertEqual(by_name['const_12b'], sbsync.TLV13_CONST12)
 
-    def test_tampered_mac_or_body_fails_verification(self) -> None:
+    def test_decrypt_detects_tampered_mac_or_body(self) -> None:
         in60 = bytes(range(60))
-        pkt = sbsync.generate_sbsync(dsid=42, sync_type=302, in60=in60, context=bytes(12))
+        mid18 = bytes((i + 1) for i in range(18))
+        pkt = sbsync.generate_sbsync(dsid=42, sync_type=302, in60=in60, machine_id18=mid18, context=bytes(12))
         tampered_mac = bytearray(pkt)
-        tampered_mac[-1] ^= 0xFF
-        self.assertFalse(sbsync.decrypt_sbsync(bytes(tampered_mac), dsid=42)['mac_ok'])
+        tampered_mac[-1] ^= 0x01
+        self.assertFalse(sbsync.decrypt_sbsync(bytes(tampered_mac), dsid=42, machine_id18=mid18)['mac_ok'])
 
         tampered_body = bytearray(pkt)
         tampered_body[680] ^= 0x01
-        self.assertFalse(sbsync.decrypt_sbsync(bytes(tampered_body), dsid=42)['mac_ok'])
+        self.assertFalse(sbsync.decrypt_sbsync(bytes(tampered_body), dsid=42, machine_id18=mid18)['mac_ok'])
 
     def test_build_sbsync_from_device_profile(self) -> None:
         in60 = bytes((i * 13) & 0xFF for i in range(60))
@@ -117,13 +118,92 @@ class SbsyncGenerationTests(unittest.TestCase):
                 extra_data=bytes(8),
             ),
         )
-        pkt = build_sbsync(profile, dsid='987654321', context=bytes(range(12)))
+        pkt = build_sbsync(profile, dsid='987654321', context=bytes(range(12)), timestamp=1796548000)
         self.assertEqual(len(pkt), 708)
         self.assertEqual(pkt[:4], sbsync.HEADER_4B)
-        dec = sbsync.decrypt_sbsync(pkt, dsid=987654321)
+        expected_mid18 = bytes.fromhex('A' * 36)
+        dec = sbsync.decrypt_sbsync(pkt, dsid=987654321, machine_id18=expected_mid18)
         self.assertTrue(dec['header_ok'] and dec['mac_ok'])
         self.assertEqual(len(dec['tlvs']), 14)
         self.assertEqual(dec['tlvs'][6]['val'], in60)
+        self.assertEqual(dec['tlvs'][9]['val'], struct.pack('>QQ', 0, 1796548000))
+        self.assertEqual(dec['tlvs'][11]['val'], struct.pack('>Q', 1796548000 + sbsync.FSI_EXPIRY_WINDOW_SECONDS))
+        # Must not verify with the legacy machine_id18 constant
+        wrong_dec = sbsync.decrypt_sbsync(pkt, dsid=987654321, machine_id18=sbsync.DEFAULT_MACHINE_ID_18B)
+        self.assertFalse(wrong_dec['mac_ok'])
+
+    def test_machine_id18_from_guid_valid_and_invalid(self) -> None:
+        g = '3b28f739c3319708347dde1836c1ab6eb66a.' + '.'.join(['0' * 14] * 5)
+        self.assertEqual(sbsync.machine_id18_from_guid(g), sbsync.DEFAULT_MACHINE_ID_18B)
+        self.assertEqual(sbsync.machine_id18_from_guid('F7407EE7FF7E2C821A55C92D1BB56277D53E'), bytes.fromhex('f7407ee7ff7e2c821a55c92d1bb56277d53e'))
+        for bad in ('', '   ', 'DDAEEE072D09', 'Z' * 36, 'a' * 34):
+            with self.assertRaises(ValueError):
+                sbsync.machine_id18_from_guid(bad)
+
+    def test_different_guids_produce_distinct_machine_id18_and_keys(self) -> None:
+        in60 = bytes((i * 5 + 1) & 0xFF for i in range(60))
+        state = StateBody(profile=PROFILE_STORE, profile_data=in60, secondary=bytes(272), encrypted_seed=bytes(32), extra_data=bytes(8))
+        p1 = DeviceProfile(android_id='1111111111111111', guid='11' * 18 + '.' + '.'.join(['0' * 14] * 5), state=state)
+        p2 = DeviceProfile(android_id='2222222222222222', guid='22' * 18 + '.' + '.'.join(['0' * 14] * 5), state=state)
+        ctx = bytes(range(12))
+        pkt1 = build_sbsync(p1, dsid=123456, context=ctx, timestamp=1796548000)
+        pkt2 = build_sbsync(p2, dsid=123456, context=ctx, timestamp=1796548000)
+        self.assertNotEqual(pkt1, pkt2)
+        self.assertTrue(sbsync.decrypt_sbsync(pkt1, dsid=123456, machine_id18=bytes.fromhex('11' * 18))['mac_ok'])
+        self.assertFalse(sbsync.decrypt_sbsync(pkt1, dsid=123456, machine_id18=bytes.fromhex('22' * 18))['mac_ok'])
+        self.assertTrue(sbsync.decrypt_sbsync(pkt2, dsid=123456, machine_id18=bytes.fromhex('22' * 18))['mac_ok'])
+        self.assertFalse(sbsync.decrypt_sbsync(pkt2, dsid=123456, machine_id18=bytes.fromhex('11' * 18))['mac_ok'])
+
+    def test_dynamic_timestamps_and_random_tlv10(self) -> None:
+        in60 = bytes(range(60))
+        mid18 = bytes.fromhex('ab' * 18)
+        ts1, ts2 = 1796500000, 1796600000
+        p1 = sbsync.generate_sbsync(dsid=777, sync_type=302, in60=in60, machine_id18=mid18, timestamp=ts1)
+        p2 = sbsync.generate_sbsync(dsid=777, sync_type=302, in60=in60, machine_id18=mid18, timestamp=ts2)
+        p303 = sbsync.generate_sbsync(dsid=777, sync_type=303, in60=in60, machine_id18=mid18, timestamp=ts1)
+        d1 = sbsync.decrypt_sbsync(p1, dsid=777, machine_id18=mid18)['tlvs']
+        d2 = sbsync.decrypt_sbsync(p2, dsid=777, machine_id18=mid18)['tlvs']
+        d303 = sbsync.decrypt_sbsync(p303, dsid=777, machine_id18=mid18)['tlvs']
+        self.assertEqual(struct.unpack('>Q', d1[5]['val'])[0], ts1)
+        self.assertEqual(struct.unpack('>Q', d2[5]['val'])[0], ts2)
+        self.assertEqual(d1[9]['val'], struct.pack('>QQ', 0, ts1))
+        self.assertEqual(d2[9]['val'], struct.pack('>QQ', 0, ts2))
+        self.assertEqual(d1[11]['val'], struct.pack('>Q', ts1 + 30 * 86400))
+        self.assertEqual(d2[11]['val'], struct.pack('>Q', ts2 + 30 * 86400))
+        self.assertEqual(d303[11]['val'], struct.pack('>Q', ts1))
+        self.assertEqual(len(d1[10]['val']), 103)
+        self.assertEqual(len(d2[10]['val']), 103)
+        self.assertNotEqual(d1[10]['val'], d2[10]['val'])
+        self.assertNotEqual(d1[10]['val'], sbsync.DEFAULT_TLV10)
+
+    def test_production_apis_forbid_silent_default_fallback(self) -> None:
+        in60 = bytes(60)
+        with self.assertRaises(TypeError):
+            sbsync.generate_sbsync(dsid=1, sync_type=302, in60=in60)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            sbsync.derive_keys(bytes(12))  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            sbsync.decrypt_sbsync(bytes(708))  # type: ignore[call-arg]
+        bad_profile = DeviceProfile(
+            android_id='1111111111111111',
+            guid='DDAEEE072D09',
+            state=StateBody(profile=PROFILE_STORE, profile_data=in60, secondary=bytes(272), encrypted_seed=bytes(32), extra_data=bytes(8)),
+        )
+        with self.assertRaises(ValueError):
+            build_sbsync(bad_profile, dsid=12345)
+
+    def test_historical_12_samples_exact_replay_when_present(self) -> None:
+        tmp_dir = Path(__file__).resolve().parent.parent / 'dev' / 'tmp'
+        if not (tmp_dir / 'S4-io-1-out.bin').exists() or not (tmp_dir / 'S5-new-io.json').exists():
+            self.skipTest('offline historical sbsync samples not present')
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = sbsync.run_selftest(str(tmp_dir))
+        out = buf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertIn('HIST7_SUMMARY: 7/7 EXACT_708B_MATCH', out)
+        self.assertIn('PROBE3_SUMMARY: 3/3 EXACT_708B_MATCH', out)
+        self.assertIn('NEW2_SUMMARY: 2/2 EXACT_708B_MATCH', out)
 
 
 class SubplaybackProductizeTests(unittest.TestCase):

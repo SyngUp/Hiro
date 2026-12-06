@@ -273,17 +273,17 @@ class CliIntegrationTests(unittest.TestCase):
 
             # store profile -> auto selects android with full 111B guid and no macOS pet_headers
             backend._store_profile = lambda _d: SimpleNamespace(platform_name='store', guid='LONG-GUID-111', store_id='SHORT12')  # type: ignore[method-assign]
-            backend.store_login(state_dir=st, out=st / 's1.json', account=account, email='u@example.com')
+            backend.store_login(state_dir=st, out=st / 's1.json', account=account, email='u@example.com', mode='pet')
             self.assertEqual(seen[-1], ('android', 'sap-android', 'LONG-GUID-111', 'android', False))
 
             # mac profile -> auto selects macos with pet_headers
             backend._store_profile = lambda _d: SimpleNamespace(platform_name='mac', guid='MAC12', store_id='MAC12')  # type: ignore[method-assign]
-            backend.store_login(state_dir=st, out=st / 's2.json', account=account, email='u@example.com')
+            backend.store_login(state_dir=st, out=st / 's2.json', account=account, email='u@example.com', mode='pet')
             self.assertEqual(seen[-1], ('macos', 'sap-macos', 'SHORT12', None, True))
 
             # invalid platform raises ConfigError
             with self.assertRaises(ConfigError):
-                backend.store_login(state_dir=st, out=st / 's3.json', account=account, email='u@example.com', platform='ios')
+                backend.store_login(state_dir=st, out=st / 's3.json', account=account, email='u@example.com', mode='pet', platform='ios')
 
 
 if __name__ == '__main__':

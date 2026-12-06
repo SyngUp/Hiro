@@ -43,17 +43,29 @@ HEADER_4B = bytes.fromhex('04020001')
 MAC_KEY_MASK_20B = bytes.fromhex('298b81fbf2218cfdf4dafd4f09990ea5c67a26c1')
 WB3_MASTER_KEY = bytes.fromhex('7a957c7bca06e4622d6ceaaac939c690')
 INNER_IV_16B = bytes.fromhex('26ec5af12f71ab6ad2943eae684dd8c3')
+TLV2_CONST42 = struct.pack('>I', 0x42)
+TLV3_CONST0 = struct.pack('>I', 0x0)
+TLV4_VERSION = bytes.fromhex('01490000')
+TLV12_CONST16 = bytes.fromhex('00000001000000000000000000000000')
+TLV13_CONST12 = bytes.fromhex('000000010000000005000002')
+FSI_EXPIRY_WINDOW_SECONDS = 30 * 86400
+PROV_BLOB_DEFAULT_LEN = 103
 
-# === 本机环境默认参数（来自 tmp/S4-rk42.json 与 tmp/S4-io-regs.json） ===
+# 向后兼容别名（协议固定常量）
+DEFAULT_TLV2_CONST42 = TLV2_CONST42
+DEFAULT_TLV3_CONST0 = TLV3_CONST0
+DEFAULT_TLV4_VERSION = TLV4_VERSION
+DEFAULT_TLV12 = TLV12_CONST16
+DEFAULT_TLV13 = TLV13_CONST12
+
+# === 离线历史样本回归常量（来自 dev/tmp/S4-rk42.json 与 S4-io-regs.json） ===
+# 仅供 run_selftest 与离线样本逐字节复现显式传参使用；产品路径禁止作为默认值隐式回落。
 DEFAULT_MACHINE_ID_18B = bytes.fromhex('3b28f739c3319708347dde1836c1ab6eb66a')
 DEFAULT_DSID = 0x3E843A243
 DEFAULT_IN60 = bytes.fromhex(
     'dd61854cd4fb516f8730127ea7349bc41117d0ff5ef0b1619a99642e3444fddb'
     '9605dad7b298b01a632298e58850b4ea8769dfd0df0e68a010d2cfa3'
 )
-DEFAULT_TLV2_CONST42 = struct.pack('>I', 0x42)
-DEFAULT_TLV3_CONST0 = struct.pack('>I', 0x0)
-DEFAULT_TLV4_VERSION = bytes.fromhex('01490000')
 DEFAULT_TLV9 = bytes.fromhex('0000000000000000000000006b14b636')
 DEFAULT_TLV10 = bytes.fromhex(
     '0000000432d0d3a3d82c81e42e3a3b6ceef70ceae324099486c37d74dcf3e3c8'
@@ -62,8 +74,6 @@ DEFAULT_TLV10 = bytes.fromhex(
     '04e35a66290f46'
 )
 DEFAULT_TLV11 = bytes.fromhex('000000006b3c4334')
-DEFAULT_TLV12 = bytes.fromhex('00000001000000000000000000000000')
-DEFAULT_TLV13 = bytes.fromhex('000000010000000005000002')
 
 # 14 条 16B 对齐 TLV 定义（总计 672B = 42 * 16B）
 # 元组: (name, tag_8b, padded_len, default_val_len)
@@ -85,10 +95,26 @@ TLV_TAGS = [
 ]
 
 
+def machine_id18_from_guid(guid: str) -> bytes:
+    """从设备 111 字符点分 GUID（或 36 hex 首段）派生 18 字节 machine_id18."""
+    if not isinstance(guid, str) or not guid.strip():
+        raise ValueError('guid must be a non-empty string with a 36-hex (18-byte) first segment')
+    first = guid.strip().split('.', 1)[0]
+    if len(first) != 36:
+        raise ValueError(f'guid first segment must be 36 hex chars (18 bytes), got {len(first)}')
+    try:
+        mid18 = bytes.fromhex(first)
+    except ValueError as exc:
+        raise ValueError('guid first segment is not valid hex') from exc
+    if len(mid18) != 18:
+        raise ValueError(f'machine_id18 must be 18 bytes, got {len(mid18)}')
+    return mid18
+
+
 def derive_keys(
     context_12b: bytes,
-    dsid: int = DEFAULT_DSID,
-    machine_id18: bytes = DEFAULT_MACHINE_ID_18B,
+    dsid: int,
+    machine_id18: bytes,
     header_4b: bytes = HEADER_4B,
 ) -> tuple[bytes, bytes, bytes]:
     """派生 H(20B)、mac_key(20B) 与 AES-128 会话密钥 raw_k16(16B)."""
@@ -109,11 +135,11 @@ def build_plaintext_672(
     timestamp: Optional[int] = None,
     nonce4: Optional[bytes] = None,
     tlv8: Optional[bytes] = None,
-    tlv9: bytes = DEFAULT_TLV9,
-    tlv10: bytes = DEFAULT_TLV10,
-    tlv11: bytes = DEFAULT_TLV11,
-    tlv12: bytes = DEFAULT_TLV12,
-    tlv13: bytes = DEFAULT_TLV13,
+    tlv9: Optional[bytes] = None,
+    tlv10: Optional[bytes] = None,
+    tlv11: Optional[bytes] = None,
+    tlv12: bytes = TLV12_CONST16,
+    tlv13: bytes = TLV13_CONST12,
     tlv_pads: Optional[list[bytes]] = None,
 ) -> bytes:
     """装配 14 条 16B 对齐 TLV，输出固定 672B 明文."""
@@ -121,18 +147,25 @@ def build_plaintext_672(
         raise ValueError(f'in60 must be 60 bytes, got {len(in60)}')
     ts = int(time.time()) if timestamp is None else int(timestamp)
     n4 = os.urandom(4) if nonce4 is None else nonce4
-    # TLV #8 经 12 份样本统计验证符合均匀随机分布，默认取 os.urandom(48)；服务端是否校验待线上验证
+    # TLV #8 经 12 份样本统计验证符合均匀随机分布，默认取 os.urandom(48)
     t8 = os.urandom(48) if tlv8 is None else tlv8
+    # TLV #9 高 12B 为 0，低 4B 为建态 Unix 秒时间戳；动态默认取当前 ts
+    t9 = struct.pack('>QQ', 0, ts) if tlv9 is None else tlv9
+    # TLV #10 经 H1 线上对照实证纯随机 103B 已被 subPlaybackDispatch(302) 放行
+    t10 = os.urandom(PROV_BLOB_DEFAULT_LEN) if tlv10 is None else tlv10
+    # TLV #11 经 7 个独立建态样本反推为 t9 + 30 天（sync_type=303 时等于 ts）
+    expiry_ts = ts if int(sync_type) == 303 else ts + FSI_EXPIRY_WINDOW_SECONDS
+    t11 = struct.pack('>Q', expiry_ts) if tlv11 is None else tlv11
     if len(n4) != 4:
         raise ValueError(f'nonce4 must be 4 bytes, got {len(n4)}')
     if len(t8) != 48:
         raise ValueError(f'tlv8 must be 48 bytes, got {len(t8)}')
-    if len(tlv9) != 16:
-        raise ValueError(f'tlv9 must be 16 bytes, got {len(tlv9)}')
-    if not (1 <= len(tlv10) <= 112):
-        raise ValueError(f'tlv10 length must be in 1..112, got {len(tlv10)}')
-    if len(tlv11) != 8:
-        raise ValueError(f'tlv11 must be 8 bytes, got {len(tlv11)}')
+    if len(t9) != 16:
+        raise ValueError(f'tlv9 must be 16 bytes, got {len(t9)}')
+    if not (1 <= len(t10) <= 112):
+        raise ValueError(f'tlv10 length must be in 1..112, got {len(t10)}')
+    if len(t11) != 8:
+        raise ValueError(f'tlv11 must be 8 bytes, got {len(t11)}')
     if len(tlv12) != 16:
         raise ValueError(f'tlv12 must be 16 bytes, got {len(tlv12)}')
     if not (1 <= len(tlv13) <= 16):
@@ -141,16 +174,16 @@ def build_plaintext_672(
     values = [
         struct.pack('>I', sync_type),
         struct.pack('>Q', dsid),
-        DEFAULT_TLV2_CONST42,
-        DEFAULT_TLV3_CONST0,
-        DEFAULT_TLV4_VERSION,
+        TLV2_CONST42,
+        TLV3_CONST0,
+        TLV4_VERSION,
         struct.pack('>Q', ts),
         in60,
         n4,
         t8,
-        tlv9,
-        tlv10,
-        tlv11,
+        t9,
+        t10,
+        t11,
         tlv12,
         tlv13,
     ]
@@ -180,17 +213,17 @@ def generate_sbsync(
     dsid: int,
     sync_type: int,
     in60: bytes,
-    machine_id18: bytes = DEFAULT_MACHINE_ID_18B,
+    machine_id18: bytes,
     context: Optional[bytes] = None,
     tlv8: Optional[bytes] = None,
-    tlv10: bytes = DEFAULT_TLV10,
+    tlv10: Optional[bytes] = None,
     *,
     timestamp: Optional[int] = None,
     nonce4: Optional[bytes] = None,
-    tlv9: bytes = DEFAULT_TLV9,
-    tlv11: bytes = DEFAULT_TLV11,
-    tlv12: bytes = DEFAULT_TLV12,
-    tlv13: bytes = DEFAULT_TLV13,
+    tlv9: Optional[bytes] = None,
+    tlv11: Optional[bytes] = None,
+    tlv12: bytes = TLV12_CONST16,
+    tlv13: bytes = TLV13_CONST12,
     tlv_pads: Optional[list[bytes]] = None,
 ) -> bytes:
     """生成完整 708B sbsync 输出包.
@@ -230,8 +263,12 @@ def parse_plaintext_672(plain_672b: bytes) -> list[dict]:
     out = []
     off = 0
     for idx, (name, exp_tag, exp_plen, exp_vlen) in enumerate(TLV_TAGS):
+        if off + 16 > 672:
+            raise ValueError(f'TLV #{idx} header exceeds 672B plaintext at offset {off}')
         tag = plain_672b[off:off + 8]
         plen, vlen = struct.unpack('>II', plain_672b[off + 8:off + 16])
+        if vlen > plen or off + 16 + plen > 672:
+            raise ValueError(f'TLV #{idx} invalid lengths plen={plen} vlen={vlen} at offset {off}')
         val = plain_672b[off + 16:off + 16 + vlen]
         pad = plain_672b[off + 16 + vlen:off + 16 + plen]
         out.append({
@@ -253,8 +290,8 @@ def parse_plaintext_672(plain_672b: bytes) -> list[dict]:
 
 def decrypt_sbsync(
     pkt_708b: bytes,
-    dsid: int = DEFAULT_DSID,
-    machine_id18: bytes = DEFAULT_MACHINE_ID_18B,
+    dsid: int,
+    machine_id18: bytes,
 ) -> dict:
     """离线校验 MAC 并解密 708B sbsync 包，返回 14 条 TLV 明文结构."""
     if len(pkt_708b) != 708:
@@ -265,11 +302,18 @@ def decrypt_sbsync(
     mac20 = pkt_708b[688:708]
     h20, mac_key, raw_k16 = derive_keys(ctx, dsid=dsid, machine_id18=machine_id18, header_4b=hdr)
     exp_mac = hmac.new(mac_key, pkt_708b[:688], hashlib.sha1).digest()
+    mac_ok = (exp_mac == mac20)
     plain672 = _aes_cbc_decrypt(raw_k16, INNER_IV_16B, ct672)
-    tlvs = parse_plaintext_672(plain672)
+    if mac_ok:
+        tlvs = parse_plaintext_672(plain672)
+    else:
+        try:
+            tlvs = parse_plaintext_672(plain672)
+        except ValueError:
+            tlvs = []
     return {
         'header_ok': (hdr == HEADER_4B),
-        'mac_ok': (exp_mac == mac20),
+        'mac_ok': mac_ok,
         'context': ctx,
         'h20': h20,
         'mac_key': mac_key,
@@ -315,8 +359,9 @@ def run_selftest(tmp_dir: str) -> int:
     regs_path = os.path.join(tmp_dir, 'S4-io-regs.json')
     regs_by_name = {}
     if os.path.exists(regs_path):
-        for item in json.load(open(regs_path, encoding='utf-8')):
-            regs_by_name[f'S4-io-{item["round"]}-out.bin'] = item
+        with open(regs_path, encoding='utf-8') as f:
+            for item in json.load(f):
+                regs_by_name[f'S4-io-{item["round"]}-out.bin'] = item
 
     print('=== [1] 历史 7 份样本精确重放自检 ===')
     hist7_files = [
@@ -331,8 +376,9 @@ def run_selftest(tmp_dir: str) -> int:
     hist_ok = 0
     all_decrypted = {}
     for fn in hist7_files:
-        pkt = open(os.path.join(tmp_dir, fn), 'rb').read()
-        dec = decrypt_sbsync(pkt)
+        with open(os.path.join(tmp_dir, fn), 'rb') as f:
+            pkt = f.read()
+        dec = decrypt_sbsync(pkt, dsid=DEFAULT_DSID, machine_id18=DEFAULT_MACHINE_ID_18B)
         all_decrypted[fn] = dec
         tlvs = dec['tlvs']
         # 输入优先取记录的 regs/json；无单独 regs 记录的样本取其默认常量（sync_type=302, dsid=DEFAULT_DSID, in60=DEFAULT_IN60）
@@ -364,6 +410,8 @@ def run_selftest(tmp_dir: str) -> int:
             tlv10=DEFAULT_TLV10,
             timestamp=ts,
             nonce4=nonce4,
+            tlv9=DEFAULT_TLV9,
+            tlv11=DEFAULT_TLV11,
             tlv_pads=pads,
         )
         exact = (rebuilt == pkt)
@@ -379,20 +427,24 @@ def run_selftest(tmp_dir: str) -> int:
     probe3_files = ['S4-rk42.json', 'S4-blk42.json', 'S5-probe.json']
     probe_ok = 0
     for fn in probe3_files:
-        d = json.load(open(os.path.join(tmp_dir, fn), encoding='utf-8'))
+        with open(os.path.join(tmp_dir, fn), encoding='utf-8') as f:
+            d = json.load(f)
         pkt = bytes.fromhex(d['final_out'])
-        dec = decrypt_sbsync(pkt)
+        dec = decrypt_sbsync(pkt, dsid=DEFAULT_DSID, machine_id18=DEFAULT_MACHINE_ID_18B)
         all_decrypted[fn] = dec
         tlvs = dec['tlvs']
         rebuilt = generate_sbsync(
             dsid=DEFAULT_DSID,
             sync_type=302,
             in60=DEFAULT_IN60,
+            machine_id18=DEFAULT_MACHINE_ID_18B,
             context=pkt[4:16],
             tlv8=tlvs[8]['val'],
             tlv10=DEFAULT_TLV10,
             timestamp=int.from_bytes(tlvs[5]['val'], 'big'),
             nonce4=tlvs[7]['val'],
+            tlv9=DEFAULT_TLV9,
+            tlv11=DEFAULT_TLV11,
             tlv_pads=[t['pad'] for t in tlvs],
         )
         exact = (rebuilt == pkt)
@@ -402,28 +454,33 @@ def run_selftest(tmp_dir: str) -> int:
     print(f'PROBE3_SUMMARY: {probe_ok}/{len(probe3_files)} EXACT_708B_MATCH')
 
     print('\n=== [3] 新样本 new1/new2 对照校验（S5-new-io.json vs S5-new{1,2}-out.bin） ===')
-    new_io = json.load(open(os.path.join(tmp_dir, 'S5-new-io.json'), encoding='utf-8'))
+    with open(os.path.join(tmp_dir, 'S5-new-io.json'), encoding='utf-8') as f:
+        new_io = json.load(f)
     new_replay_ok = 0
     for item, bin_fn in zip(new_io, ['S5-new1-out.bin', 'S5-new2-out.bin']):
-        pkt = open(os.path.join(tmp_dir, bin_fn), 'rb').read()
+        with open(os.path.join(tmp_dir, bin_fn), 'rb') as f:
+            pkt = f.read()
         bin_eq_json = (pkt == bytes.fromhex(item['out_hex']))
-        dec = decrypt_sbsync(pkt, dsid=int(item['dsid']))
+        dec = decrypt_sbsync(pkt, dsid=int(item['dsid']), machine_id18=DEFAULT_MACHINE_ID_18B)
         all_decrypted[bin_fn] = dec
         tlvs = dec['tlvs']
         ts = int.from_bytes(tlvs[5]['val'], 'big')
 
-        # 3a. 直接以 S5-new-io.json 输入 + 默认本机常量调用 generate_sbsync（不预先解密新样本）
+        # 3a. 直接以 S5-new-io.json 输入 + 离线历史常量调用 generate_sbsync（不预先解密新样本）
         direct_pkt = generate_sbsync(
             dsid=int(item['dsid']),
             sync_type=int(item['sync_type']),
             in60=bytes.fromhex(item['in60_hex']),
+            machine_id18=DEFAULT_MACHINE_ID_18B,
             context=pkt[4:16],
             tlv8=None,
             tlv10=DEFAULT_TLV10,
             timestamp=ts,
+            tlv9=DEFAULT_TLV9,
+            tlv11=DEFAULT_TLV11,
         )
         # 列出明文层与默认模板逐 TLV 差异
-        direct_dec = decrypt_sbsync(direct_pkt, dsid=int(item['dsid']))
+        direct_dec = decrypt_sbsync(direct_pkt, dsid=int(item['dsid']), machine_id18=DEFAULT_MACHINE_ID_18B)
         diff_tlvs = []
         for idx in range(14):
             a, b = direct_dec['tlvs'][idx], tlvs[idx]
@@ -435,6 +492,7 @@ def run_selftest(tmp_dir: str) -> int:
             dsid=int(item['dsid']),
             sync_type=int(item['sync_type']),
             in60=tlvs[6]['val'],
+            machine_id18=DEFAULT_MACHINE_ID_18B,
             context=pkt[4:16],
             tlv8=tlvs[8]['val'],
             tlv10=tlvs[10]['val'],
@@ -504,10 +562,11 @@ def run_selftest(tmp_dir: str) -> int:
         f'chi2={st_pad["chi2"]:.2f} (df=255, p={st_pad["p"]:.4f}) bit1={st_pad["bit1"]:.4f}'
     )
 
-    print('\n=== [5] 默认随机参数端到端生成-解密闭环自检 ===')
-    fresh = generate_sbsync(DEFAULT_DSID, 302, DEFAULT_IN60)
-    fresh_dec = decrypt_sbsync(fresh, dsid=DEFAULT_DSID)
+    print('\n=== [5] 动态参数端到端生成-解密闭环自检 ===')
+    fresh = generate_sbsync(DEFAULT_DSID, 302, DEFAULT_IN60, DEFAULT_MACHINE_ID_18B)
+    fresh_dec = decrypt_sbsync(fresh, dsid=DEFAULT_DSID, machine_id18=DEFAULT_MACHINE_ID_18B)
     fresh_tlvs = fresh_dec['tlvs']
+    fresh_ts = int.from_bytes(fresh_tlvs[5]['val'], 'big')
     rt_ok = (
         len(fresh) == 708
         and fresh_dec['header_ok']
@@ -516,7 +575,9 @@ def run_selftest(tmp_dir: str) -> int:
         and int.from_bytes(fresh_tlvs[0]['val'], 'big') == 302
         and int.from_bytes(fresh_tlvs[1]['val'], 'big') == DEFAULT_DSID
         and fresh_tlvs[6]['val'] == DEFAULT_IN60
-        and fresh_tlvs[10]['val'] == DEFAULT_TLV10
+        and fresh_tlvs[9]['val'] == struct.pack('>QQ', 0, fresh_ts)
+        and len(fresh_tlvs[10]['val']) == PROV_BLOB_DEFAULT_LEN
+        and fresh_tlvs[11]['val'] == struct.pack('>Q', fresh_ts + FSI_EXPIRY_WINDOW_SECONDS)
     )
     print(f'[ROUNDTRIP] len={len(fresh)} header_ok={fresh_dec["header_ok"]} mac_ok={fresh_dec["mac_ok"]} 14tlv_roundtrip_ok={rt_ok}')
 

@@ -218,11 +218,26 @@ class PortBackend:
     def store_login(self, *, state_dir: Path, out: Path,
                     account: AccountSession | None = None,
                     email: str = '', password: str = '',
-                    two_factor=None, mode: str = 'auto',
+                    two_factor=None, mode: str = 'direct',
                     platform: str = 'auto') -> StoreSessionInfo:
+        """商店登录：默认密码直连 Android native，PET 仅在 mode='pet' 时显式启用。
+
+        - 'direct'（默认）/'auto'（兼容旧默认，语义等同 'direct'）/'password'（兼容别名）：密码直连。
+        - 'pet'：显式启用 GSA+PET；缺少 GSA 凭据时抛出 ConfigError，绝不静默回落。
+        """
         profile = self._store_profile(Path(state_dir))
         credentials = account.store_credentials if account else None
-        use_pet = mode in ('auto', 'pet') and credentials is not None
+        if mode == 'pet':
+            if credentials is None:
+                raise ConfigError(
+                    '显式 PET 登录（--use-pet）缺少 GSA 凭据（PET）；'
+                    '请确认主设备档案有效并已完成 GSA 登录，或省略 --use-pet 直接使用默认密码直连登录'
+                )
+            use_pet = True
+        elif mode in ('direct', 'auto', 'password'):
+            use_pet = False
+        else:
+            raise ConfigError('unsupported store login mode: ' + repr(mode))
         resolved_platform = _resolve_store_platform(profile, use_pet=use_pet, platform=platform)
         use_macos_pet = use_pet and resolved_platform == 'macos'
         if self.client_factory is not None:
@@ -265,7 +280,16 @@ class PortBackend:
                                                 extra_headers=pet_headers,
                                                 guid=credentials['guid'])
         else:
-            session = client.login(email, password, two_factor)
+            login_guid = (
+                getattr(profile, 'guid', '') or profile.store_id
+                if resolved_platform == 'android'
+                else profile.store_id
+            )
+            try:
+                session = client.login(email, password, two_factor,
+                                       guid=login_guid, platform=resolved_platform)
+            except TypeError:
+                session = client.login(email, password, two_factor)
         data = session.to_dict()
         out_path = Path(out)
         if out_path.name == session_mod.DEFAULT_SESSION_FILENAME:

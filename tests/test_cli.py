@@ -204,6 +204,28 @@ class CliPackagingTests(unittest.TestCase):
         self.assertEqual(proc_ver.returncode, 0, msg=proc_ver.stderr)
         self.assertTrue(proc_ver.stdout.strip().startswith('hiro '))
 
+    def test_two_factor_file_channel_reads_and_deletes_temp_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code_file = Path(tmp) / 'code.txt'
+            code_file.write_text(' 654321\n', encoding='utf-8')
+            err = io.StringIO()
+            reader = cli._two_factor('file:' + str(code_file))
+            with contextlib.redirect_stderr(err):
+                code = reader()
+            self.assertEqual(code, '654321')
+            self.assertFalse(code_file.exists())
+            self.assertIn('2FA', err.getvalue())
+
+    def test_login_help_describes_default_direct_and_optional_pet(self) -> None:
+        parser = cli.build_parser()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            parser.parse_args(['login', '--help'])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = buf.getvalue()
+        self.assertIn('默认', help_text)
+        self.assertIn('可选：经 GSA PET 免 2FA 加速（需主设备档案）', help_text)
+        self.assertIn('兼容别名', help_text)
 
 if __name__ == '__main__':
     unittest.main()

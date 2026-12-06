@@ -22,7 +22,7 @@ from .backends.port import (
     require_store_profile,
 )
 from .auth_types import SessionProfile
-from .errors import ConfigError, PlaylistError
+from .errors import ConfigError, PlaylistError, service_error_hint
 from .identity import DeviceIdentity, identity_from_username
 from .live import (
     download_and_decrypt,
@@ -262,14 +262,30 @@ class Runtime:
         if self._backend_requires_store_profile(store_state):
             self._require_store_profile(store_state=store_state)
         backend = self.backend_for(store_state)
+        # 默认密码直连 Android native（use_pet 为 None 或 False）；
+        # 仅在显式 use_pet=True（--use-pet）时启用 GSA + PET，缺少主设备档案或 PET 凭据时明确报错而非静默回落。
+        enable_pet = use_pet is True
+        requires_profile = self._backend_requires_store_profile(store_state)
         account = None
-        if use_pet is not False:
+        if enable_pet:
+            if requires_profile and not (self.state_dir / 'device.json').exists():
+                raise ConfigError(
+                    '显式 PET 登录（--use-pet）需要主设备 GSA 档案（未找到 '
+                    + str(self.state_dir / 'device.json')
+                    + '）；请先通过 `hiro device new/import` 准备主设备档案，'
+                    '或省略 --use-pet 直接使用默认密码直连登录'
+                )
             account = backend.account_login(self.state_dir, email, password, two_factor,
                                             verification=verification)
-        credentials = account.store_credentials if account else None
-        mode = 'auto' if credentials else 'password'
-        if use_pet is False:
-            mode = 'password'
+            credentials = account.store_credentials if account else None
+            if requires_profile and credentials is None:
+                raise ConfigError(
+                    '显式 PET 登录（--use-pet）未能从 GSA 获取 store 凭据（PET）；'
+                    '请确认主设备档案与商店设备档案有效，或省略 --use-pet 直接使用默认密码直连登录'
+                )
+            mode = 'pet'
+        else:
+            mode = 'direct'
         store_out = self._path('store.json')
         store_kwargs = {
             'state_dir': self.state_dir,
@@ -371,7 +387,13 @@ class Runtime:
                 cdn_headers['Cookie'] = cookie_hdr
 
             doc = dispatch_document(client, session, store_profile, adam_id)
-            master_url = dispatch_playlist_url(doc)
+            try:
+                master_url = dispatch_playlist_url(doc)
+            except PlaylistError as error:
+                hint = service_error_hint(doc.get('errorCode'), doc.get('failureType'), doc.get('status'))
+                if hint:
+                    raise PlaylistError(f'{error.args[0]} — {hint}', **error.detail) from error
+                raise
             disp_ckc = dispatch_content_key(doc)
             variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
             media = fetch_media_playlist(traced_http, variant_url, headers=cdn_headers)

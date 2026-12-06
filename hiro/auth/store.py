@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from ..crypto import b64encode
+from ..errors import service_error_hint
 from .adi_state import PROFILE_GRANDSLAM, PROFILE_STORE
 
 STORE_BAG_URL = 'https://init.itunes.apple.com/bag.xml?ix=6'
@@ -255,13 +256,21 @@ class StoreClient:
             'X-Apple-AMD': self.otp_header(),
         }
 
-    def login(self, email: str, password: str, two_factor=None) -> StoreSession:
+    def login(self, email: str, password: str, two_factor=None, *,
+              guid: str | None = None, platform: str | None = None) -> StoreSession:
         if not email or not password:
             raise StoreError('store login requires account name and password')
         bag = self.load_bag()
         url = bag.get('authenticateAccount')
         if not isinstance(url, str) or not url.startswith('https://'):
             raise StoreError('bag has no usable authenticateAccount URL')
+        is_android = (platform == 'android') or (platform is None and self.protocol == 'android_amp')
+        if guid is not None:
+            effective_guid = guid
+        elif is_android and getattr(self.profile, 'guid', ''):
+            effective_guid = self.profile.guid
+        else:
+            effective_guid = self.guid
         jar = CookieJar()
         code = ''
         retried = False
@@ -275,7 +284,7 @@ class StoreClient:
                 'rmp': '0',
                 'createSession': 'true',
                 'why': 'signIn',
-                'guid': self.guid,
+                'guid': effective_guid,
             }
             body = plistlib.dumps(payload, fmt=plistlib.FMT_XML)
             headers = self.base_headers()
@@ -308,28 +317,33 @@ class StoreClient:
                 if not storefront:
                     storefront = _header(_response_headers(response), 'x-apple-store-front') or self.storefront
                 return StoreSession(
-                    guid=self.guid,
+                    guid=effective_guid,
                     user_agent=self.user_agent,
                     machine_id=self.machine_id_header,
                     storefront=storefront,
                     cookies=jar,
                     account=result,
                 )
-            failure = str(result.get('failureType', ''))
-            error_code = str(result.get('errorCode', ''))
-            needs_code = error_code == '-22947' or (
-                not failure and result.get('customerMessage') == 'MZFinance.BadLogin.Configurator_message'
-            )
-            if needs_code:
-                if code or two_factor is None:
-                    raise StoreError('store login requires a fresh verification code')
+            failure = str(result.get('failureType') if result.get('failureType') is not None else '')
+            if _is_native_2fa_challenge(result):
+                if code:
+                    hint = service_error_hint('-22947')
+                    raise StoreError(
+                        'store login verification code rejected (attempt=2, errorCode=-22947)'
+                        + (f' — {hint}' if hint else '')
+                    )
+                if two_factor is None:
+                    hint = service_error_hint('-22947')
+                    raise StoreError(
+                        'store login requires a fresh verification code (errorCode=-22947)'
+                        + (f' — {hint}' if hint else '')
+                    )
                 code = _clean_code(two_factor())
                 continue
             if failure == '-5000' and not retried and not code:
                 retried = True
                 continue
-            raise StoreError('store authentication rejected (failure %s, customer %s, action %s)' % (
-                failure or 'unknown', result.get('customerMessage') or '-', action.get('kind') or '-'))
+            raise StoreError(_format_store_rejection(result))
 
     def login_with_pet(self, email: str, dsid: str, pet: str, extra_headers=None,
                        *, guid: str | None = None, platform: str | None = None) -> StoreSession:
@@ -438,10 +452,7 @@ class StoreClient:
                     cookies=jar,
                     account=result,
                 )
-            action = result.get('action') or {}
-            failure = str(result.get('failureType', ''))
-            raise StoreError('store authentication rejected (failure %s, customer %s, action %s)' % (
-                failure or 'unknown', result.get('customerMessage') or '-', action.get('kind') or '-'))
+            raise StoreError(_format_store_rejection(result))
 
     def request(self, session: StoreSession, url: str, body: bytes = b'', method: str = 'GET',
                 headers: dict | None = None):
@@ -484,6 +495,33 @@ def _header(headers, name: str) -> str:
         if key.lower() == name.lower():
             return value
     return ''
+
+
+def _is_native_2fa_challenge(result: dict) -> bool:
+    error_code = str(result.get('errorCode') if result.get('errorCode') is not None else '')
+    failure = str(result.get('failureType') if result.get('failureType') is not None else '')
+    if error_code == '-22947':
+        return True
+    if not failure and result.get('customerMessage') == 'MZFinance.BadLogin.Configurator_message':
+        return True
+    return False
+
+
+def _format_store_rejection(result: dict, *, prefix: str = 'store authentication rejected') -> str:
+    action = result.get('action') or {}
+    failure = str(result.get('failureType') if result.get('failureType') is not None else '')
+    error_code = str(result.get('errorCode') if result.get('errorCode') is not None else '')
+    status = result.get('status')
+    parts = [f"failure {failure or 'unknown'}"]
+    if error_code:
+        parts.append(f'errorCode {error_code}')
+    parts.append(f"customer {result.get('customerMessage') or '-'}")
+    parts.append(f"action {action.get('kind') or '-'}")
+    message = f"{prefix} ({', '.join(parts)})"
+    hint = service_error_hint(error_code, failure, status)
+    if hint:
+        message += ' — ' + hint
+    return message
 
 
 def _clean_code(value: str) -> str:

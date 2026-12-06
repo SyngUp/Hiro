@@ -59,3 +59,31 @@ class MediaError(HiroError):
 class UnsupportedPath(HiroError):
     # A deliberately unimplemented branch. Never a silent fallback.
     stage = 'unsupported'
+
+
+SERVICE_ERROR_HINTS: dict[str, tuple[str, str]] = {
+    '-22947': (
+        '需要双重认证（2FA）验证码',
+        '请在受信设备上查看 6 位验证码，通过 --two-factor file:<path> 或交互式输入提供；若已登记设备意外触发，请确认使用了完整 111B guid 的 store 档案。',
+    ),
+    '-29004': (
+        '设备状态无效',
+        '请检查 --store-state 目录下的 store 设备档案是否有效（可运行 hiro device verify），必要时重新置备或导入有效档案。',
+    ),
+    '3058': (
+        '账号已授权设备槽位已满',
+        '请在账号设备管理中移除不再使用的旧设备释放槽位，或改用已登记的 store 设备档案重试。',
+    ),
+}
+
+
+def service_error_hint(*codes: object) -> str:
+    """Return a user-facing diagnosis and recovery guidance for known service error codes."""
+    for raw in codes:
+        if raw is None or isinstance(raw, bool):
+            continue
+        key = str(raw).strip()
+        if key in SERVICE_ERROR_HINTS:
+            summary, guidance = SERVICE_ERROR_HINTS[key]
+            return f'[{key}] {summary}：{guidance}'
+    return ''

@@ -76,12 +76,16 @@ def _read_secret(path: str | None, prompt: str) -> str:
 
 def _two_factor(channel: str | None):
     if not channel:
-        return lambda: input('verification code: ').strip()
+        def prompt() -> str:
+            print('需要 6 位双重认证（2FA）验证码（请在受信设备上查看）：', file=sys.stderr)
+            return input('verification code: ').strip()
+        return prompt
     if channel.startswith('file:'):
         import time
         target = Path(channel[5:])
 
         def read() -> str:
+            print(f'等待 6 位 2FA 验证码文件：{target}', file=sys.stderr)
             for _ in range(200):
                 if target.exists():
                     code = target.read_text(encoding='utf-8').strip()
@@ -227,7 +231,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_device_commands(sub, default_state=DEFAULT_STATE)
 
-    login = sub.add_parser("login", help="Sign in to the account and store.")
+    login = sub.add_parser(
+        "login",
+        help="默认密码直连 Android native 商店登录（可选 --use-pet 经 GSA PET 加速）。",
+        description="默认直接通过密码直连 Android native 商店登录（无需主设备 GSA 档案）；仅在显式指定 --use-pet 时启用 GSA + PET。",
+    )
     login.add_argument("--email", required=True, help="Account email address.")
     login.add_argument("--password-file", help="Path to a file containing the account password.")
     login.add_argument("--two-factor", help="2FA code source (file:<path> or cmd:<command>).")
@@ -260,14 +268,14 @@ def build_parser() -> argparse.ArgumentParser:
         dest="use_pet",
         action="store_const",
         const=True,
-        help="Enable PET authentication before store login.",
+        help="可选：经 GSA PET 免 2FA 加速（需主设备档案）。",
     )
     pet.add_argument(
         "--no-pet",
         dest="use_pet",
         action="store_const",
         const=False,
-        help="Skip PET authentication and log in to the store directly.",
+        help="兼容别名（已为默认行为）：密码直连 Android native 商店登录。",
     )
     login.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     login.add_argument("--cacert", help="Custom CA certificate bundle path.")

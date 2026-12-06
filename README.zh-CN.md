@@ -64,15 +64,22 @@ hiro device verify
 
 ### 3. 登录并生成会话
 
-登录账号并在状态目录写出可复用的 `session.json`（`--platform auto` 将按当前
-设备档案自动匹配平台域）：
+**默认路径（密码直连 Android native，无需主设备 GSA 档案）：**
 
 ```bash
-hiro login --email you@example.com --platform auto --password-file pw.txt --two-factor file:code.txt
+hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
 ```
 
-省略 `--password-file` 时将通过终端安全提示输入密码；省略 `--two-factor` 时
-改为交互式输入验证码。
+`hiro login` 默认采用密码直连 Android native（`--no-pet` 保留为兼容别名），使用完整 111B
+`guid` 直接签发 Android 域 `session.json`。已登记的商店设备可 0 次 2FA 直出会话；
+新设备收到 `-22947` 挑战后会自动提示输入 6 位验证码并以 `attempt=2` 完成验证。
+省略 `--password-file` 时通过终端安全提示输入密码；省略 `--two-factor` 时改为交互式输码。
+
+**可选加速（GSA + PET，需主设备档案，适用于免 2FA 加速或新设备批量场景）：**
+
+```bash
+hiro login --use-pet --email you@example.com --platform auto --state state/gsa --store-state state/store_dev --password-file pw.txt
+```
 
 ### 4. 获取密钥并解密输出
 
@@ -96,7 +103,7 @@ hiro run "<media-link>" \
 | 命令 | 用途 |
 |---|---|
 | `hiro run <url>` | 解析媒体链接、获取密钥并输出解密媒体（`--quality`、`-o/--out`、`--state`、`--store-state`、`--session`、`--cert`）。 |
-| `hiro login` | 登录账号并保存可复用会话文件（`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`）。 |
+| `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`）。 |
 | `hiro device <subcmd>` | 管理设备目录：`new`、`import`、`list`、`show`、`verify`、`export`、`remove`。 |
 | `hiro doctor` | 检查本地能力就绪状态；传入 `--net` 时探测远端连通性。 |
 | `hiro identity` | 根据 `--username` 或 `--android-id` 离线派生设备标识。 |

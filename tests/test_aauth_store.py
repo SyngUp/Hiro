@@ -342,3 +342,172 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(headers['X-DSID'], '1234567')
         self.assertIn('X-Apple-Store-Front', headers)
         self.assertNotIn('X-Apple-Client-Application', headers)
+
+    def test_login_android_uses_full_111b_profile_guid_by_default_and_override(self) -> None:
+        from hiro.auth.adi_state import PROFILE_STORE, StateBody
+        from hiro.auth.profile import DeviceProfile
+        from hiro.identity import build_identity
+
+        identity = build_identity('4b83c5e60a33f2d6')
+        self.assertEqual(len(identity.guid), 111)
+        profile = DeviceProfile(
+            android_id=identity.android_id,
+            guid=identity.guid,
+            state=StateBody(
+                profile=PROFILE_STORE,
+                profile_data=bytes(60),
+                secondary=bytes(272),
+                encrypted_seed=bytes(32),
+                extra_data=bytes(8),
+            ),
+        )
+        server = FakeStore()
+        client = StoreClient(server, profile=profile, sap=FakeSap(), clock=lambda: 1700000000.0)
+        # Constructor preserves 12B store_id contract on self.guid
+        self.assertEqual(client.guid, profile.store_id)
+        self.assertEqual(len(client.guid), 12)
+
+        session = client.login('user@example.com', 'hunter2')
+        payload = plistlib.loads(server.requests[1][1])
+        self.assertEqual(payload['guid'], identity.guid)
+        self.assertEqual(len(payload['guid']), 111)
+        self.assertEqual(session.guid, identity.guid)
+
+        # Explicit guid override takes precedence
+        server2 = FakeStore()
+        client2 = StoreClient(server2, profile=profile, sap=FakeSap(), clock=lambda: 1700000000.0)
+        session2 = client2.login('user@example.com', 'hunter2', guid='custom-guid-override')
+        payload2 = plistlib.loads(server2.requests[1][1])
+        self.assertEqual(payload2['guid'], 'custom-guid-override')
+        self.assertEqual(session2.guid, 'custom-guid-override')
+
+        # macOS platform falls back to 12B self.guid when guid is not overridden
+        server3 = FakeStore()
+        client3 = StoreClient(server3, profile=profile, sap=FakeSap(), clock=lambda: 1700000000.0)
+        session3 = client3.login('user@example.com', 'hunter2', platform='macos')
+        payload3 = plistlib.loads(server3.requests[1][1])
+        self.assertEqual(payload3['guid'], profile.store_id)
+        self.assertEqual(session3.guid, profile.store_id)
+
+    def test_login_native_2fa_challenge_failure_5000_error_22947_attempt2(self) -> None:
+        from hiro.identity import build_identity
+
+        long_guid = build_identity('4b83c5e60a33f2d6').guid
+        otp_ticks = [0]
+
+        class Native2FAStore(FakeStore):
+            def __call__(self, url, body, headers, method):
+                if 'bag.xml' in url:
+                    return super().__call__(url, body, headers, method)
+                self.requests.append((url, body, dict(headers), method))
+                payload = plistlib.loads(body)
+                if payload.get('attempt') == '1':
+                    return FakeResponse(
+                        200,
+                        plistlib.dumps({
+                            'pings': [],
+                            'failureType': '-5000',
+                            'errorCode': '-22947',
+                            'customerMessage': 'Check the account information you entered and try again.',
+                            'm-allowed': False,
+                            'cancel-purchase-batch': True,
+                        }),
+                    )
+                self.codes.append(payload['password'][-6:])
+                return FakeResponse(
+                    200,
+                    plistlib.dumps({
+                        'status': -128,
+                        'm-allowed': True,
+                        'action': {'kind': 'SetUserAndReset'},
+                        'dsPersonId': '987654321',
+                        'passwordToken': 'native-2fa-pt',
+                    }),
+                    [('x-set-apple-store-front', '143462-1,31')],
+                )
+
+        def next_otp():
+            otp_ticks[0] += 1
+            return f'otp-{otp_ticks[0]}'
+
+        sap = FakeSap()
+        server = Native2FAStore()
+        client = StoreClient(
+            server,
+            guid='SHORT12GUID0',
+            machine_id_header='machine-80b',
+            otp_header=next_otp,
+            sap=sap,
+            clock=lambda: 1700000000.0,
+        )
+        prompted = []
+        session = client.login(
+            'user@example.com',
+            'hunter2',
+            two_factor=lambda: (prompted.append(True) or ' 654 321 '),
+            guid=long_guid,
+            platform='android',
+        )
+        self.assertEqual(len(prompted), 1)
+        self.assertEqual(server.codes, ['654321'])
+        self.assertEqual(len(server.requests), 3)  # bag + attempt 1 + attempt 2
+        p1 = plistlib.loads(server.requests[1][1])
+        p2 = plistlib.loads(server.requests[2][1])
+        h1 = server.requests[1][2]
+        h2 = server.requests[2][2]
+        self.assertEqual(p1['attempt'], '1')
+        self.assertEqual(p1['password'], 'hunter2')
+        self.assertEqual(p1['guid'], long_guid)
+        self.assertEqual(p2['attempt'], '2')
+        self.assertEqual(p2['password'], 'hunter2654321')
+        self.assertEqual(p2['guid'], long_guid)
+        self.assertEqual(p2['why'], 'signIn')
+        self.assertEqual(p2['createSession'], 'true')
+        self.assertEqual(p2['rmp'], '0')
+        self.assertNotIn('credentialSource', p2)
+        self.assertNotIn('X-DSID', h2)
+        self.assertNotEqual(h1['X-Apple-AMD'], h2['X-Apple-AMD'])
+        self.assertEqual(len(sap.bodies), 2)
+        self.assertEqual(session.guid, long_guid)
+        self.assertEqual(session.dsid, '987654321')
+        self.assertEqual(session.password_token, 'native-2fa-pt')
+        self.assertEqual(session.storefront, '143462-1,31')
+
+    def test_login_native_2fa_errors_and_service_error_hints(self) -> None:
+        class AlwaysCodeStore(FakeStore):
+            def __call__(self, url, body, headers, method):
+                if 'bag.xml' in url:
+                    return super().__call__(url, body, headers, method)
+                self.requests.append((url, body, dict(headers), method))
+                return FakeResponse(
+                    200,
+                    plistlib.dumps({'failureType': '-5000', 'errorCode': '-22947', 'm-allowed': False}),
+                )
+
+        # Missing two_factor callback yields friendly -22947 guidance
+        s1 = AlwaysCodeStore()
+        with self.assertRaises(StoreError) as ctx_missing:
+            make_client(s1).login('user@example.com', 'hunter2', two_factor=None)
+        self.assertIn('-22947', str(ctx_missing.exception))
+        self.assertIn('--two-factor', str(ctx_missing.exception))
+
+        # Rejected code on attempt=2 fails cleanly without looping
+        s2 = AlwaysCodeStore()
+        with self.assertRaises(StoreError) as ctx_bad:
+            make_client(s2).login('user@example.com', 'hunter2', two_factor=lambda: '111222')
+        self.assertEqual(len(s2.requests), 3)  # bag + attempt 1 + attempt 2
+        self.assertIn('attempt=2', str(ctx_bad.exception))
+        self.assertIn('-22947', str(ctx_bad.exception))
+
+        # Friendly hints for -29004 (invalid device state) and 3058 (device slots full)
+        for code, expected in (('-29004', '设备状态无效'), ('3058', '槽位已满')):
+            class CodeRejectStore(FakeStore):
+                def __call__(self, url, body, headers, method, _code=code):
+                    if 'bag.xml' in url:
+                        return super().__call__(url, body, headers, method)
+                    return FakeResponse(200, plistlib.dumps({'failureType': _code, 'errorCode': _code}))
+
+            with self.assertRaises(StoreError) as ctx_hint:
+                make_client(CodeRejectStore()).login('user@example.com', 'hunter2')
+            self.assertIn(code, str(ctx_hint.exception))
+            self.assertIn(expected, str(ctx_hint.exception))
