@@ -227,5 +227,34 @@ class CliPackagingTests(unittest.TestCase):
         self.assertIn('可选：经 GSA PET 免 2FA 加速（需主设备档案）', help_text)
         self.assertIn('兼容别名', help_text)
 
+    def test_run_emits_single_line_fps_cert_notice_on_stderr_and_updates_help(self) -> None:
+        for source, expected in (
+            ('fetched', 'fetched and cached at'),
+            ('cache', 'loaded from cache:'),
+            ('explicit', 'loaded from --cert:'),
+        ):
+            with self.subTest(source=source):
+                def fake_run(self, *_args, _source=source, **_kwargs):
+                    return {'done': True, 'fps_cert': {'source': _source, 'path': 'state/fps_cert.der'}}
+
+                out = io.StringIO()
+                err = io.StringIO()
+                with patch.object(Runtime, 'run', fake_run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main(['run', 'https://example.com/song/1'])
+                self.assertEqual(rc, 0)
+                parsed = json.loads(out.getvalue())
+                self.assertEqual(parsed['fps_cert']['source'], source)
+                err_lines = [line for line in err.getvalue().splitlines() if line.strip()]
+                self.assertEqual(len(err_lines), 1)
+                self.assertIn(expected, err_lines[0])
+
+        parser = cli.build_parser()
+        help_buf = io.StringIO()
+        with contextlib.redirect_stdout(help_buf), self.assertRaises(SystemExit) as ctx:
+            parser.parse_args(['run', '--help'])
+        self.assertEqual(ctx.exception.code, 0)
+        normalized = ' '.join(help_buf.getvalue().split()).replace('- ', '-')
+        self.assertIn('auto-fetched cache', normalized)
+
 if __name__ == '__main__':
     unittest.main()

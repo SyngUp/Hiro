@@ -49,8 +49,8 @@ python -m hiro --help
 hiro doctor
 ```
 
-使用完整解密链路时，还需自备证书文件并置于 `state/fps_cert.der`（或通过
-`--cert` 显式传入）。本仓库不随附任何证书或账号凭据。
+`hiro run` 在缺证书时会自动拉取并缓存 FPS 证书包到 `state/fps_cert.der`（或 `<state>/fps_cert.der`），
+无需手工放置；如需使用本地自定义证书，可通过 `--cert <path>` 显式覆盖。本仓库不随附任何证书或账号凭据。
 
 ### 2. 创建或检查设备档案
 
@@ -87,14 +87,14 @@ hiro login --use-pet --email you@example.com --platform auto --state state/gsa -
 hiro run "<media-link>" --quality alac -o out.m4a
 ```
 
-如需显式指定状态目录、会话文件或证书路径：
+首次运行时会自动拉取并缓存 FPS 证书至 `<state>/fps_cert.der`；如需显式指定状态目录、会话文件或覆盖本地证书路径：
 
 ```bash
 hiro run "<media-link>" \
   --quality alac \
   --state state \
   --session state/session.json \
-  --cert state/fps_cert.der \
+  --cert /path/to/custom_fps_cert.der \
   -o out.m4a
 ```
 
@@ -102,7 +102,7 @@ hiro run "<media-link>" \
 
 | 命令 | 用途 |
 |---|---|
-| `hiro run <url>` | 解析媒体链接、获取密钥并输出解密媒体（`--quality`、`-o/--out`、`--state`、`--store-state`、`--session`、`--cert`）。 |
+| `hiro run <url>` | 解析媒体链接、缺证书时自动拉取缓存、获取密钥并输出解密媒体（`--quality`、`-o/--out`、`--state`、`--store-state`、`--session`、`--cert` 覆盖）。 |
 | `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`）。 |
 | `hiro device <subcmd>` | 管理设备目录：`new`、`import`、`list`、`show`、`verify`、`export`、`remove`。 |
 | `hiro doctor` | 检查本地能力就绪状态；传入 `--net` 时探测远端连通性。 |

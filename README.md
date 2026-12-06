@@ -52,8 +52,9 @@ python -m hiro --help
 hiro doctor
 ```
 
-You will also need a certificate bundle placed at `state/fps_cert.der` (or passed
-explicitly via `--cert`). This repository does not ship certificates or credentials.
+`hiro run` automatically fetches and caches the FPS certificate bundle at `state/fps_cert.der`
+(or `<state>/fps_cert.der`) when absent; pass `--cert <path>` to override with a local DER file.
+This repository does not ship certificates or credentials.
 
 ### 2. Create or inspect a device profile
 
@@ -93,14 +94,15 @@ hiro login --use-pet --email you@example.com --platform auto --state state/gsa -
 hiro run "<media-link>" --quality alac -o out.m4a
 ```
 
-To use an explicit session file, device directory, or certificate path:
+The FPS certificate is fetched and cached automatically under `<state>/fps_cert.der` on first run.
+To override the state directory, session file, or certificate path explicitly:
 
 ```bash
 hiro run "<media-link>" \
   --quality alac \
   --state state \
   --session state/session.json \
-  --cert state/fps_cert.der \
+  --cert /path/to/custom_fps_cert.der \
   -o out.m4a
 ```
 
@@ -108,7 +110,7 @@ hiro run "<media-link>" \
 
 | Command | Purpose |
 |---|---|
-| `hiro run <url>` | Resolve a media link, acquire keys, and write decrypted media (`--quality`, `-o/--out`, `--state`, `--store-state`, `--session`, `--cert`). |
+| `hiro run <url>` | Resolve a media link, auto-fetch/cache FPS cert if missing, acquire keys, and write decrypted media (`--quality`, `-o/--out`, `--state`, `--store-state`, `--session`, `--cert` override). |
 | `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`). |
 | `hiro device <subcmd>` | Manage device directories: `new`, `import`, `list`, `show`, `verify`, `export`, `remove`. |
 | `hiro doctor` | Inspect local capabilities; pass `--net` to probe remote endpoints. |

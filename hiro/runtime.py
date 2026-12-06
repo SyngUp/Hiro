@@ -4,7 +4,9 @@ import base64
 import binascii
 import datetime
 import json
+import os
 import plistlib
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -22,10 +24,12 @@ from .backends.port import (
     require_store_profile,
 )
 from .auth_types import SessionProfile
-from .errors import ConfigError, PlaylistError, service_error_hint
+from .errors import ConfigError, FpsError, PlaylistError, service_error_hint
 from .identity import DeviceIdentity, identity_from_username
 from .live import (
+    FPS_CERT_URL,
     download_and_decrypt,
+    fetch_fps_certificate,
     fetch_media_playlist,
     request_ckc,
     request_developer_token,
@@ -375,7 +379,7 @@ class Runtime:
 
         link = parse_link(url)
         adam_id = link.track_id or link.resource_id
-        certificate = _fps_certificate(self, cert_path=cert_path)
+        certificate, cert_info = _resolve_fps_certificate(self, cert_path=cert_path, http=traced_http)
         target = out or 'out.mp4'
         Path(target).parent.mkdir(parents=True, exist_ok=True)
 
@@ -431,6 +435,7 @@ class Runtime:
                 'bytes': path.stat().st_size,
                 'control_requests': control_requests,
                 'media_request_count': media_request_count,
+                'fps_cert': cert_info,
             }
 
         developer_token = request_developer_token(client, session, self.http)
@@ -459,6 +464,7 @@ class Runtime:
             'bytes': path.stat().st_size,
             'control_requests': control_requests,
             'media_request_count': media_request_count,
+            'fps_cert': cert_info,
         }
 
 def _json_safe(value):
@@ -509,8 +515,106 @@ def _normalize_run_source(source: str) -> str:
     raise ConfigError('unknown playback source: ' + str(source))
 
 
-def _fps_certificate(runtime: 'Runtime', cert_path=None) -> bytes:
-    path = Path(cert_path).expanduser() if cert_path is not None else (runtime.state_dir / 'fps_cert.der')
-    if not path.exists():
-        raise ConfigError('place the FPS certificate bundle at ' + str(path))
-    return path.read_bytes()
+def _validate_der_certificate(data: bytes) -> None:
+    if not data:
+        raise ValueError('certificate payload is empty')
+    offset = 0
+    total = len(data)
+    count = 0
+    while offset < total:
+        if offset + 2 > total or data[offset] != 0x30:
+            raise ValueError(f'missing ASN.1 DER SEQUENCE tag (0x30) at offset {offset}')
+        length_byte = data[offset + 1]
+        if length_byte < 0x80:
+            header_len = 2
+            content_len = length_byte
+        elif length_byte == 0x80:
+            raise ValueError(f'indefinite-length BER encoding is not valid DER at offset {offset}')
+        else:
+            num_len_bytes = length_byte & 0x7F
+            if num_len_bytes > 4 or offset + 2 + num_len_bytes > total:
+                raise ValueError(f'truncated DER length header at offset {offset}')
+            content_len = int.from_bytes(data[offset + 2:offset + 2 + num_len_bytes], 'big')
+            header_len = 2 + num_len_bytes
+        if content_len <= 0 or offset + header_len + content_len > total:
+            raise ValueError(
+                f'DER length mismatch at offset {offset} (needs {offset + header_len + content_len} bytes, got {total})'
+            )
+        offset += header_len + content_len
+        count += 1
+    if count == 0:
+        raise ValueError('certificate payload contained no DER structures')
+
+
+def _write_bytes_atomic(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f'.{target.name}.',
+        suffix='.part',
+        dir=str(target.parent),
+    )
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_fps_certificate(
+    runtime: 'Runtime',
+    cert_path=None,
+    *,
+    http=None,
+) -> tuple[bytes, dict]:
+    if cert_path is not None:
+        path = Path(cert_path).expanduser()
+        if not path.exists():
+            raise ConfigError(
+                f'FPS certificate file not found at {path}. '
+                'Pass a valid DER file via --cert <path>, or omit --cert to auto-fetch and cache it.'
+            )
+        return path.read_bytes(), {'source': 'explicit', 'path': str(path)}
+
+    cache_path = runtime.state_dir / 'fps_cert.der'
+    if cache_path.is_file():
+        cached = cache_path.read_bytes()
+        if cached:
+            return cached, {'source': 'cache', 'path': str(cache_path)}
+
+    http_call = http or runtime._http_callable()
+    headers = {'User-Agent': runtime.user_agent} if getattr(runtime, 'user_agent', None) else None
+    # Static CDN responses (e.g. s.mzstatic.com) may carry a cached Date header
+    # that lags real time by hours; never let it skew the auth/OTP clock.
+    clock = getattr(runtime, 'clock', None)
+    saved_offset = getattr(clock, 'offset', None)
+    try:
+        fetched = fetch_fps_certificate(http_call, headers=headers)
+    except Exception as error:
+        raise FpsError(
+            f'failed to auto-fetch FPS certificate from {FPS_CERT_URL}: {error}. '
+            f'Place a valid DER certificate manually at {cache_path} or pass --cert <path>.'
+        ) from error
+    finally:
+        if saved_offset is not None and hasattr(clock, 'offset'):
+            clock.offset = saved_offset
+
+    try:
+        _validate_der_certificate(fetched)
+    except ValueError as error:
+        raise FpsError(
+            f'auto-fetched FPS certificate from {FPS_CERT_URL} is invalid ({error}). '
+            f'Place a valid DER certificate manually at {cache_path} or pass --cert <path>.'
+        ) from error
+
+    _write_bytes_atomic(cache_path, fetched)
+    return fetched, {'source': 'fetched', 'path': str(cache_path)}
+
+
+def _fps_certificate(runtime: 'Runtime', cert_path=None, *, http=None) -> bytes:
+    data, _meta = _resolve_fps_certificate(runtime, cert_path=cert_path, http=http)
+    return data

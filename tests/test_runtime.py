@@ -756,3 +756,152 @@ class RuntimeTests(unittest.TestCase):
                                 store_state=self.store_state)
                 self.assertIn(code, str(ctx.exception))
                 self.assertIn(expected, str(ctx.exception))
+
+    def test_fps_cert_cache_hit_skips_network_fetch(self) -> None:
+        from hiro.live import FPS_CERT_URL
+
+        runtime = self._runtime()
+        out = self.state / 'out-cache.mp4'
+        summary = runtime.run(
+            'https://music.apple.com/us/song/x/1234', 'alac', str(out),
+            spck=SPCK, seed=SEED,
+        )
+        self.assertTrue(out.exists())
+        self.assertEqual(summary['fps_cert'], {'source': 'cache', 'path': str(self.state / 'fps_cert.der')})
+        self.assertFalse(any(req[0] == FPS_CERT_URL for req in runtime.world.requests))
+
+    def test_fps_cert_missing_auto_fetches_and_caches_atomically(self) -> None:
+        from hiro.live import FPS_CERT_URL
+
+        cache_file = self.state / 'fps_cert.der'
+        cache_file.unlink()
+        self.assertFalse(cache_file.exists())
+
+        world = FakeWorld(self.cert_der)
+        cert_fetches = []
+
+        def handler(url, body, headers, method):
+            if url == FPS_CERT_URL:
+                cert_fetches.append((method, url, headers))
+                return FakeResponse(200, self.cert_der + self.cert_der)
+            return world(url, body, headers, method)
+
+        runtime = TestRuntime.create(
+            self.state, http=FakeHttp(handler), clock=lambda: 1700000000.0,
+            user_agent='ua', store_state=self.store_state,
+        )
+        out1 = self.state / 'out-fetch1.mp4'
+        summary1 = runtime.run(
+            'https://music.apple.com/us/song/x/1234', 'alac', str(out1),
+            spck=SPCK, seed=SEED,
+        )
+        self.assertEqual(len(cert_fetches), 1)
+        self.assertEqual(cert_fetches[0][0], 'GET')
+        self.assertTrue(cache_file.is_file())
+        self.assertEqual(cache_file.read_bytes(), self.cert_der + self.cert_der)
+        self.assertEqual(list(self.state.glob('*.part')), [])
+        self.assertEqual(summary1['fps_cert'], {'source': 'fetched', 'path': str(cache_file)})
+        self.assertTrue(
+            any(req.get('path', '').endswith('skdtool_2021_certbundle.bin') for req in summary1['control_requests'])
+        )
+
+        # Second run hits cache and makes no additional certificate request.
+        out2 = self.state / 'out-fetch2.mp4'
+        summary2 = runtime.run(
+            'https://music.apple.com/us/song/x/1234', 'alac', str(out2),
+            spck=SPCK, seed=SEED,
+        )
+        self.assertEqual(len(cert_fetches), 1)
+        self.assertEqual(summary2['fps_cert'], {'source': 'cache', 'path': str(cache_file)})
+
+    def test_fps_cert_auto_fetch_failures_report_manual_guidance(self) -> None:
+        from hiro.errors import FpsError, NetError
+        from hiro.live import FPS_CERT_URL
+        from hiro.runtime import _fps_certificate
+
+        cache_file = self.state / 'fps_cert.der'
+        cases = (
+            ('http-503', lambda u, b, h, m: FakeResponse(503, b'unavailable')),
+            ('empty-body', lambda u, b, h, m: FakeResponse(200, b'')),
+            ('non-der-html', lambda u, b, h, m: FakeResponse(200, b'<html>not a cert</html>')),
+            ('truncated-der', lambda u, b, h, m: FakeResponse(200, b'\x30\x82\x05\x50abc')),
+            ('network-error', lambda u, b, h, m: (_ for _ in ()).throw(NetError('transport failure', url=u))),
+        )
+        for label, handler in cases:
+            with self.subTest(case=label):
+                if cache_file.exists():
+                    cache_file.unlink()
+                runtime = TestRuntime.create(
+                    self.state, http=FakeHttp(handler), clock=lambda: 1700000000.0,
+                    user_agent='ua', store_state=self.store_state,
+                )
+                with self.assertRaises(FpsError) as ctx:
+                    _fps_certificate(runtime)
+                msg = str(ctx.exception)
+                self.assertIn('--cert', msg)
+                self.assertIn(str(cache_file), msg)
+                self.assertIn(FPS_CERT_URL, msg)
+                self.assertFalse(cache_file.exists())
+                self.assertEqual(list(self.state.glob('*.part')), [])
+
+    def test_fps_cert_explicit_path_takes_priority_and_missing_explicit_errors(self) -> None:
+        from hiro.errors import ConfigError
+        from hiro.live import FPS_CERT_URL
+
+        cache_file = self.state / 'fps_cert.der'
+        # Even if cache holds invalid/different bytes, explicit --cert must win.
+        cache_file.write_bytes(b'stale-cache-not-used')
+        explicit = Path(self.folder.name) / 'custom_fps.der'
+        explicit.write_bytes(self.cert_der)
+
+        world = FakeWorld(self.cert_der)
+
+        def handler(url, body, headers, method):
+            if url == FPS_CERT_URL:
+                raise AssertionError('explicit --cert must not trigger network fetch')
+            return world(url, body, headers, method)
+
+        runtime = TestRuntime.create(
+            self.state, http=FakeHttp(handler), clock=lambda: 1700000000.0,
+            user_agent='ua', store_state=self.store_state,
+        )
+        out = self.state / 'out-explicit.mp4'
+        summary = runtime.run(
+            'https://music.apple.com/us/song/x/1234', 'alac', str(out),
+            spck=SPCK, seed=SEED, cert_path=explicit,
+        )
+        self.assertEqual(summary['fps_cert'], {'source': 'explicit', 'path': str(explicit)})
+        self.assertEqual(cache_file.read_bytes(), b'stale-cache-not-used')
+
+        missing_explicit = Path(self.folder.name) / 'does_not_exist.der'
+        with self.assertRaises(ConfigError) as ctx:
+            runtime.run(
+                'https://music.apple.com/us/song/x/1234', 'alac', str(out),
+                spck=SPCK, seed=SEED, cert_path=missing_explicit,
+            )
+        self.assertIn('--cert', str(ctx.exception))
+        self.assertEqual(cache_file.read_bytes(), b'stale-cache-not-used')
+
+    def test_fps_cert_auto_fetch_preserves_clock_offset_against_stale_cdn_date(self) -> None:
+        from hiro.live import FPS_CERT_URL
+        from hiro.net import Clock
+        from hiro.runtime import _fps_certificate
+
+        cache_file = self.state / 'fps_cert.der'
+        cache_file.unlink()
+        clock = Clock(offset=0.0)
+
+        def handler(url, body, headers, method):
+            if url == FPS_CERT_URL:
+                # Simulate HttpClient.request updating clock from a stale cached CDN Date header.
+                clock.update_from_headers({'Date': 'Thu, 01 Jan 2026 00:00:00 GMT'})
+                return FakeResponse(200, self.cert_der)
+            raise AssertionError(f'unexpected request to {url}')
+
+        runtime = TestRuntime.create(
+            self.state, http=FakeHttp(handler), clock=clock,
+            user_agent='ua', store_state=self.store_state,
+        )
+        got = _fps_certificate(runtime)
+        self.assertEqual(got, self.cert_der)
+        self.assertEqual(clock.offset, 0.0)

@@ -159,6 +159,16 @@ def _run(args) -> int:
     if getattr(args, 'cert', None):
         kwargs['cert_path'] = args.cert
     summary = runtime.run(args.url, args.quality, args.out, **kwargs)
+    fps_cert = summary.get('fps_cert') if isinstance(summary, dict) else None
+    if isinstance(fps_cert, dict):
+        cert_source = fps_cert.get('source')
+        cert_loc = fps_cert.get('path', '')
+        if cert_source == 'fetched':
+            print(f'[hiro] FPS certificate fetched and cached at {cert_loc}', file=sys.stderr)
+        elif cert_source == 'cache':
+            print(f'[hiro] FPS certificate loaded from cache: {cert_loc}', file=sys.stderr)
+        elif cert_source == 'explicit':
+            print(f'[hiro] FPS certificate loaded from --cert: {cert_loc}', file=sys.stderr)
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 
@@ -312,7 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--cert",
         default=None,
-        help="Optional FPS certificate DER path (defaults to <state>/fps_cert.der).",
+        help="Optional FPS certificate DER path (overrides auto-fetched cache at <state>/fps_cert.der).",
     )
     run.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     run.add_argument("--cacert", help="Custom CA certificate bundle path.")
