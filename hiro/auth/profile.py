@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import plistlib
+from dataclasses import dataclass
+
+from .adi_arithmetic import generate_store_otp
+from .adi_core import generate_android_otp, otp_header as encode_otp_header, time_counter
+from .adi_device import decode_android_device_key
+from .adi_mac import decode_mac_device_key, generate_mac_otp
+from .adi_state import PROFILE_STORE, StateBody
+from .adi_store import decode_store_device_key, decode_store_secondary
+from ..identity import (
+    DeviceIdentity,
+    STORE_GUID_LEN,
+    device_id_from_android_id,
+    store_guid_from_android_id,
+)
+from .provisioning_session import StoreProvisioningSession
+from .provisioning_messages import BodyEntropy
+
+GSA_LOOKUP = 'https://gsa.apple.com/grandslam/GsService2/lookup'
+STORE_BAG_URL = 'https://init.itunes.apple.com/bag.xml?ix=6'
+CONTROL_AGENT = 'akd/1.0'
+CLIENT_INFO = '<MacBookPro18,3> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>'
+
+# The reference client pairs every platform with its own user agent and
+# client info string; an anisette header set that mixes them reads as a
+# forged device to GrandSlam.
+CLIENT_ENVIRONMENTS = {
+    'mac': (
+        'akd/1.0',
+        CLIENT_INFO,
+        'akd',
+    ),
+    'iphone': (
+        'akd/1.0',
+        '<iPhone15,2> <iPhone OS;17.4;21E219> <com.apple.AuthKit/1 (com.apple.akd/1.0)>',
+        'akd',
+    ),
+    'windows': (
+        'iCloud/7.4',
+        '<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKitWin/1 (com.apple.iCloud/1)>',
+        'Setup',
+    ),
+    'android': (
+        'AppleMusic/4.9.6',
+        '<Pixel 8> <Android;14;UQ1A.240205.004> '
+        '<com.apple.AuthKit/1 (com.apple.android.music/4.9.6)>',
+        'Music',
+    ),
+}
+
+
+def hardware_hash(android_id: str) -> bytes:
+    # Hiro's own binding domain. The value only has to be stable for a device:
+    # it is hashed into the provisioning start body and never sent again.
+    material = ('hiro:hardware:v1:' + android_id).encode('utf-8')
+    return hashlib.sha1(material).digest()
+
+
+@dataclass
+class DeviceProfile:
+    android_id: str
+    guid: str
+    state: StateBody
+    storefront: str = '143441-1,29'
+    store_guid: str = ''
+    device_id: str = ''
+    local_user_hash: str = ''
+    routing_info: str = ''
+    platform_name: str = 'store'
+
+    def client_environment(self) -> tuple[str, str, str]:
+        # User agent, client info and client app name for the login headers.
+        return CLIENT_ENVIRONMENTS.get(self.platform_name, CLIENT_ENVIRONMENTS['mac'])
+    @property
+    def store_device_id(self) -> str:
+        # The provisioning control channel sends a 36-character device
+        # identifier; the GUID travels only inside the finish body.
+        if len(self.device_id) == 36:
+            return self.device_id
+        if not self.android_id:
+            raise ValueError('store requests need a 36-character device id')
+        return device_id_from_android_id(self.android_id)
+    @property
+    def store_id(self) -> str:
+        # Store requests carry the 12-character Android GUID; the wrapper GUID
+        # that the 111-character identity carries is a different namespace.
+        value = self.store_guid or (self.guid if len(self.guid) == STORE_GUID_LEN else '')
+        if len(value) == STORE_GUID_LEN:
+            return value.upper()
+        if not self.android_id:
+            raise ValueError('store requests need a 12-character store GUID')
+        return store_guid_from_android_id(self.android_id)
+
+    def device_key(self) -> bytes:
+        if self.state.profile == PROFILE_STORE:
+            return decode_store_device_key(decode_store_secondary(self.state.secondary))
+        if len(self.state.secondary) == 384:
+            return decode_android_device_key(self.state.secondary)
+        if len(self.state.secondary) == 400:
+            return decode_mac_device_key(self.state.secondary)
+        raise ValueError(
+            'device key decoding is not implemented for a %d-byte GSA profile'
+            % len(self.state.secondary)
+        )
+
+    def machine_id_header(self) -> str:
+        return base64.b64encode(self.state.profile_data).decode('ascii')
+
+    def otp_header(self, seconds: float | None = None) -> str:
+        import time
+        now = time.time() if seconds is None else seconds
+        if self.state.profile == PROFILE_STORE:
+            # Store 档案走 arithmetic_hash 对应的 generate_store_otp
+            payload = generate_store_otp(self.state.seed(), time_counter(int(now)), self.device_key())
+            return encode_otp_header(payload, grandslam=False, platform=1)
+        if len(self.state.secondary) == 400:
+            payload = generate_mac_otp(self.state.seed(), time_counter(int(now)), self.device_key())
+            return encode_otp_header(payload, grandslam=True, platform=1)
+        payload = generate_android_otp(self.state.seed(), time_counter(int(now)), self.device_key())
+        grandslam = self.state.profile != PROFILE_STORE
+        platform = 4 if len(self.state.secondary) == 384 else 1
+        return encode_otp_header(payload, grandslam=grandslam, platform=platform)
+
+    def to_dict(self) -> dict:
+        return {
+            'android_id': self.android_id,
+            'device_id': self.device_id,
+            'store_guid': self.store_guid,
+            'guid': self.guid,
+            'storefront': self.storefront,
+            'local_user_hash': self.local_user_hash,
+            'routing_info': self.routing_info,
+            'platform_name': self.platform_name,
+            'state': self.state.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'DeviceProfile':
+        return cls(
+            android_id=data['android_id'],
+            guid=data['guid'],
+            state=StateBody.from_dict(data['state']),
+            storefront=data.get('storefront', '143441-1,29'),
+            store_guid=data.get('store_guid', ''),
+            device_id=data.get('device_id', ''),
+            local_user_hash=data.get('local_user_hash', ''),
+            routing_info=data.get('routing_info', ''),
+            platform_name=data.get('platform_name', 'store'),
+        )
+
+
+def _bytes_field(document: dict, key: str) -> bytes:
+    # An XML plist reply carries binary as base64 text, a binary plist as
+    # data; the reference client accepts both shapes for the same field.
+    value = document.get(key)
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if isinstance(value, str):
+        padded = value + '=' * (-len(value) % 4)
+        return base64.b64decode(padded)
+    raise ValueError('missing binary field: ' + key)
+
+
+def _status_ok(response: dict) -> None:
+    status = response.get('Status')
+    if isinstance(status, dict) and status.get('ec', 0) != 0:
+        raise ValueError('provisioning step rejected (code %s)' % status.get('ec'))
+
+
+def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: bytes | None = None,
+                    entropy=None, storefront: str = '143441-1,29',
+                    start_url: str | None = None, start_headers: dict | None = None) -> DeviceProfile:
+    # http(url, body, headers, method) -> response with status/body/headers
+    hardware = hardware or hardware_hash(identity.android_id)
+    if entropy is None:
+        # The body carries 84 random bytes the server echoes inside the
+        # finish packet; a fresh set per attempt is what the reference
+        # client does too.
+        entropy = BodyEntropy(os.urandom(32), os.urandom(20), os.urandom(20), os.urandom(12))
+    store_guid = store_guid_from_android_id(identity.android_id)
+    device_id = identity.device_id or device_id_from_android_id(identity.android_id)
+    adi_headers = {
+        'User-Agent': 'Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)',
+        'Content-Type': 'application/x-apple-plist',
+        'Accept-Language': 'en-US',
+    }
+    control = {
+        'User-Agent': CONTROL_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Mme-Device-Id': device_id,
+        'X-Apple-I-MD-LU': base64.b64encode(device_id.encode()).decode('ascii'),
+        'X-Apple-Client-App-Name': 'akd',
+        'X-Apple-I-Client-Time': _utc(now),
+        'X-Apple-I-TimeZone': 'UTC',
+        'X-Apple-Locale': 'en_US',
+        'X-MMe-Client-Info': CLIENT_INFO,
+    }
+    bag_response = http(STORE_BAG_URL, b'', adi_headers, 'GET')
+    if bag_response.status != 200:
+        raise ValueError('bag request failed (HTTP %d)' % bag_response.status)
+    bag = _decode(bag_response.body)
+    # The start endpoint normally comes from the GrandSlam URL bag. It can be
+    # supplied explicitly because some networks do not serve that lookup.
+    if start_url is None:
+        lookup_response = http(GSA_LOOKUP, b'', control, 'GET')
+        if lookup_response.status != 200:
+            raise ValueError('GS lookup failed (HTTP %d)' % lookup_response.status)
+        urls = _decode(lookup_response.body).get('urls') or {}
+        start_url = urls.get('midStartProvisioning')
+    if start_headers:
+        control = dict(control)
+        control.update(start_headers)
+    finish_url = bag.get('amd-finish-provisioning')
+    if not start_url or not finish_url:
+        raise ValueError('provisioning endpoints are missing')
+    empty = plistlib.dumps({'Header': {}, 'Request': {}}, fmt=plistlib.FMT_XML)
+    start_response = http(start_url, empty, control, 'POST')
+    if start_response.status != 200:
+        raise ValueError('start provisioning failed (HTTP %d)' % start_response.status)
+    started = _decode(start_response.body).get('Response') or {}
+    _status_ok(started)
+    spim = _bytes_field(started, 'spim')
+    session = StoreProvisioningSession(
+        spim, os.urandom(64), hardware, entropy, os.urandom(16), int(now),
+    )
+    finish_body = plistlib.dumps({
+        'clientData': base64.b64encode(session.request()).decode('ascii'),
+        'guid': store_guid,
+    }, fmt=plistlib.FMT_XML)
+    finish_response = http(finish_url, finish_body, adi_headers, 'POST')
+    if finish_response.status != 200:
+        raise ValueError('finish provisioning failed (HTTP %d)' % finish_response.status)
+    finished = _decode(finish_response.body)
+    trust_key = _bytes_field(finished, 'transportKey')
+    setting_info = _bytes_field(finished, 'settingInfo')
+    if len(trust_key) != 16:
+        raise ValueError('transport key must be 16 bytes')
+    state = session.finish(setting_info, trust_key)
+    return DeviceProfile(
+        android_id=identity.android_id, guid=identity.guid, state=state, storefront=storefront,
+        store_guid=store_guid,
+        device_id=device_id,
+    )
+
+
+def _decode(body: bytes):
+    text = body.lstrip()
+    if text[:1] == b'{':
+        import json
+        return json.loads(text.decode('utf-8'))
+    return plistlib.loads(body)
+
+
+def _utc(seconds: float) -> str:
+    import datetime
+    return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')

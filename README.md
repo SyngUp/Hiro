@@ -1,0 +1,144 @@
+# Hiro
+
+[中文](README.zh-CN.md)
+
+**Pure Python key acquisition and sample decryption toolkit.** Resolve media links,
+manage local device identities, sign in to obtain a reusable store session, and
+decrypt audio streams in pure Python.
+
+## Highlights
+
+- **Self-contained Python package.** Core link parsing, identity derivation,
+  container key handling, media segment processing, and stream decryption are
+  implemented in Python with `cryptography` and `kotone` as runtime dependencies.
+- **Complete CLI workflow.** Manage device profiles (`hiro device`), sign in to
+  create reusable session files (`hiro login`), and resolve/decrypt tracks
+  (`hiro run`) from a single `hiro` entry point.
+- **Built-in diagnostics.** `hiro doctor` inspects local capability availability
+  and can optionally probe endpoint connectivity (`--net`).
+- **Modular subcommands.** Standalone helpers (`identity`, `link`, `spc`, `ckc`)
+  support offline inspection and building blocks independently of the full pipeline.
+
+## Install
+
+Requires Python 3.10+, `cryptography>=41.0`, and `kotone>=0.1.0`.
+
+```bash
+python -m venv .venv
+# Windows PowerShell
+.venv\Scripts\python.exe -m pip install -e .
+# Linux / macOS
+.venv/bin/python -m pip install -e .
+```
+
+Optional accelerated AES support:
+
+```bash
+pip install -e ".[fast-aes]"
+```
+
+Check the installation:
+
+```bash
+hiro --version
+python -m hiro --help
+```
+
+## Quick start
+
+### 1. Check local environment
+
+```bash
+hiro doctor
+```
+
+You will also need a certificate bundle placed at `state/fps_cert.der` (or passed
+explicitly via `--cert`). This repository does not ship certificates or credentials.
+
+### 2. Create or inspect a device profile
+
+Create a local device profile under `state/` (or pass `--state <dir>`), then list
+or verify it:
+
+```bash
+hiro device new --username you@example.com
+hiro device list
+hiro device verify
+```
+
+### 3. Sign in to obtain a session
+
+Sign in and write `session.json` into the state directory (using `--platform auto`
+to match the active device profile):
+
+```bash
+hiro login --email you@example.com --platform auto --password-file pw.txt --two-factor file:code.txt
+```
+
+If `--password-file` is omitted, `hiro login` prompts securely via terminal input.
+If `--two-factor` is omitted, verification codes are read interactively.
+
+### 4. Acquire key and decrypt media
+
+```bash
+hiro run "<media-link>" --quality alac -o out.m4a
+```
+
+To use an explicit session file, device directory, or certificate path:
+
+```bash
+hiro run "<media-link>" \
+  --quality alac \
+  --state state \
+  --session state/session.json \
+  --cert state/fps_cert.der \
+  -o out.m4a
+```
+
+## CLI reference
+
+| Command | Purpose |
+|---|---|
+| `hiro run <url>` | Resolve a media link, acquire keys, and write decrypted media (`--quality`, `-o/--out`, `--state`, `--store-state`, `--session`, `--cert`). |
+| `hiro login` | Sign in and save reusable session files (`--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`). |
+| `hiro device <subcmd>` | Manage device directories: `new`, `import`, `list`, `show`, `verify`, `export`, `remove`. |
+| `hiro doctor` | Inspect local capabilities; pass `--net` to probe remote endpoints. |
+| `hiro identity` | Derive device identifiers offline from `--username` or `--android-id`. |
+| `hiro link <url>` | Parse a media URL into resource identifiers. |
+| `hiro spc` | Build an SPC v2 message and matching session materials (`--cert`, `--key-uri`, `--adam-id`, `-o/--out`). |
+| `hiro ckc` | Unwrap a CKC payload using saved SPC materials (`--ckc`, `--materials`). |
+
+Common network flags supported by online commands (`run`, `login`, `doctor --net`,
+`device new`, `device import`): `--proxy <url>`, `--cacert <pem>`, `--insecure`.
+
+Run `hiro <command> --help` for full option details.
+
+## Project layout
+
+```text
+Hiro/
+  hiro/             Core package (CLI, runtime, media/key pipeline, auth subpackage)
+  tests/            Unit test suite
+  dev/              Development documentation, task history, and internal tools
+  pyproject.toml    Package metadata and console entry point
+  README.md         English documentation
+  README.zh-CN.md   Chinese documentation
+  LICENSE           GNU AGPL v3.0
+```
+
+## Usage boundaries
+
+This toolkit only operates on inputs, certificates, and credentials you supply
+yourself. Keep local state directories (`state/`, `device.json`, `session.json`,
+password files) private and out of version control. Whether you may access or
+process specific media streams depends on your local laws and applicable terms
+of service.
+
+## Development
+
+Development setup, test execution, and internal repository documentation live in
+[`dev/README.md`](dev/README.md) and [`dev/DEVELOPMENT.md`](dev/DEVELOPMENT.md).
+
+## License
+
+GNU Affero General Public License v3.0 (`AGPL-3.0-only`) — see [`LICENSE`](LICENSE).

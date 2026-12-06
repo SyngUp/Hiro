@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+
+# session material and run artifacts never go into git
+run/
+state/
+tmp/
+fixtures/
+*.spc
+*.materials.json
+*.ckc
+*.key
+
+# all development content stays local (user directive 2026-12-06)
+dev/
+.pytest_cache/
+.dsh-progress/
+hiro.egg-info/

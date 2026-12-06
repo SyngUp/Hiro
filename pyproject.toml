@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hiro"
+version = "0.1.0"
+description = "Pure Python key acquisition and sample decryption toolkit."
+readme = "README.md"
+license = {text = "AGPL-3.0-only"}
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=41.0",
+    "kotone>=0.1.0",
+]
+
+[project.optional-dependencies]
+fast-aes = ["pycryptodome>=3.20"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+hiro = "hiro.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hiro*"]

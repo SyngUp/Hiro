@@ -1,0 +1,345 @@
+"""Command line interface: python -m hiro {run,login,device,doctor,identity,link,spc,ckc}.
+
+Subcommands
+-----------
+run       Resolve a media link, acquire the key, and decrypt.
+login     Sign in to the account and store.
+device    Manage device identities and ADI state directories.
+doctor    Inspect local capabilities or probe remote endpoints.
+identity  Derive android_id and GUID from an identifier.
+link      Parse a media URL into resource identifiers.
+spc       Build an SPC v2 message and its session materials.
+ckc       Unwrap a CKC payload using saved SPC materials.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from . import ckc as ckc_mod
+from . import spc as spc_mod
+from .device_cli import register_device_commands
+from .errors import HiroError
+from .identity import build_identity, identity_from_username
+from .runtime import Runtime
+from .urls import parse_link
+
+DEFAULT_STATE = Path('state')
+
+
+def _identity(args) -> int:
+    identity = (
+        identity_from_username(args.username)
+        if args.username
+        else build_identity(args.android_id)
+    )
+    print(json.dumps(identity.to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def _link(args) -> int:
+    print(json.dumps(parse_link(args.url).to_dict(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def _spc(args) -> int:
+    artifact = spc_mod.build_spc(
+        Path(args.cert).read_bytes(), args.key_uri, int(args.adam_id),
+        config=args.config, seed=args.seed,
+    )
+    Path(args.out).write_bytes(artifact.data)
+    materials = Path(args.out).with_suffix('.materials.json')
+    materials.write_text(json.dumps(artifact.materials.to_dict(), indent=2), encoding='utf-8')
+    print(json.dumps({'spc': args.out, 'materials': str(materials), 'bytes': len(artifact.data)}, indent=2))
+    return 0
+
+
+def _ckc(args) -> int:
+    materials = spc_mod.SpcMaterials.from_dict(json.loads(Path(args.materials).read_text(encoding='utf-8')))
+    message = ckc_mod.parse_ckc(Path(args.ckc).read_bytes())
+    result = ckc_mod.unwrap_ckc(message, r1=materials.r1,
+                               anti_replay_seed=materials.anti_replay_seed, sk=materials.sk)
+    print(json.dumps({'key_hex': result.key.hex(), 'iv_hex': result.iv.hex()}, indent=2))
+    return 0
+
+
+def _read_secret(path: str | None, prompt: str) -> str:
+    if path:
+        return Path(path).read_text(encoding='utf-8').strip()
+    import getpass
+    return getpass.getpass(prompt)
+
+
+def _two_factor(channel: str | None):
+    if not channel:
+        return lambda: input('verification code: ').strip()
+    if channel.startswith('file:'):
+        import time
+        target = Path(channel[5:])
+
+        def read() -> str:
+            for _ in range(200):
+                if target.exists():
+                    code = target.read_text(encoding='utf-8').strip()
+                    target.unlink()
+                    return code
+                time.sleep(3)
+            raise HiroError('timed out waiting for ' + str(target))
+        return read
+    if channel.startswith('cmd:'):
+        import subprocess
+        return lambda: subprocess.check_output(channel[4:], shell=True, text=True).strip()
+    raise HiroError('unknown 2FA channel: ' + channel)
+
+
+def _verification(args):
+    from .backends.port import SMS, VerificationOptions
+
+    if not getattr(args, 'sms', False):
+        return VerificationOptions()
+    if args.sms_phone:
+        return VerificationOptions(method=SMS, phone_number_id=int(args.sms_phone))
+
+    def select(choices):
+        if len(choices) == 1:
+            return choices[0].id
+        for index, choice in enumerate(choices, 1):
+            print('%d) %s' % (index, choice.number or choice.id))
+        answer = input('trusted phone number: ').strip()
+        if not answer.isdigit() or not 0 < int(answer) <= len(choices):
+            raise HiroError('no such trusted phone number: ' + answer)
+        return choices[int(answer) - 1].id
+
+    return VerificationOptions(method=SMS, select_phone=select)
+
+
+def _login(args) -> int:
+    runtime = Runtime.create(args.state, proxy=args.proxy, cafile=args.cacert,
+                             insecure=args.insecure,
+                             backend=getattr(args, 'backend', 'port'))
+    password = _read_secret(args.password_file, 'account password: ')
+    store_state = getattr(args, 'store_state', None)
+    if store_state is None:
+        store_state = args.state
+    kwargs = {
+        'store_state': store_state,
+        'use_pet': getattr(args, 'use_pet', None),
+    }
+    if getattr(args, 'session_out', None):
+        kwargs['session_out'] = args.session_out
+    if getattr(args, 'platform', None):
+        kwargs['platform'] = args.platform
+    result = runtime.login(args.email, password, _two_factor(args.two_factor),
+                           _verification(args), **kwargs)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _run(args) -> int:
+    runtime = Runtime.create(args.state, proxy=args.proxy, cafile=args.cacert,
+                             insecure=args.insecure,
+                             backend=getattr(args, 'backend', 'port'))
+    store_state = getattr(args, 'store_state', None)
+    if store_state is None:
+        store_state = args.state
+    kwargs = {
+        'store_state': store_state,
+        'source': getattr(args, 'source', 'subplayback'),
+    }
+    if getattr(args, 'session', None):
+        kwargs['session_path'] = args.session
+    if getattr(args, 'cert', None):
+        kwargs['cert_path'] = args.cert
+    summary = runtime.run(args.url, args.quality, args.out, **kwargs)
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _doctor(args) -> int:
+    if getattr(args, 'net', False):
+        from .doctor import probe_endpoints
+        from .net import HttpClient
+        http = HttpClient(timeout=15.0, proxy=args.proxy, cafile=args.cacert,
+                          insecure=args.insecure)
+        print(json.dumps(probe_endpoints(http), indent=2, ensure_ascii=False))
+        return 0
+    from .backends import available_backends
+    from .chain import PLAYBACK_SOURCES
+    sources = {name: {'available': source.available, 'missing': list(source.missing)}
+               for name, source in PLAYBACK_SOURCES.items()}
+    backends = {name: {'available': ok, 'missing': list(missing)}
+                for name, (ok, missing) in available_backends().items()}
+    port_backend = backends.get('port', {'available': False, 'missing': ['port']})
+    print(json.dumps({'playback_sources': sources,
+                      'backends': backends,
+                      'key_sources': {'fps': {'available': True, 'missing': []},
+                                      'classic-fpc': {'available': False, 'missing': ['sbsync']}},
+                      'login': {'available': bool(port_backend.get('available', False)),
+                                'missing': list(port_backend.get('missing', [])),
+                                'session_output': 'session.json',
+                                'flows': ['gsa-pet', 'store-password'],
+                                'two_factor': ['trusted-device', 'sms'],
+                                'platforms': ['android', 'macos']},
+                      'device': {'available': True,
+                                 'missing': [],
+                                 'commands': ['new', 'import', 'list', 'show', 'verify', 'export', 'remove'],
+                                 'formats': ['hiro', 'reference']},
+                      'sms_verification': {'available': False, 'missing': ['sms flow']}},
+                     indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hiro",
+        description="Pure Python key acquisition and sample decryption toolkit.",
+    )
+    parser.add_argument("--version", action="version", version=f"hiro {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    identity = sub.add_parser("identity", help="Derive android_id and GUID from an identifier.")
+    group = identity.add_mutually_exclusive_group(required=True)
+    group.add_argument("--username", help="Account username or email address.")
+    group.add_argument("--android-id", help="16-hex Android ID.")
+    identity.set_defaults(func=_identity)
+
+    link = sub.add_parser("link", help="Parse a media URL into resource identifiers.")
+    link.add_argument("url", help="Media link URL to parse.")
+    link.set_defaults(func=_link)
+
+    spc = sub.add_parser("spc", help="Build an SPC v2 message and its session materials.")
+    spc.add_argument("--cert", required=True, help="FPS certificate DER path.")
+    spc.add_argument("--key-uri", required=True, help="Content key URI (skd://...).")
+    spc.add_argument("--adam-id", required=True, help="Numeric track adamId.")
+    spc.add_argument("--config", help="Optional hex device config identifier.")
+    spc.add_argument("--seed", type=int, help="Optional deterministic RNG seed.")
+    spc.add_argument("-o", "--out", required=True, help="Output path for the generated SPC.")
+    spc.set_defaults(func=_spc)
+
+    ckc = sub.add_parser("ckc", help="Unwrap a CKC payload using saved SPC materials.")
+    ckc.add_argument("--ckc", required=True, help="Path to the CKC binary payload.")
+    ckc.add_argument("--materials", required=True, help="Path to the .materials.json file.")
+    ckc.set_defaults(func=_ckc)
+
+    register_device_commands(sub, default_state=DEFAULT_STATE)
+
+    login = sub.add_parser("login", help="Sign in to the account and store.")
+    login.add_argument("--email", required=True, help="Account email address.")
+    login.add_argument("--password-file", help="Path to a file containing the account password.")
+    login.add_argument("--two-factor", help="2FA code source (file:<path> or cmd:<command>).")
+    login.add_argument(
+        "--sms",
+        action="store_true",
+        help="Force the SMS verification channel when the account requests 2FA.",
+    )
+    login.add_argument("--sms-phone", help="Trusted phone number identifier for SMS verification.")
+    login.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
+    login.add_argument(
+        "--store-state",
+        default=None,
+        help="Store profile directory (defaults to --state).",
+    )
+    login.add_argument(
+        "--session-out",
+        default=None,
+        help="Optional run-compatible session JSON output path (defaults to <state>/session.json).",
+    )
+    login.add_argument(
+        "--platform",
+        choices=("auto", "android", "macos"),
+        default=None,
+        help="Store login platform domain (default: auto by store device profile).",
+    )
+    pet = login.add_mutually_exclusive_group()
+    pet.add_argument(
+        "--use-pet",
+        dest="use_pet",
+        action="store_const",
+        const=True,
+        help="Enable PET authentication before store login.",
+    )
+    pet.add_argument(
+        "--no-pet",
+        dest="use_pet",
+        action="store_const",
+        const=False,
+        help="Skip PET authentication and log in to the store directly.",
+    )
+    login.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
+    login.add_argument("--cacert", help="Custom CA certificate bundle path.")
+    login.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    login.add_argument(
+        "--backend",
+        choices=("port", "native"),
+        default="port",
+        help="Auth backend to use (default: port).",
+    )
+    login.set_defaults(func=_login, use_pet=None)
+
+    run = sub.add_parser("run", help="Resolve a media link, acquire the key, and decrypt.")
+    run.add_argument("url", help="Media link URL to process.")
+    run.add_argument("--quality", default="alac", help="Preferred audio quality (default: alac).")
+    run.add_argument(
+        "--source",
+        choices=("subplayback", "enhanced-hls"),
+        default="subplayback",
+        help="Playback dispatch source (default: subplayback).",
+    )
+    run.add_argument("-o", "--out", help="Output file path for decrypted media.")
+    run.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
+    run.add_argument(
+        "--store-state",
+        default=None,
+        help="Store profile directory (defaults to --state).",
+    )
+    run.add_argument(
+        "--session",
+        default=None,
+        help="Optional store session JSON path (supports login session.json or <state>/store.json).",
+    )
+    run.add_argument(
+        "--cert",
+        default=None,
+        help="Optional FPS certificate DER path (defaults to <state>/fps_cert.der).",
+    )
+    run.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
+    run.add_argument("--cacert", help="Custom CA certificate bundle path.")
+    run.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    run.add_argument(
+        "--backend",
+        choices=("port", "native"),
+        default="port",
+        help="Auth backend to use (default: port).",
+    )
+    run.set_defaults(func=_run)
+
+    doctor = sub.add_parser("doctor", help="Inspect local capabilities or probe remote endpoints.")
+    doctor.add_argument("--net", action="store_true", help="Probe remote endpoints over the network.")
+    doctor.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
+    doctor.add_argument("--cacert", help="Custom CA certificate bundle path.")
+    doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    doctor.set_defaults(func=_doctor)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
+    except HiroError as error:
+        print(f"[ERROR] {error}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # boundary: report and fail cleanly
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

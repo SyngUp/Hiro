@@ -1,0 +1,209 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from hiro import cli
+from hiro.runtime import Runtime
+
+
+class CliStoreStateTests(unittest.TestCase):
+    def test_login_parser_defaults(self):
+        args = cli.build_parser().parse_args(['login', '--email', 'user@example.com'])
+        self.assertEqual(args.state, 'state')
+        self.assertIsNone(args.store_state)
+        self.assertIsNone(args.use_pet)
+
+    def test_login_parser_store_state_and_pet_flags(self):
+        parser = cli.build_parser()
+        args_use = parser.parse_args([
+            'login', '--email', 'user@example.com',
+            '--state', 'acct', '--store-state', 'store_dir', '--use-pet',
+        ])
+        self.assertEqual(args_use.state, 'acct')
+        self.assertEqual(args_use.store_state, 'store_dir')
+        self.assertIs(args_use.use_pet, True)
+
+        args_no = parser.parse_args([
+            'login', '--email', 'user@example.com', '--no-pet',
+        ])
+        self.assertIs(args_no.use_pet, False)
+
+    def test_login_parser_pet_flags_mutually_exclusive(self):
+        parser = cli.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args([
+                    'login', '--email', 'user@example.com', '--use-pet', '--no-pet',
+                ])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_run_parser_defaults_and_store_state(self):
+        parser = cli.build_parser()
+        args_default = parser.parse_args(['run', 'https://music.example/song/1'])
+        self.assertEqual(args_default.state, 'state')
+        self.assertIsNone(args_default.store_state)
+        self.assertEqual(args_default.source, 'subplayback')
+
+        args_explicit = parser.parse_args([
+            'run', 'https://music.example/song/1',
+            '--state', 'acct', '--store-state', 'store_dir',
+            '--source', 'enhanced-hls',
+        ])
+        self.assertEqual(args_explicit.state, 'acct')
+        self.assertEqual(args_explicit.store_state, 'store_dir')
+        self.assertEqual(args_explicit.source, 'enhanced-hls')
+    def test_login_forwards_default_store_state_and_none_pet(self):
+        captured = {}
+
+        def fake_login(self, email, password, two_factor=None, verification=None, *, store_state=None, use_pet=None):
+            captured['state_dir'] = str(self.state_dir)
+            captured['email'] = email
+            captured['password'] = password
+            captured['store_state'] = store_state
+            captured['use_pet'] = use_pet
+            return {'status': 'ok'}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'my-state'
+            pw_file = Path(tmp) / 'pw.txt'
+            pw_file.write_text('secret-pass\n', encoding='utf-8')
+            out = io.StringIO()
+            with patch.object(Runtime, 'login', fake_login), contextlib.redirect_stdout(out):
+                code = cli.main([
+                    'login', '--email', 'user@example.com',
+                    '--password-file', str(pw_file),
+                    '--state', str(state_dir),
+                ])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue()), {'status': 'ok'})
+        self.assertEqual(captured['email'], 'user@example.com')
+        self.assertEqual(captured['password'], 'secret-pass')
+        self.assertEqual(captured['store_state'], str(state_dir))
+        self.assertIsNone(captured['use_pet'])
+
+    def test_login_forwards_explicit_store_state_and_pet_switches(self):
+        calls = []
+
+        def fake_login(self, email, password, two_factor=None, verification=None, *, store_state=None, use_pet=None):
+            calls.append({'store_state': store_state, 'use_pet': use_pet})
+            return {'ok': True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'acct'
+            store_dir = Path(tmp) / 'store'
+            pw_file = Path(tmp) / 'pw.txt'
+            pw_file.write_text('pw', encoding='utf-8')
+            with patch.object(Runtime, 'login', fake_login), contextlib.redirect_stdout(io.StringIO()):
+                code1 = cli.main([
+                    'login', '--email', 'user@example.com',
+                    '--password-file', str(pw_file),
+                    '--state', str(state_dir),
+                    '--store-state', str(store_dir),
+                    '--use-pet',
+                ])
+                code2 = cli.main([
+                    'login', '--email', 'user@example.com',
+                    '--password-file', str(pw_file),
+                    '--state', str(state_dir),
+                    '--no-pet',
+                ])
+        self.assertEqual(code1, 0)
+        self.assertEqual(code2, 0)
+        self.assertEqual(calls, [
+            {'store_state': str(store_dir), 'use_pet': True},
+            {'store_state': str(state_dir), 'use_pet': False},
+        ])
+
+    def test_run_forwards_store_state_default_and_explicit(self):
+        calls = []
+
+        def fake_run(self, url, quality='alac', out=None, *, spck=None, seed=None,
+                     store_state=None, source='subplayback', session_path=None, cert_path=None):
+            calls.append({'url': url, 'quality': quality, 'out': out, 'store_state': store_state, 'source': source})
+            return {'done': True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'acct'
+            store_dir = Path(tmp) / 'store'
+            with patch.object(Runtime, 'run', fake_run), contextlib.redirect_stdout(io.StringIO()):
+                code1 = cli.main([
+                    'run', 'https://music.example/song/1',
+                    '--state', str(state_dir),
+                ])
+                code2 = cli.main([
+                    'run', 'https://music.example/song/2',
+                    '--quality', 'aac', '-o', 'out.m4a',
+                    '--source', 'enhanced-hls',
+                    '--state', str(state_dir),
+                    '--store-state', str(store_dir),
+                ])
+        self.assertEqual(code1, 0)
+        self.assertEqual(code2, 0)
+        self.assertEqual(calls, [
+            {'url': 'https://music.example/song/1', 'quality': 'alac', 'out': None, 'store_state': str(state_dir), 'source': 'subplayback'},
+            {'url': 'https://music.example/song/2', 'quality': 'aac', 'out': 'out.m4a', 'store_state': str(store_dir), 'source': 'enhanced-hls'},
+        ])
+
+class CliPackagingTests(unittest.TestCase):
+    def test_version_flag_prints_version_and_exits_zero(self) -> None:
+        from hiro import __version__
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            cli.build_parser().parse_args(['--version'])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f'hiro {__version__}')
+
+    def test_error_formatting_for_hiro_and_unexpected_errors(self) -> None:
+        from hiro.errors import ConfigError
+
+        def raise_hiro(self, *_args, **_kwargs):
+            raise ConfigError('missing state')
+
+        def raise_other(self, *_args, **_kwargs):
+            raise RuntimeError('unexpected failure')
+
+        err = io.StringIO()
+        with patch.object(Runtime, 'run', raise_hiro), contextlib.redirect_stderr(err):
+            rc1 = cli.main(['run', 'https://example.com/1'])
+        self.assertEqual(rc1, 2)
+        self.assertIn('[ERROR] [config] missing state', err.getvalue())
+
+        err2 = io.StringIO()
+        with patch.object(Runtime, 'run', raise_other), contextlib.redirect_stderr(err2):
+            rc2 = cli.main(['run', 'https://example.com/1'])
+        self.assertEqual(rc2, 1)
+        self.assertIn('[ERROR] unexpected failure', err2.getvalue())
+
+    def test_module_entrypoint_help_and_version(self) -> None:
+        import subprocess
+        import sys
+
+        proc_help = subprocess.run(
+            [sys.executable, '-m', 'hiro', '--help'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_help.returncode, 0, msg=proc_help.stderr)
+        for cmd in ('run', 'login', 'device', 'doctor', 'identity', 'link', 'spc', 'ckc'):
+            self.assertIn(cmd, proc_help.stdout)
+
+        proc_ver = subprocess.run(
+            [sys.executable, '-m', 'hiro', '--version'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ver.returncode, 0, msg=proc_ver.stderr)
+        self.assertTrue(proc_ver.stdout.strip().startswith('hiro '))
+
+
+if __name__ == '__main__':
+    unittest.main()

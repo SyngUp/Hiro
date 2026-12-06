@@ -1,0 +1,138 @@
+# Hiro
+
+[English](README.md)
+
+**纯 Python 媒体密钥获取与样本解密工具集。** 在纯 Python 环境下完成媒体链接解析、
+本地设备档案管理、账号与商店会话登录以及流媒体解密输出。
+
+## 特性概览
+
+- **自包含 Python 包。** 链接解析、设备标识派生、容器密钥处理、媒体分片下载与
+  解密链路均以 Python 实现，运行时仅依赖 `cryptography` 与 `kotone`。
+- **完整命令行工作流。** 通过单一 `hiro` 入口覆盖设备管理（`hiro device`）、
+  账号登录（`hiro login`）与曲目获取解密（`hiro run`）。
+- **内置环境诊断。** `hiro doctor` 检查本地组件就绪状态，并支持通过 `--net`
+  探测网络连通性。
+- **独立模块子命令。** 提供 `identity`、`link`、`spc`、`ckc` 等子命令，可脱离
+  完整在线链路单独构建或解析相关产物。
+
+## 安装
+
+需要 Python 3.10+、`cryptography>=41.0` 与 `kotone>=0.1.0`。
+
+```bash
+python -m venv .venv
+# Windows PowerShell
+.venv\Scripts\python.exe -m pip install -e .
+# Linux / macOS
+.venv/bin/python -m pip install -e .
+```
+
+可选加速 AES 依赖：
+
+```bash
+pip install -e ".[fast-aes]"
+```
+
+验证安装：
+
+```bash
+hiro --version
+python -m hiro --help
+```
+
+## 快速上手
+
+### 1. 检查本地环境
+
+```bash
+hiro doctor
+```
+
+使用完整解密链路时，还需自备证书文件并置于 `state/fps_cert.der`（或通过
+`--cert` 显式传入）。本仓库不随附任何证书或账号凭据。
+
+### 2. 创建或检查设备档案
+
+在 `state/`（或 `--state <dir>` 指定目录）创建本地设备档案，并列举或校验其完整性：
+
+```bash
+hiro device new --username you@example.com
+hiro device list
+hiro device verify
+```
+
+### 3. 登录并生成会话
+
+登录账号并在状态目录写出可复用的 `session.json`（`--platform auto` 将按当前
+设备档案自动匹配平台域）：
+
+```bash
+hiro login --email you@example.com --platform auto --password-file pw.txt --two-factor file:code.txt
+```
+
+省略 `--password-file` 时将通过终端安全提示输入密码；省略 `--two-factor` 时
+改为交互式输入验证码。
+
+### 4. 获取密钥并解密输出
+
+```bash
+hiro run "<media-link>" --quality alac -o out.m4a
+```
+
+如需显式指定状态目录、会话文件或证书路径：
+
+```bash
+hiro run "<media-link>" \
+  --quality alac \
+  --state state \
+  --session state/session.json \
+  --cert state/fps_cert.der \
+  -o out.m4a
+```
+
+## CLI 参考
+
+| 命令 | 用途 |
+|---|---|
+| `hiro run <url>` | 解析媒体链接、获取密钥并输出解密媒体（`--quality`、`-o/--out`、`--state`、`--store-state`、`--session`、`--cert`）。 |
+| `hiro login` | 登录账号并保存可复用会话文件（`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`）。 |
+| `hiro device <subcmd>` | 管理设备目录：`new`、`import`、`list`、`show`、`verify`、`export`、`remove`。 |
+| `hiro doctor` | 检查本地能力就绪状态；传入 `--net` 时探测远端连通性。 |
+| `hiro identity` | 根据 `--username` 或 `--android-id` 离线派生设备标识。 |
+| `hiro link <url>` | 解析媒体链接中的资源标识。 |
+| `hiro spc` | 构建 SPC v2 请求消息与会话材料（`--cert`、`--key-uri`、`--adam-id`、`-o/--out`）。 |
+| `hiro ckc` | 使用已保存的 SPC 材料解包 CKC 载荷（`--ckc`、`--materials`）。 |
+
+联网命令（`run`、`login`、`doctor --net`、`device new`、`device import`）
+均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项。
+
+执行 `hiro <command> --help` 可查看完整参数说明。
+
+## 目录结构
+
+```text
+Hiro/
+  hiro/             核心 Python 包（CLI、运行时、媒体/密钥链路与认证子包）
+  tests/            单元测试套件
+  dev/              开发文档、历史任务记录与内部工程工具
+  pyproject.toml    包元数据与 CLI 入口定义
+  README.md         英文说明文档
+  README.zh-CN.md   中文说明文档
+  LICENSE           GNU AGPL v3.0 协议全文
+```
+
+## 使用边界
+
+本工具仅处理你自行提供的输入、证书与账号凭据。请妥善保管本地状态目录
+（`state/`、`device.json`、`session.json`、密码文件等），切勿提交至版本库。
+你是否有权访问或处理特定媒体流取决于所在地区法律及相关服务条款。
+
+## 开发
+
+开发环境搭建、单测跑法与仓库内部资料索引请参阅 [`dev/README.md`](dev/README.md)
+与 [`dev/DEVELOPMENT.md`](dev/DEVELOPMENT.md)。
+
+## 许可协议
+
+GNU Affero General Public License v3.0（`AGPL-3.0-only`）—— 详见 [`LICENSE`](LICENSE)。

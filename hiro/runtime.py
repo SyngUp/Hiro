@@ -1,0 +1,494 @@
+from __future__ import annotations
+
+import base64
+import binascii
+import datetime
+import json
+import plistlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+from .backends import get_backend
+from .backends.port import (
+    DeviceProfile,
+    MACOS_BAG_URL,
+    MACOS_USER_AGENT,
+    import_state_directory,
+    load_profile,
+    load_store_session,
+    make_store_client,
+    open_sap as open_sap_via_port,
+    require_store_profile,
+)
+from .auth_types import SessionProfile
+from .errors import ConfigError, PlaylistError
+from .identity import DeviceIdentity, identity_from_username
+from .live import (
+    download_and_decrypt,
+    fetch_media_playlist,
+    request_ckc,
+    request_developer_token,
+    request_master_playlist,
+    request_media_user_token,
+    select_variant,
+)
+from .net import Clock, HttpClient, Response
+from .session import session_path_for, write_run_session
+from .subplayback import (
+    content_key as dispatch_content_key,
+    dispatch_document,
+    playlist_url as dispatch_playlist_url,
+)
+from .urls import parse_link
+
+
+class _CallableClock:
+    # Adapts a plain callable to the Clock surface used by the runtime.
+
+    def __init__(self, fn) -> None:
+        self._fn = fn
+
+    def now(self) -> float:
+        return float(self._fn())
+
+    def update_from_headers(self, headers) -> float:
+        return 0.0
+
+
+@dataclass
+class Runtime:
+    state_dir: Path
+    http: object
+    clock: object
+    user_agent: str
+    store_state_dir: Path | None = None
+    backend_name: str = 'port'
+    _backend: object = field(default=None, repr=False, compare=False)
+
+    @classmethod
+    def create(cls, state_dir, http=None, clock=None, user_agent=None, proxy=None,
+               cafile=None, insecure=False, store_state=None,
+               backend: str = 'port') -> 'Runtime':
+        path = Path(state_dir).expanduser()
+        path.mkdir(parents=True, exist_ok=True)
+        if clock is None:
+            clock = Clock()
+        elif not hasattr(clock, 'now'):
+            clock = _CallableClock(clock)
+        http = http or HttpClient(clock, proxy=proxy, cafile=cafile, insecure=insecure)
+        store_path = Path(store_state).expanduser() if store_state is not None else None
+        from .backends.port import DEFAULT_AGENT
+        return cls(state_dir=path, http=http, clock=clock,
+                   user_agent=user_agent or DEFAULT_AGENT, store_state_dir=store_path,
+                   backend_name=backend)
+
+    # ---- backend ----
+    def backend(self):
+        if self._backend is None:
+            self._backend = get_backend(
+                self.backend_name,
+                http=self._http_callable(),
+                clock=self.clock.now,
+                user_agent=self.user_agent,
+                store_state=self.store_state_dir,
+                **self._backend_hooks(),
+            )
+        return self._backend
+
+    def backend_for(self, store_state):
+        # A different store state directory needs its own backend instance.
+        path = Path(store_state).expanduser() if store_state is not None else self.store_state_dir
+        if path is None or path == self.store_state_dir:
+            return self.backend()
+        return get_backend(
+            self.backend_name,
+            http=self._http_callable(),
+            clock=self.clock.now,
+            user_agent=self.user_agent,
+            store_state=path,
+            **self._backend_hooks(),
+        )
+
+    def _backend_hooks(self) -> dict:
+        # Lets tests and integrations substitute the SAP opener and the store
+        # client without reaching into the backend.
+        return {
+            'sap_opener': lambda client, platform='android': self.open_sap(client, platform),
+            'client_factory': lambda profile, sap=None, platform='android': self.store_client(profile, sap, platform=platform),
+        }
+
+    # ---- persistence ----
+    def _path(self, name: str) -> Path:
+        return self.state_dir / name
+
+    def save_json(self, name: str, data: dict) -> Path:
+        target = self._path(name)
+        target.write_text(json.dumps(data, indent=2), encoding='utf-8')
+        return target
+
+    def load_json(self, name: str) -> dict:
+        target = self._path(name)
+        if not target.exists():
+            raise ConfigError('missing state file: ' + name)
+        data = json.loads(target.read_text(encoding='utf-8'))
+        if Path(name).name == 'account.json' and isinstance(data, dict):
+            session = data.get('session')
+            if isinstance(session, str):
+                data['session'] = _parse_legacy_session(session)
+        return data
+
+    # ---- device ----
+    def identity(self) -> DeviceIdentity:
+        # Devices provisioned here keep a username; devices imported from a
+        # reference state directory keep only the store identity.
+        legacy = self._path('identity.json')
+        if legacy.exists():
+            data = self.load_json('identity.json')
+            # A reference-client identity.json carries device material but no
+            # account name; only Hiro's own file can name the account.
+            if isinstance(data, dict) and 'username' in data:
+                return identity_from_username(data['username'])
+        data = self.load_json('store-identity.json')
+        return DeviceIdentity(android_id=data.get('android_id', ''), guid=data['guid'],
+                              device_id=data.get('device_id', ''), origin='store')
+
+    def device(self) -> DeviceProfile | None:
+        target = self._path('device.json')
+        if not target.exists():
+            return None
+        return load_profile(target)
+
+    def provision_device(self, username: str, start_url: str | None = None,
+                         start_headers: dict | None = None) -> DeviceProfile:
+        self.backend().provision(self.state_dir, device='mac', username=username,
+                                 start_url=start_url, start_headers=start_headers)
+        profile = self.device()
+        if profile is None:
+            raise ConfigError('provisioning produced no device.json')
+        return profile
+
+    def import_device(self, directory, name: str = 'adi.pb', *,
+                      storefront: str = '143441-1,29') -> DeviceProfile:
+        from .device_admin import DEVICE_FILE, detect_directory_layout, import_device_dir
+
+        src = Path(directory).expanduser()
+        if src.is_dir() and (src / DEVICE_FILE).is_file() and detect_directory_layout(src) != 'reference':
+            import_device_dir(src, self.state_dir, adi_name=name, storefront=storefront, overwrite=True)
+            profile = self.device()
+            if profile is None:
+                raise ConfigError('import produced no device.json')
+            return profile
+        # A directory written by the reference client: identity.json holds the
+        # GUID and the random hardware hash, adi.pb is the bound state file.
+        try:
+            profile, identity = import_state_directory(directory, name, storefront)
+        except OSError as error:
+            raise ConfigError('cannot read state directory: ' + str(error)) from error
+        except ValueError as error:
+            raise ConfigError('state directory rejected: ' + str(error)) from error
+        self.save_json('device.json', profile.to_dict())
+        self.save_json('store-identity.json', {
+            'guid': identity.guid,
+            'device_id': identity.device_id,
+            'hardware_hash': identity.hardware_hash.hex(),
+        })
+        return profile
+
+    def store_profile(self, store_state=None) -> DeviceProfile | None:
+        # Second state directory, used by the store leg only.
+        store_dir = Path(store_state).expanduser() if store_state is not None else self.store_state_dir
+        if store_dir is None:
+            return None
+        target = store_dir / 'device.json'
+        if not target.exists():
+            raise ConfigError(
+                'store 状态目录缺少 device.json，请先置备 store 档案或指定正确的 store 状态目录: '
+                + str(target)
+            )
+        return require_store_profile(target)
+
+    def _require_store_profile(self, store_state=None):
+        # The native backend owns the device proofs: its store session carries
+        # the machine id, so no separate store profile is needed.
+        if not self._backend_requires_store_profile(store_state):
+            return self._session_profile()
+        profile = self.store_profile(store_state=store_state)
+        if profile is None:
+            raise ConfigError(
+                '缺少独立的 store 档案：禁止复用主设备档案，请先置备 store 档案或显式指定 store 状态目录（store_state）'
+            )
+        return profile
+
+    def _backend_requires_store_profile(self, store_state=None) -> bool:
+        try:
+            backend = self.backend_for(store_state)
+        except Exception:  # noqa: BLE001 - an unavailable backend states no rule
+            return True
+        return bool(getattr(backend, 'store_profile_required', True))
+
+    def _session_profile(self) -> SessionProfile:
+        session = self.store_session()
+        if not session.guid and not session.machine_id:
+            raise ConfigError('缺少 store 会话：请先完成登录（login）')
+        return SessionProfile(guid=session.guid,
+                              machine_id=str(session.machine_id or ''),
+                              storefront=session.storefront,
+                              user_agent=session.user_agent or self.user_agent)
+
+    # ---- sap + store ----
+    def _http_callable(self):
+        def call(url, body, headers, method='POST'):
+            return self.http.request(method, url, headers=headers, body=body or None)
+        return call
+
+    def store_client(self, profile: DeviceProfile, sap, *, platform: str = 'android'):
+        if platform == 'macos':
+            return make_store_client(self._http_callable(), profile, sap=sap,
+                                     clock=self.clock.now, user_agent=MACOS_USER_AGENT,
+                                     protocol='macos-accounts', bag_url=MACOS_BAG_URL)
+        return make_store_client(self._http_callable(), profile, sap=sap,
+                                 clock=self.clock.now, user_agent=self.user_agent)
+
+    def open_sap(self, client, platform: str = 'android'):
+        return open_sap_via_port(self._http_callable(), client, platform)
+
+    def login(self, email: str, password: str, two_factor=None, verification=None, *,
+              store_state=None, use_pet: bool | None = None,
+              session_out: Path | str | None = None,
+              platform: str | None = None) -> dict:
+        # Fail fast on a missing or wrong store profile: no network traffic may
+        # happen before the store leg is known to be usable.
+        if self._backend_requires_store_profile(store_state):
+            self._require_store_profile(store_state=store_state)
+        backend = self.backend_for(store_state)
+        account = None
+        if use_pet is not False:
+            account = backend.account_login(self.state_dir, email, password, two_factor,
+                                            verification=verification)
+        credentials = account.store_credentials if account else None
+        mode = 'auto' if credentials else 'password'
+        if use_pet is False:
+            mode = 'password'
+        store_out = self._path('store.json')
+        store_kwargs = {
+            'state_dir': self.state_dir,
+            'out': store_out,
+            'account': account,
+            'email': email,
+            'password': password,
+            'two_factor': two_factor,
+            'mode': mode,
+        }
+        if platform is not None:
+            store_kwargs['platform'] = platform
+        session = backend.store_login(**store_kwargs)
+        session_file = (
+            Path(session_out).expanduser()
+            if session_out is not None
+            else session_path_for(store_out)
+        )
+        raw_session = getattr(session, 'raw', None)
+        session_source = raw_session if isinstance(raw_session, dict) and raw_session else session
+        if session_out is not None:
+            write_run_session(
+                session_file,
+                session_source,
+                storefront=session.storefront,
+                user_agent=session.user_agent,
+            )
+        elif not session_file.exists() and session.dsid and session.password_token:
+            write_run_session(
+                session_file,
+                session_source,
+                storefront=session.storefront,
+                user_agent=session.user_agent,
+            )
+        return {'adsid': account.adsid if account else '',
+                'dsid': session.dsid,
+                'storefront': session.storefront,
+                'session': str(session_file)}
+
+    def store_session(self, client=None):
+        return load_store_session(self._path('store.json'))
+
+    # ---- chain ----
+    def run(self, url: str, quality: str = 'alac', out: str | None = None, *,
+            spck: bytes | None = None, seed: int | None = None,
+            store_state=None, source: str = 'subplayback',
+            session_path=None, cert_path=None) -> dict:
+        normalized_source = _normalize_run_source(source)
+        store_profile = self._require_store_profile(store_state=store_state)
+        control_requests: list[dict] = []
+        media_request_count = 0
+        base_http = self._http_callable()
+
+        def traced_http(req_url, body, headers, method='POST'):
+            nonlocal media_request_count
+            response = base_http(req_url, body, headers, method)
+            parsed = urlparse(str(req_url))
+            req_headers = headers or {}
+            has_range = any(k.lower() == 'range' for k in req_headers)
+            is_media = has_range or parsed.path.lower().endswith(('.m4s', '.mp4', '.m4a', '.ts'))
+            if is_media:
+                media_request_count += 1
+            else:
+                control_requests.append({
+                    'method': str(method).upper(),
+                    'host': parsed.hostname or '',
+                    'path': parsed.path or '/',
+                    'status': getattr(response, 'status', None),
+                })
+            return response
+
+        client = self.store_client(store_profile, sap=None)
+        if hasattr(client, 'http') and callable(getattr(client, 'http', None)):
+            client.http = traced_http
+
+        if normalized_source == 'enhanced-hls':
+            sap = self.open_sap(client)
+            client.sap = sap
+
+        session = (
+            load_store_session(Path(session_path).expanduser())
+            if session_path is not None
+            else self.store_session(client)
+        )
+        if not session.guid and getattr(store_profile, 'guid', None):
+            session.guid = store_profile.guid
+
+        link = parse_link(url)
+        adam_id = link.track_id or link.resource_id
+        certificate = _fps_certificate(self, cert_path=cert_path)
+        target = out or 'out.mp4'
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+
+        if normalized_source == 'subplayback':
+            cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
+            cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
+            cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
+            if cookie_hdr:
+                cdn_headers['Cookie'] = cookie_hdr
+
+            doc = dispatch_document(client, session, store_profile, adam_id)
+            master_url = dispatch_playlist_url(doc)
+            disp_ckc = dispatch_content_key(doc)
+            variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
+            media = fetch_media_playlist(traced_http, variant_url, headers=cdn_headers)
+
+            unique_uris: list[str] = []
+            for part in (getattr(media, 'parts', ()) or ()):
+                if part.key and part.key.uri and part.key.uri not in unique_uris:
+                    unique_uris.append(part.key.uri)
+            if not unique_uris and media.key and media.key.uri:
+                unique_uris.append(media.key.uri)
+            if not unique_uris:
+                raise ConfigError('media playlist has no key URI')
+
+            effective_guid = getattr(store_profile, 'guid', None) or session.guid or store_profile.store_id
+            keys_by_uri = {}
+            for uri in unique_uris:
+                keys_by_uri[uri] = request_ckc(
+                    client, session, uri, adam_id, certificate, effective_guid,
+                    spck=spck, seed=seed,
+                    ckc=disp_ckc if (disp_ckc and len(unique_uris) == 1) else None,
+                )
+            primary = keys_by_uri[unique_uris[-1]]
+            path = download_and_decrypt(
+                traced_http, media, primary.key, primary.iv, variant_url, target,
+                headers=cdn_headers, keys_by_uri=keys_by_uri,
+            )
+            return {
+                'source': normalized_source,
+                'link': link.to_dict(),
+                'quality': quality,
+                'variant': variant.uri,
+                'key_uri': primary.key_uri,
+                'key_uris': list(keys_by_uri.keys()),
+                'output': str(path),
+                'bytes': path.stat().st_size,
+                'control_requests': control_requests,
+                'media_request_count': media_request_count,
+            }
+
+        developer_token = request_developer_token(client, session, self.http)
+        media_token = request_media_user_token(client, session, developer_token, self.clock.now())
+        master_url = request_master_playlist(
+            traced_http, developer_token, media_token, adam_id, self.user_agent,
+        )
+        variant, variant_url = select_variant(traced_http, master_url, quality)
+        media = fetch_media_playlist(traced_http, variant_url)
+        if media.key is None:
+            raise ConfigError('media playlist has no key URI')
+        material = request_ckc(
+            client, session, media.key.uri, adam_id, certificate, store_profile.store_id,
+            spck=spck, seed=seed,
+        )
+        path = download_and_decrypt(traced_http, media, material.key, material.iv,
+                                    variant_url, target)
+        return {
+            'source': normalized_source,
+            'link': link.to_dict(),
+            'quality': quality,
+            'variant': variant.uri,
+            'key_uri': material.key_uri,
+            'key_uris': [material.key_uri],
+            'output': str(path),
+            'bytes': path.stat().st_size,
+            'control_requests': control_requests,
+            'media_request_count': media_request_count,
+        }
+
+def _json_safe(value):
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(bytes(value)).decode('ascii')
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return value.isoformat()
+    return value
+
+
+def _parse_legacy_session(value: str):
+    stripped = value.lstrip('\ufeff').strip()
+    if not stripped:
+        return value
+    candidates: list[bytes] = []
+    if stripped.startswith('<?xml') or stripped.startswith('<plist'):
+        candidates.append(stripped.encode('utf-8'))
+    if value.startswith('bplist'):
+        try:
+            candidates.append(value.encode('latin-1'))
+        except UnicodeEncodeError:
+            pass
+    compact = ''.join(stripped.split())
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+        if decoded:
+            candidates.append(decoded)
+    except (ValueError, binascii.Error):
+        pass
+    for raw in candidates:
+        try:
+            parsed = plistlib.loads(raw)
+        except Exception:
+            continue
+        return _json_safe(parsed)
+    return value
+
+
+def _normalize_run_source(source: str) -> str:
+    if source in ('subplayback', 'subplayback-dispatch'):
+        return 'subplayback'
+    if source == 'enhanced-hls':
+        return 'enhanced-hls'
+    raise ConfigError('unknown playback source: ' + str(source))
+
+
+def _fps_certificate(runtime: 'Runtime', cert_path=None) -> bytes:
+    path = Path(cert_path).expanduser() if cert_path is not None else (runtime.state_dir / 'fps_cert.der')
+    if not path.exists():
+        raise ConfigError('place the FPS certificate bundle at ' + str(path))
+    return path.read_bytes()
