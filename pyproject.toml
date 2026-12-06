@@ -9,9 +9,23 @@ description = "Pure Python key acquisition and sample decryption toolkit."
 readme = "README.md"
 license = {text = "AGPL-3.0-only"}
 requires-python = ">=3.10"
+authors = [{ name = "WorldObservationLog" }]
+keywords = ["audio", "decryption", "fairplay", "spc", "ckc", "hls", "pure-python"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: GNU Affero General Public License v3 (AGPLv3)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio",
+    "Topic :: Security :: Cryptography",
+]
 dependencies = [
     "cryptography>=41.0",
-    "kotone>=0.1.0",
+    "kotone @ git+https://github.com/SyngUp/Kotone.git",
     "httpx[http2]>=0.27",
 ]
 
@@ -22,6 +36,11 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 hiro = "hiro.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/SyngUp/Hiro"
+Repository = "https://github.com/SyngUp/Hiro.git"
+Issues = "https://github.com/SyngUp/Hiro/issues"
 
 [tool.setuptools.packages.find]
 where = ["."]

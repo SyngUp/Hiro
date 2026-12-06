@@ -11,8 +11,18 @@ from email.utils import parsedate_to_datetime
 import httpx
 
 from .errors import ClockError, NetError, ssl_error_hint
+from .log import get_logger, sanitize_url
 
 DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+DEFAULT_RETRIES = 2
+DEFAULT_BACKOFF_BASE = 0.5
+_RETRYABLE_METHODS = frozenset({'GET', 'HEAD'})
+_RETRYABLE_EXCEPTIONS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+)
+_log = get_logger('net')
 
 _ORIGINAL_SSL_CONTEXT = ssl.SSLContext
 _TRUSTSTORE_INJECTED = False
@@ -121,6 +131,14 @@ def _is_ssl_cert_error(error: BaseException) -> bool:
     return False
 
 
+def _is_retryable_error(error: BaseException) -> bool:
+    if not isinstance(error, _RETRYABLE_EXCEPTIONS):
+        return False
+    if _is_ssl_cert_error(error):
+        return False
+    return True
+
+
 def _merge_headers(user_agent: str, headers: dict | None) -> dict[str, str]:
     defaults = (
         ('User-Agent', user_agent),
@@ -189,10 +207,18 @@ class Clock:
 class HttpClient:
     def __init__(self, clock: Clock | None = None, timeout: float = 30.0,
                  user_agent: str = DEFAULT_UA, proxy: str | None = None,
-                 cafile: str | None = None, insecure: bool = False) -> None:
+                 cafile: str | None = None, insecure: bool = False,
+                 retries: int = DEFAULT_RETRIES,
+                 backoff_base: float = DEFAULT_BACKOFF_BASE) -> None:
+        if retries < 0:
+            raise ValueError('retries must be >= 0')
+        if backoff_base < 0:
+            raise ValueError('backoff_base must be >= 0')
         self.clock = clock or Clock()
         self.timeout = timeout
         self.user_agent = user_agent
+        self.retries = int(retries)
+        self.backoff_base = float(backoff_base)
         self.context, self.truststore_active = _build_ssl_context(cafile, insecure)
         self.proxy = proxy
         self.http2 = _http2_available()
@@ -217,32 +243,55 @@ class HttpClient:
         self.close()
 
     def request(self, method: str, url: str, *, headers: dict | None = None,
-                body: bytes | None = None) -> Response:
+                body: bytes | None = None, retries: int | None = None) -> Response:
         method_upper = method.upper()
         merged = _merge_headers(self.user_agent, headers)
         content = None if (method_upper in ('GET', 'HEAD') and not body) else body
         follow_redirects = method_upper in ('GET', 'HEAD')
-        try:
-            reply = self._client.request(
-                method_upper,
-                url,
-                headers=merged,
-                content=content,
-                timeout=self.timeout,
-                follow_redirects=follow_redirects,
-            )
-        except httpx.TimeoutException as error:
-            detail = str(error) or error.__class__.__name__
-            reason = ('timeout: ' + detail)[:160]
-            raise NetError('transport failure', url=url, reason=reason) from error
-        except (httpx.HTTPError, ssl.SSLError, OSError) as error:
-            detail = (str(error) or error.__class__.__name__)[:160]
-            if _is_ssl_cert_error(error):
-                hint = ssl_error_hint(truststore_available=self.truststore_active)
-                reason = f'{detail}; {hint}'
-            else:
-                reason = detail
-            raise NetError('transport failure', url=url, reason=reason) from error
+        configured_retries = self.retries if retries is None else int(retries)
+        if configured_retries < 0:
+            raise ValueError('retries must be >= 0')
+        max_retries = configured_retries if method_upper in _RETRYABLE_METHODS else 0
+
+        attempt = 0
+        while True:
+            try:
+                reply = self._client.request(
+                    method_upper,
+                    url,
+                    headers=merged,
+                    content=content,
+                    timeout=self.timeout,
+                    follow_redirects=follow_redirects,
+                )
+                break
+            except (httpx.HTTPError, ssl.SSLError, OSError) as error:
+                if attempt < max_retries and _is_retryable_error(error):
+                    delay = self.backoff_base * (2 ** attempt)
+                    attempt += 1
+                    _log.debug(
+                        'retry %d/%d after %.2fs for %s %s (%s)',
+                        attempt,
+                        max_retries,
+                        delay,
+                        method_upper,
+                        sanitize_url(url),
+                        error.__class__.__name__,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                if isinstance(error, httpx.TimeoutException):
+                    detail = str(error) or error.__class__.__name__
+                    reason = ('timeout: ' + detail)[:160]
+                    raise NetError('transport failure', url=url, reason=reason) from error
+                detail = (str(error) or error.__class__.__name__)[:160]
+                if _is_ssl_cert_error(error):
+                    hint = ssl_error_hint(truststore_available=self.truststore_active)
+                    reason = f'{detail}; {hint}'
+                else:
+                    reason = detail
+                raise NetError('transport failure', url=url, reason=reason) from error
 
         raw_headers = tuple(reply.headers.multi_items())
         reply_headers = dict(raw_headers)

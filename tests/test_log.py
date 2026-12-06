@@ -240,12 +240,14 @@ class PipelineAndRuntimeProgressTests(unittest.TestCase):
                 self.assertIn(marker, info_out)
             self.assertNotIn("[DEBUG]", info_out)
 
+            (rt_test.state / "out.mp4").unlink(missing_ok=True)
             buf_dbg = io.StringIO()
             setup_logging(verbose=True, quiet=False, stream=buf_dbg)
             rt_test.test_run_produces_plaintext()
             dbg_out = buf_dbg.getvalue()
             self.assertIn("[DEBUG] HTTP ", dbg_out)
 
+            (rt_test.state / "out.mp4").unlink(missing_ok=True)
             buf_quiet = io.StringIO()
             setup_logging(verbose=False, quiet=True, stream=buf_quiet)
             rt_test.test_run_produces_plaintext()

@@ -183,29 +183,12 @@ def _doctor(args) -> int:
                           insecure=args.insecure)
         print(json.dumps(probe_endpoints(http), indent=2, ensure_ascii=False))
         return 0
-    from .backends import available_backends
-    from .chain import PLAYBACK_SOURCES
-    sources = {name: {'available': source.available, 'missing': list(source.missing)}
-               for name, source in PLAYBACK_SOURCES.items()}
-    backends = {name: {'available': ok, 'missing': list(missing)}
-                for name, (ok, missing) in available_backends().items()}
-    port_backend = backends.get('port', {'available': False, 'missing': ['port']})
-    print(json.dumps({'playback_sources': sources,
-                      'backends': backends,
-                      'key_sources': {'fps': {'available': True, 'missing': []},
-                                      'classic-fpc': {'available': False, 'missing': ['sbsync']}},
-                      'login': {'available': bool(port_backend.get('available', False)),
-                                'missing': list(port_backend.get('missing', [])),
-                                'session_output': 'session.json',
-                                'flows': ['gsa-pet', 'store-password'],
-                                'two_factor': ['trusted-device', 'sms'],
-                                'platforms': ['android', 'macos']},
-                      'device': {'available': True,
-                                 'missing': [],
-                                 'commands': ['new', 'import', 'list', 'show', 'verify', 'export', 'remove'],
-                                 'formats': ['hiro', 'reference']},
-                      'sms_verification': {'available': False, 'missing': ['sms flow']}},
-                     indent=2))
+    from .doctor import build_doctor_report
+    report = build_doctor_report(
+        state_dir=getattr(args, 'state', str(DEFAULT_STATE)),
+        cert_path=getattr(args, 'cert', None),
+    )
+    print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -368,6 +351,8 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--net", action="store_true", help="Probe remote endpoints over the network.")
     doctor.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     doctor.add_argument("--cacert", help="Custom CA certificate bundle path.")
+    doctor.add_argument("--state", default=str(DEFAULT_STATE), help="Account/store state directory to inspect (default: state).")
+    doctor.add_argument("--cert", default=None, help="Optional FPS certificate DER path to validate.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     doctor.set_defaults(func=_doctor)
     _attach_logging_to_subparsers(parser)

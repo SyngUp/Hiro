@@ -21,20 +21,28 @@ decrypt audio streams in pure Python.
 
 ## Install
 
-Requires Python 3.10+, `cryptography>=41.0`, and `kotone>=0.1.0`.
+Requires Python 3.10+, `git`, `cryptography>=41.0`, `httpx[http2]>=0.27`, and `kotone`
+(fetched automatically via PEP 508 Git direct dependency from
+`https://github.com/SyngUp/Kotone.git`; requires access to the `SyngUp/Kotone` repository).
 
 ```bash
 python -m venv .venv
-# Windows PowerShell
+# Windows PowerShell (automatically installs kotone from Git)
 .venv\Scripts\python.exe -m pip install -e .
 # Linux / macOS
 .venv/bin/python -m pip install -e .
 ```
 
-Optional accelerated AES support:
+If you install from a wheel with `--no-deps` or want to pre-install `kotone` first:
 
 ```bash
-pip install -e ".[fast-aes]"
+pip install git+https://github.com/SyngUp/Kotone.git
+```
+
+Optional accelerated AES and system CA trust support:
+
+```bash
+pip install -e ".[fast-aes,system-ca]"
 ```
 
 Check the installation:
@@ -113,7 +121,7 @@ hiro run "<media-link>" \
 | `hiro run <url>` | Resolve a media link, auto-fetch/cache FPS cert if missing, acquire keys, and write decrypted media (`--quality`, `-o/--out`, `--state`, `--store-state`, `--session`, `--cert` override). |
 | `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`). |
 | `hiro device <subcmd>` | Manage device directories: `new`, `import`, `list`, `show`, `verify`, `export`, `remove`. |
-| `hiro doctor` | Inspect local capabilities; pass `--net` to probe remote endpoints. |
+| `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN). |
 | `hiro identity` | Derive device identifiers offline from `--username` or `--android-id`. |
 | `hiro link <url>` | Parse a media URL into resource identifiers. |
 | `hiro spc` | Build an SPC v2 message and matching session materials (`--cert`, `--key-uri`, `--adam-id`, `-o/--out`). |

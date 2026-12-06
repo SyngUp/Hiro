@@ -18,20 +18,28 @@
 
 ## 安装
 
-需要 Python 3.10+、`cryptography>=41.0` 与 `kotone>=0.1.0`。
+需要 Python 3.10+、`git`、`cryptography>=41.0`、`httpx[http2]>=0.27` 与 `kotone`
+（`kotone` 不在 PyPI 上，通过 PEP 508 Git 直接引用从 `https://github.com/SyngUp/Kotone.git`
+自动拉取安装，需要本机可用 `git` 及 `SyngUp/Kotone` 仓库访问权限）。
 
 ```bash
 python -m venv .venv
-# Windows PowerShell
+# Windows PowerShell（安装时自动从 Git 拉取 kotone）
 .venv\Scripts\python.exe -m pip install -e .
 # Linux / macOS
 .venv/bin/python -m pip install -e .
 ```
 
-可选加速 AES 依赖：
+如使用 `--no-deps` 安装离线 wheel 或需提前单独安装 `kotone`：
 
 ```bash
-pip install -e ".[fast-aes]"
+pip install git+https://github.com/SyngUp/Kotone.git
+```
+
+可选加速 AES 与系统证书信任依赖：
+
+```bash
+pip install -e ".[fast-aes,system-ca]"
 ```
 
 验证安装：
@@ -105,7 +113,7 @@ hiro run "<media-link>" \
 | `hiro run <url>` | 解析媒体链接、缺证书时自动拉取缓存、获取密钥并输出解密媒体（`--quality`、`-o/--out`、`--state`、`--store-state`、`--session`、`--cert` 覆盖）。 |
 | `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`）。 |
 | `hiro device <subcmd>` | 管理设备目录：`new`、`import`、`list`、`show`、`verify`、`export`、`remove`。 |
-| `hiro doctor` | 检查本地能力就绪状态；传入 `--net` 时探测远端连通性。 |
+| `hiro doctor` | 检查本地能力就绪状态；`--state <dir>` / `--cert <path>` 检查工作区就绪；`--net` 探测五个远端端点（bag、GSA lookup、AMP web、播放主机、证书 CDN）。 |
 | `hiro identity` | 根据 `--username` 或 `--android-id` 离线派生设备标识。 |
 | `hiro link <url>` | 解析媒体链接中的资源标识。 |
 | `hiro spc` | 构建 SPC v2 请求消息与会话材料（`--cert`、`--key-uri`、`--adam-id`、`-o/--out`）。 |

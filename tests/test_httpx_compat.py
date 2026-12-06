@@ -358,5 +358,228 @@ class HttpxLocalServerTests(unittest.TestCase):
                 thread.join(timeout=2.0)
 
 
+
+
+class HttpRetryBackoffTests(unittest.TestCase):
+    def test_get_retries_on_connect_error_connect_timeout_and_read_timeout_then_succeeds(self):
+        exc_types = [
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.ReadTimeout,
+        ]
+        for exc_cls in exc_types:
+            with self.subTest(exc=exc_cls.__name__):
+                attempts = 0
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    nonlocal attempts
+                    attempts += 1
+                    if attempts <= 2:
+                        raise exc_cls('transient failure', request=request)
+                    return httpx.Response(
+                        200,
+                        headers=[
+                            ('Date', 'Wed, 21 Oct 2015 07:28:00 GMT'),
+                            ('Set-Cookie', 'a=1; Path=/'),
+                            ('Set-Cookie', 'b=2; Path=/; HttpOnly'),
+                        ],
+                        content=b'recovered',
+                    )
+
+                sleeps: list[float] = []
+                with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+                    with _make_client_with_handler(handler) as client:
+                        resp = client.get('https://example.com/retry-ok')
+
+                self.assertEqual(attempts, 3)
+                self.assertEqual(sleeps, [0.5, 1.0])
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.body, b'recovered')
+                cookies = [v for k, v in resp.raw_headers if k.lower() == 'set-cookie']
+                self.assertEqual(cookies, ['a=1; Path=/', 'b=2; Path=/; HttpOnly'])
+
+    def test_head_retries_with_exponential_backoff(self):
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ConnectTimeout('connect timeout', request=request)
+            return httpx.Response(200, headers={'Content-Length': '123'})
+
+        sleeps: list[float] = []
+        with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+            with _make_client_with_handler(handler) as client:
+                resp = client.request('HEAD', 'https://example.com/resource')
+
+        self.assertEqual(attempts, 2)
+        self.assertEqual(sleeps, [0.5])
+        self.assertEqual(resp.status, 200)
+
+    def test_get_exhausts_retries_and_maps_to_net_error(self):
+        for exc_cls, expect_timeout_prefix in (
+            (httpx.ReadTimeout, True),
+            (httpx.ConnectError, False),
+        ):
+            with self.subTest(exc=exc_cls.__name__):
+                attempts = 0
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    nonlocal attempts
+                    attempts += 1
+                    raise exc_cls('still failing', request=request)
+
+                sleeps: list[float] = []
+                with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+                    with _make_client_with_handler(handler) as client:
+                        with self.assertRaises(NetError) as ctx:
+                            client.get('https://example.com/always-fail')
+
+                self.assertEqual(attempts, 3)
+                self.assertEqual(sleeps, [0.5, 1.0])
+                reason = str(ctx.exception.detail.get('reason', ''))
+                if expect_timeout_prefix:
+                    self.assertTrue(reason.startswith('timeout:'))
+                else:
+                    self.assertIn('still failing', reason)
+
+    def test_non_idempotent_methods_never_auto_retry(self):
+        for method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            for exc_cls in (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout):
+                with self.subTest(method=method, exc=exc_cls.__name__):
+                    attempts = 0
+
+                    def handler(request: httpx.Request) -> httpx.Response:
+                        nonlocal attempts
+                        attempts += 1
+                        raise exc_cls('side-effect call failed', request=request)
+
+                    sleeps: list[float] = []
+                    with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+                        with _make_client_with_handler(handler) as client:
+                            with self.assertRaises(NetError):
+                                client.request(method, 'https://example.com/dispatch', body=b'payload')
+
+                    self.assertEqual(attempts, 1)
+                    self.assertEqual(sleeps, [])
+
+    def test_non_retryable_errors_and_ssl_cert_error_never_retry(self):
+        def make_ssl_connect_error(request: httpx.Request) -> Exception:
+            cause = ssl.SSLCertVerificationError(1, '[SSL: CERTIFICATE_VERIFY_FAILED] bad cert')
+            err = httpx.ConnectError(str(cause), request=request)
+            err.__cause__ = cause
+            return err
+
+        cases = [
+            ('WriteTimeout', lambda req: httpx.WriteTimeout('write timed out', request=req)),
+            ('PoolTimeout', lambda req: httpx.PoolTimeout('pool exhausted', request=req)),
+            ('RemoteProtocolError', lambda req: httpx.RemoteProtocolError('bad framing', request=req)),
+            ('SSLConnectError', make_ssl_connect_error),
+        ]
+        for name, factory in cases:
+            with self.subTest(case=name):
+                attempts = 0
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    nonlocal attempts
+                    attempts += 1
+                    raise factory(request)
+
+                sleeps: list[float] = []
+                with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+                    with _make_client_with_handler(handler) as client:
+                        with self.assertRaises(NetError) as ctx:
+                            client.get('https://example.com/non-retryable')
+
+                self.assertEqual(attempts, 1)
+                self.assertEqual(sleeps, [])
+                if name == 'SSLConnectError':
+                    self.assertIn('--cacert', str(ctx.exception))
+
+    def test_http_5xx_and_4xx_responses_are_not_retried(self):
+        for status in (429, 500, 502, 503):
+            with self.subTest(status=status):
+                attempts = 0
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    nonlocal attempts
+                    attempts += 1
+                    return httpx.Response(status, content=b'err')
+
+                sleeps: list[float] = []
+                with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+                    with _make_client_with_handler(handler) as client:
+                        resp = client.get('https://example.com/status')
+
+                self.assertEqual(attempts, 1)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(resp.status, status)
+
+    def test_custom_retries_backoff_override_and_validation(self):
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            raise httpx.ConnectError('down', request=request)
+
+        sleeps: list[float] = []
+        with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+            with _make_client_with_handler(handler, retries=3, backoff_base=0.25) as client:
+                with self.assertRaises(NetError):
+                    client.get('https://example.com/down')
+        self.assertEqual(attempts, 4)
+        self.assertEqual(sleeps, [0.25, 0.5, 1.0])
+
+        attempts = 0
+        sleeps.clear()
+        with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+            with _make_client_with_handler(handler, retries=2, backoff_base=0.5) as client:
+                with self.assertRaises(NetError):
+                    client.request('GET', 'https://example.com/down', retries=1)
+        self.assertEqual(attempts, 2)
+        self.assertEqual(sleeps, [0.5])
+
+        attempts = 0
+        sleeps.clear()
+        with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
+            with _make_client_with_handler(handler, retries=0) as client:
+                with self.assertRaises(NetError):
+                    client.get('https://example.com/down')
+        self.assertEqual(attempts, 1)
+        self.assertEqual(sleeps, [])
+
+        with self.assertRaises(ValueError):
+            HttpClient(retries=-1)
+        with self.assertRaises(ValueError):
+            HttpClient(backoff_base=-0.1)
+
+    def test_cdn_clock_isolation_preserved_across_retries(self):
+        main_clock = Clock(offset=0.0)
+        cdn_clock = Clock(offset=0.0)
+        cdn_attempts = 0
+
+        def cdn_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal cdn_attempts
+            cdn_attempts += 1
+            if cdn_attempts == 1:
+                raise httpx.ConnectError('cdn hiccup', request=request)
+            return httpx.Response(
+                200,
+                headers={'Date': 'Thu, 01 Jan 2026 00:00:00 GMT'},
+                content=b'cert',
+            )
+
+        with mock.patch.object(net_mod.time, 'sleep'):
+            with _make_client_with_handler(cdn_handler, clock=cdn_clock) as cdn_client:
+                resp = cdn_client.get('https://cdn.example.com/cert.der')
+
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(cdn_attempts, 2)
+        self.assertEqual(main_clock.offset, 0.0)
+        self.assertNotEqual(cdn_clock.offset, 0.0)
+
+
 if __name__ == '__main__':
     unittest.main()

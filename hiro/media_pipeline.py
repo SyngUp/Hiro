@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import errno
+import os
 from pathlib import Path
 
 from .crypto import BLOCK, cbc_encrypt
@@ -65,11 +67,86 @@ def decrypt_media(init: bytes, segments, key: bytes, iv: bytes | None = None, *,
     return bytes(out)
 
 
-def write_plaintext(path, init: bytes, segments, key: bytes, iv: bytes | None = None, *, strip: bool = True) -> Path:
-    data = decrypt_media(init, segments, key, iv, strip=strip)
+def part_path_for(path) -> Path:
+    """Return the temporary .part path co-located with the target output file."""
     target = Path(path)
+    return target.with_name(target.name + '.part')
+
+
+def _refuse_overwrite(target: Path) -> MediaError:
+    return MediaError(
+        'output file already exists; refusing to overwrite '
+        '(remove the existing file, choose another output path, or pass overwrite=True)',
+        path=str(target),
+    )
+
+
+def _check_output_target(target: Path, *, overwrite: bool) -> None:
+    if target.is_dir():
+        raise MediaError('output path is a directory', path=str(target))
+    if not overwrite and (target.exists() or target.is_symlink()):
+        raise _refuse_overwrite(target)
+
+
+def _cleanup_part(part: Path) -> None:
+    try:
+        part.unlink()
+    except OSError:
+        pass
+
+
+def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
+    if overwrite:
+        os.replace(part, target)
+        return
+    if target.exists() or target.is_symlink():
+        raise _refuse_overwrite(target)
+    if os.name == 'nt':
+        try:
+            os.rename(part, target)
+            return
+        except FileExistsError as exc:
+            raise _refuse_overwrite(target) from exc
+    try:
+        os.link(part, target)
+    except FileExistsError as exc:
+        raise _refuse_overwrite(target) from exc
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+            raise
+        if target.exists() or target.is_symlink():
+            raise _refuse_overwrite(target) from exc
+        os.replace(part, target)
+        return
+    _cleanup_part(part)
+
+
+def write_plaintext(
+    path,
+    init: bytes,
+    segments,
+    key: bytes,
+    iv: bytes | None = None,
+    *,
+    strip: bool = True,
+    overwrite: bool = False,
+    keep_part_on_error: bool = False,
+) -> Path:
+    target = Path(path)
+    _check_output_target(target, overwrite=overwrite)
+    data = decrypt_media(init, segments, key, iv, strip=strip)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
+    part = part_path_for(target)
+    try:
+        with part.open('wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _commit_part(part, target, overwrite=overwrite)
+    except BaseException:
+        if not keep_part_on_error:
+            _cleanup_part(part)
+        raise
     return target
 
 
@@ -83,13 +160,17 @@ def write_plaintext_stream(
     strip: bool = True,
     segment_keys=None,
     total_segments: int | None = None,
+    overwrite: bool = False,
+    keep_part_on_error: bool = False,
 ) -> Path:
     # Same output as write_plaintext, but one segment is held in memory at a time,
     # which matters for full-length lossless tracks. When segment_keys is given,
     # it yields one (key, iv) pair per segment for playlists with key rotation.
-    tencs = _require_tenc_entries(init)
     target = Path(path)
+    _check_output_target(target, overwrite=overwrite)
+    tencs = _require_tenc_entries(init)
     target.parent.mkdir(parents=True, exist_ok=True)
+    part = part_path_for(target)
     key_iter = iter(segment_keys) if segment_keys is not None else None
     total = total_segments if total_segments is not None else _STREAM_TOTAL_SEGMENTS.get()
     if total is None and hasattr(segments, '__len__'):
@@ -102,25 +183,35 @@ def write_plaintext_stream(
     written_bytes = len(init_out)
     count = 0
     last_logged = 0
-    with target.open('wb') as handle:
-        handle.write(init_out)
-        for segment in segments:
-            count += 1
-            if key_iter is not None:
-                seg_key, seg_iv = next(key_iter)
-            else:
-                seg_key, seg_iv = key, iv
-            plain = decrypt_segment(segment, seg_key, tencs, seg_iv)
-            handle.write(plain)
-            written_bytes += len(plain)
-            if total is not None and total > 0:
-                if count % step == 0 or count == total:
-                    pct = min(100, int(round(count * 100.0 / total)))
-                    _log.info('segments: %d/%d (%d%%, %s)', count, total, pct, format_bytes(written_bytes))
+    try:
+        with part.open('wb') as handle:
+            handle.write(init_out)
+            handle.flush()
+            for segment in segments:
+                count += 1
+                if key_iter is not None:
+                    seg_key, seg_iv = next(key_iter)
+                else:
+                    seg_key, seg_iv = key, iv
+                plain = decrypt_segment(segment, seg_key, tencs, seg_iv)
+                handle.write(plain)
+                handle.flush()
+                written_bytes += len(plain)
+                if total is not None and total > 0:
+                    if count % step == 0 or count == total:
+                        pct = min(100, int(round(count * 100.0 / total)))
+                        _log.info('segments: %d/%d (%d%%, %s)', count, total, pct, format_bytes(written_bytes))
+                        last_logged = count
+                elif count % step == 0:
+                    _log.info('segments: %d downloaded/decrypted (%s)', count, format_bytes(written_bytes))
                     last_logged = count
-            elif count % step == 0:
-                _log.info('segments: %d downloaded/decrypted (%s)', count, format_bytes(written_bytes))
-                last_logged = count
+            handle.flush()
+            os.fsync(handle.fileno())
+        _commit_part(part, target, overwrite=overwrite)
+    except BaseException:
+        if not keep_part_on_error:
+            _cleanup_part(part)
+        raise
     if count > 0 and count != last_logged:
         if total is not None and total > 0:
             pct = min(100, int(round(count * 100.0 / total)))

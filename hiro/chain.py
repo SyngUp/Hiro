@@ -44,8 +44,14 @@ class PlaybackSource:
 
 
 ENHANCED_HLS = PlaybackSource(name='enhanced-hls', available=True)
-SUBPLAYBACK = PlaybackSource(name='subplayback-dispatch', available=True)
+SUBPLAYBACK = PlaybackSource(name='subplayback', available=True)
 PLAYBACK_SOURCES = {source.name: source for source in (ENHANCED_HLS, SUBPLAYBACK)}
+PLAYBACK_SOURCE_ALIASES = {'subplayback-dispatch': 'subplayback'}
+
+
+def resolve_playback_source(source: str) -> PlaybackSource | None:
+    canonical = PLAYBACK_SOURCE_ALIASES.get(source, source)
+    return PLAYBACK_SOURCES.get(canonical)
 
 
 @dataclass
@@ -154,7 +160,7 @@ def plan_chain(
     quality: str = 'alac',
     source: str = 'enhanced-hls',
 ) -> dict:
-    library = PLAYBACK_SOURCES.get(source)
+    library = resolve_playback_source(source)
     if library is None:
         raise UnsupportedPath('unknown playback source', source=source)
     library.require()

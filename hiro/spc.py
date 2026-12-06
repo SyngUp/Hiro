@@ -62,6 +62,16 @@ def _require_len(value: bytes, size: int, name: str) -> bytes:
     return value
 
 
+_KOTONE_INSTALL_HINT = (
+    'install it with `pip install git+https://github.com/SyngUp/Kotone.git` '
+    '(requires git and access to the SyngUp/Kotone repository)'
+)
+
+
+def _kotone_missing_error(action: str) -> SpcError:
+    return SpcError(f'kotone is required to {action}; {_KOTONE_INSTALL_HINT}')
+
+
 def build_spc(
     cert_der: bytes,
     key_uri: str,
@@ -79,7 +89,7 @@ def build_spc(
         from kotone import tllv as kotone_tllv
         from kotone import session_key as kotone_session_key
     except ImportError as error:
-        raise SpcError('kotone is required to build an SPC') from error
+        raise _kotone_missing_error('build an SPC') from error
 
     # The SPC key must be known after the fact to open the CKC the server
     # returns, so it is always chosen here rather than inside kotone.
@@ -109,9 +119,12 @@ def build_spc(
 
 
 def _parse_with_materials(spc_bytes: bytes, spck: bytes | None) -> SpcMaterials:
-    from kotone import container as kotone_container
-    from kotone import session_key as kotone_session_key
-    from kotone import tllv as kotone_tllv
+    try:
+        from kotone import container as kotone_container
+        from kotone import session_key as kotone_session_key
+        from kotone import tllv as kotone_tllv
+    except ImportError as error:
+        raise _kotone_missing_error('parse an SPC') from error
 
     if spck is None:
         raise SpcError('SPCK is required to read back the SPC payload')

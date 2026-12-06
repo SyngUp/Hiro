@@ -79,3 +79,183 @@ class SyntheticTests(unittest.TestCase):
     def test_decrypt_media_can_keep_init(self) -> None:
         data = decrypt_media(self.init, [self.segment], self.key, strip=False)
         self.assertTrue(data.startswith(self.init))
+
+
+class AtomicWriteAndOverwriteTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.key = bytes(range(16))
+        self.samples = [
+            bytes((index * 7) & 0xFF for index in range(64)),
+            bytes((index * 11) & 0xFF for index in range(32)),
+        ]
+        self.init = build_init()
+        self.seg1 = build_segment(self.samples, self.key)
+        self.seg2 = build_segment(self.samples, self.key)
+
+    def test_write_plaintext_stream_writes_part_then_commits_atomically(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'out.m4a'
+            part = part_path_for(target)
+            observed: list[tuple[bool, bool, int]] = []
+
+            def seg_gen():
+                yield self.seg1
+                observed.append((target.exists(), part.exists(), part.stat().st_size if part.exists() else 0))
+                yield self.seg2
+
+            written = write_plaintext_stream(target, self.init, seg_gen(), self.key)
+            self.assertEqual(written, target)
+            self.assertEqual(len(observed), 1)
+            self.assertFalse(observed[0][0], 'target must not exist mid-stream')
+            self.assertTrue(observed[0][1], '.part must exist mid-stream')
+            self.assertGreater(observed[0][2], 0)
+            self.assertTrue(target.exists())
+            self.assertFalse(part.exists(), '.part must not remain after commit')
+            self.assertEqual(target.read_bytes(), decrypt_media(self.init, [self.seg1, self.seg2], self.key))
+
+    def test_write_plaintext_commits_cleanly_without_part_residue(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import part_path_for, write_plaintext
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'track.m4a'
+            part = part_path_for(target)
+            write_plaintext(target, self.init, [self.seg1], self.key)
+            self.assertTrue(target.exists())
+            self.assertFalse(part.exists())
+            self.assertEqual(target.read_bytes(), decrypt_media(self.init, [self.seg1], self.key))
+
+    def test_refuse_overwrite_by_default_without_consuming_segments(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import part_path_for, write_plaintext, write_plaintext_stream
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'existing.m4a'
+            target.write_bytes(b'original-audio')
+            part = part_path_for(target)
+
+            with self.assertRaises(MediaError) as ctx_buf:
+                write_plaintext(target, self.init, [self.seg1], self.key)
+            self.assertIn('already exists', str(ctx_buf.exception))
+            self.assertIn('refusing to overwrite', str(ctx_buf.exception))
+            self.assertEqual(target.read_bytes(), b'original-audio')
+            self.assertFalse(part.exists())
+
+            consumed = 0
+
+            def seg_gen():
+                nonlocal consumed
+                consumed += 1
+                yield self.seg1
+
+            with self.assertRaises(MediaError) as ctx_stream:
+                write_plaintext_stream(target, self.init, seg_gen(), self.key)
+            self.assertIn('already exists', str(ctx_stream.exception))
+            self.assertEqual(consumed, 0, 'must refuse before pulling segments')
+            self.assertEqual(target.read_bytes(), b'original-audio')
+            self.assertFalse(part.exists())
+
+    def test_overwrite_true_replaces_existing_target(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import part_path_for, write_plaintext, write_plaintext_stream
+
+        expected = decrypt_media(self.init, [self.seg1], self.key)
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'replace.m4a'
+            target.write_bytes(b'stale')
+            write_plaintext(target, self.init, [self.seg1], self.key, overwrite=True)
+            self.assertEqual(target.read_bytes(), expected)
+            self.assertFalse(part_path_for(target).exists())
+
+            target.write_bytes(b'stale-2')
+            write_plaintext_stream(target, self.init, iter([self.seg1]), self.key, overwrite=True)
+            self.assertEqual(target.read_bytes(), expected)
+            self.assertFalse(part_path_for(target).exists())
+
+    def test_interrupted_stream_cleans_part_and_never_pollutes_target(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+
+        for exc in (RuntimeError('network dropped'), KeyboardInterrupt(), MediaError('bad segment')):
+            with self.subTest(exc=type(exc).__name__):
+                with tempfile.TemporaryDirectory() as root:
+                    target = Path(root) / 'abort.m4a'
+                    part = part_path_for(target)
+
+                    def failing_gen():
+                        yield self.seg1
+                        raise exc
+
+                    with self.assertRaises(type(exc)):
+                        write_plaintext_stream(target, self.init, failing_gen(), self.key)
+                    self.assertFalse(target.exists(), 'failed write must never create target')
+                    self.assertFalse(part.exists(), 'default error path must clean .part residue')
+
+    def test_keep_part_on_error_and_stale_part_recovery(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'recover.m4a'
+            part = part_path_for(target)
+
+            def failing_gen():
+                yield self.seg1
+                raise RuntimeError('interrupted')
+
+            with self.assertRaises(RuntimeError):
+                write_plaintext_stream(
+                    target, self.init, failing_gen(), self.key, keep_part_on_error=True
+                )
+            self.assertFalse(target.exists())
+            self.assertTrue(part.exists())
+            self.assertGreater(part.stat().st_size, 0)
+
+            # A subsequent run against the same target overwrites the stale .part cleanly.
+            write_plaintext_stream(target, self.init, [self.seg1, self.seg2], self.key)
+            self.assertTrue(target.exists())
+            self.assertFalse(part.exists())
+            self.assertEqual(target.read_bytes(), decrypt_media(self.init, [self.seg1, self.seg2], self.key))
+
+    def test_concurrent_target_creation_mid_stream_refuses_overwrite(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'race.m4a'
+            part = part_path_for(target)
+
+            def racing_gen():
+                yield self.seg1
+                target.write_bytes(b'external-winner')
+                yield self.seg2
+
+            with self.assertRaises(MediaError) as ctx:
+                write_plaintext_stream(target, self.init, racing_gen(), self.key)
+            self.assertIn('already exists', str(ctx.exception))
+            self.assertEqual(target.read_bytes(), b'external-winner')
+            self.assertFalse(part.exists())
+
+    def test_target_is_directory_raises_media_error(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import write_plaintext, write_plaintext_stream
+
+        with tempfile.TemporaryDirectory() as root:
+            dir_target = Path(root) / 'subdir'
+            dir_target.mkdir()
+            for overwrite in (False, True):
+                with self.assertRaises(MediaError):
+                    write_plaintext(dir_target, self.init, [self.seg1], self.key, overwrite=overwrite)
+                with self.assertRaises(MediaError):
+                    write_plaintext_stream(dir_target, self.init, [self.seg1], self.key, overwrite=overwrite)
