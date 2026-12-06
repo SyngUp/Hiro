@@ -42,10 +42,13 @@ from .live import (
     FPS_CERT_URL,
     download_and_decrypt,
     extract_dispatch_metadata,
+    extract_dispatch_verification_meta,
     fetch_amp_lyrics,
     fetch_artwork,
     fetch_fps_certificate,
     fetch_media_playlist,
+    fetch_media_playlist_with_info,
+    verify_downloaded_artifact,
     request_ckc,
     request_developer_token,
     request_master_playlist,
@@ -59,7 +62,9 @@ from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
 from .session import (
     classify_session_failure,
     format_session_expired_guidance,
+    format_subscription_error,
     inspect_relogin_readiness,
+    precheck_subscription,
     session_path_for,
     write_run_session,
 )
@@ -79,6 +84,19 @@ from .urls import (
     validate_name_template,
     validate_quality,
 )
+
+
+_DEFAULT_FETCH_MEDIA_PLAYLIST = fetch_media_playlist
+
+
+def _fetch_media_with_info(http, variant_url: str, headers: dict | None = None):
+    if fetch_media_playlist is _DEFAULT_FETCH_MEDIA_PLAYLIST:
+        return fetch_media_playlist_with_info(http, variant_url, headers=headers)
+    if headers is not None:
+        media = fetch_media_playlist(http, variant_url, headers=headers)
+    else:
+        media = fetch_media_playlist(http, variant_url)
+    return media, {}
 
 
 class _CallableClock:
@@ -469,7 +487,8 @@ class Runtime:
                              password_file=None, password_provider=None,
                              two_factor=None, verification=None,
                              use_pet: bool | None = None,
-                             login_platform: str | None = None) -> dict:
+                             login_platform: str | None = None,
+                             skip_precheck: bool = False) -> dict:
         normalized_source = _normalize_run_source(source)
         store_profile = self._require_store_profile(store_state=store_state)
         control_requests: list[dict] = []
@@ -531,6 +550,8 @@ class Runtime:
             },
             'relogin_attempted': False,
             'relogged_in': False,
+            'skip_precheck': bool(skip_precheck),
+            'precheck': None,
         }
 
         try:
@@ -555,6 +576,46 @@ class Runtime:
 
         self._fps_cert_logged = False
         return ctx
+
+    def _run_subscription_precheck(self, ctx: dict) -> dict:
+        cached = ctx.get('precheck')
+        if isinstance(cached, dict):
+            return cached
+        if ctx.get('skip_precheck'):
+            summary = {'skipped': True, 'ok': True, 'state': 'skipped', 'source': 'none', 'requests': 0}
+            ctx['precheck'] = summary
+            _log.info('precheck: skipped (--skip-precheck)')
+            return summary
+        while True:
+            result = precheck_subscription(ctx['client'], ctx['session'], now=self.clock.now())
+            if result.get('session_expired'):
+                failure_info = result.get('failure_info') or {'expired': True, 'reason': result.get('reason') or 'session expired'}
+                if self._handle_session_expired(ctx, failure_info):
+                    continue
+            if not result.get('ok', True):
+                message = format_subscription_error(result)
+                _log.error('%s', message)
+                raise ConfigError(
+                    message,
+                    code=f"subscription_{result.get('state') or 'invalid'}",
+                    subscription_state=result.get('state'),
+                    source=result.get('source'),
+                )
+            summary = {
+                'skipped': False,
+                'ok': True,
+                'state': result.get('state'),
+                'source': result.get('source'),
+                'raw_status': result.get('raw_status'),
+                'expires_at': result.get('expires_at'),
+                'requests': int(result.get('requests') or 0),
+            }
+            ctx['precheck'] = summary
+            if summary['state'] in ('active', 'account_ok'):
+                _log.info('precheck: ok (state=%s, source=%s)', summary['state'], summary['source'])
+            else:
+                _log.debug('precheck: %s (source=%s)', summary['state'], summary['source'])
+            return summary
 
     def _handle_session_expired(
         self,
@@ -872,7 +933,7 @@ class Runtime:
                     variant.audio or variant.codecs,
                     int(variant.bandwidth // 1000),
                 )
-                media = fetch_media_playlist(traced_http, variant_url, headers=cdn_headers)
+                media, media_info = _fetch_media_with_info(traced_http, variant_url, headers=cdn_headers)
 
                 unique_uris: list[str] = []
                 for part in (getattr(media, 'parts', ()) or ()):
@@ -937,6 +998,30 @@ class Runtime:
                         metadata=media_meta, faststart=faststart, concurrency=concurrency,
                     )
                 out_bytes = path.stat().st_size
+                dispatch_vmeta = extract_dispatch_verification_meta(doc)
+                declared_dur = (merged_track.duration_ms if merged_track else None) or dispatch_vmeta.get('duration_ms')
+                declared_sr = (merged_track.sample_rate if merged_track else None) or dispatch_vmeta.get('sample_rate')
+                variant_sr = getattr(variant, 'sample_rate', 0) or None
+                verification = verify_downloaded_artifact(
+                    path,
+                    declared_duration_ms=declared_dur,
+                    playlist_duration_ms=media_info.get('playlist_duration_ms'),
+                    declared_sample_rate=declared_sr,
+                    variant_sample_rate=variant_sr,
+                    declared_file_size=dispatch_vmeta.get('asset_file_size'),
+                    expected_stream_bytes=media_info.get('expected_ranged_bytes'),
+                    chunks_info=dispatch_vmeta.get('chunks'),
+                    is_hls_stream=True,
+                )
+                for warn in verification['warnings']:
+                    _log.warning('verify: %s', warn)
+                if verification['ok'] and (verification['actual'].get('duration_ms') or verification['actual'].get('sample_rate')):
+                    _log.info(
+                        'verify: ok (duration=%s, sample_rate=%s, bytes=%d)',
+                        f"{verification['actual']['duration_ms'] / 1000.0:.2f}s" if verification['actual'].get('duration_ms') else '-',
+                        verification['actual'].get('sample_rate') or '-',
+                        out_bytes,
+                    )
                 _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
                 return {
                     'source': normalized_source,
@@ -953,6 +1038,8 @@ class Runtime:
                     'faststart': bool(faststart),
                     'concurrency': concurrency,
                     'relogged_in': bool(ctx.get('relogged_in', False)),
+                    'precheck': ctx.get('precheck'),
+                    'verification': verification,
                     'control_requests': ctx['control_requests'],
                     'media_request_count': ctx['stats']['media_request_count'],
                     'fps_cert': cert_info,
@@ -982,7 +1069,7 @@ class Runtime:
                 variant.audio or variant.codecs,
                 int(variant.bandwidth // 1000),
             )
-            media = fetch_media_playlist(traced_http, variant_url)
+            media, media_info = _fetch_media_with_info(traced_http, variant_url)
             if media.key is None:
                 raise ConfigError('media playlist has no key URI')
             part_count = len(getattr(media, 'parts', ()) or media.segments)
@@ -1023,6 +1110,27 @@ class Runtime:
                     metadata=media_meta, faststart=faststart, concurrency=concurrency,
                 )
             out_bytes = path.stat().st_size
+            declared_dur = resolved_track.duration_ms if resolved_track else None
+            declared_sr = resolved_track.sample_rate if resolved_track else None
+            variant_sr = getattr(variant, 'sample_rate', 0) or None
+            verification = verify_downloaded_artifact(
+                path,
+                declared_duration_ms=declared_dur,
+                playlist_duration_ms=media_info.get('playlist_duration_ms'),
+                declared_sample_rate=declared_sr,
+                variant_sample_rate=variant_sr,
+                expected_stream_bytes=media_info.get('expected_ranged_bytes'),
+                is_hls_stream=True,
+            )
+            for warn in verification['warnings']:
+                _log.warning('verify: %s', warn)
+            if verification['ok'] and (verification['actual'].get('duration_ms') or verification['actual'].get('sample_rate')):
+                _log.info(
+                    'verify: ok (duration=%s, sample_rate=%s, bytes=%d)',
+                    f"{verification['actual']['duration_ms'] / 1000.0:.2f}s" if verification['actual'].get('duration_ms') else '-',
+                    verification['actual'].get('sample_rate') or '-',
+                    out_bytes,
+                )
             _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
             return {
                 'source': normalized_source,
@@ -1039,6 +1147,8 @@ class Runtime:
                 'faststart': bool(faststart),
                 'concurrency': concurrency,
                 'relogged_in': bool(ctx.get('relogged_in', False)),
+                'precheck': ctx.get('precheck'),
+                'verification': verification,
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
@@ -1058,7 +1168,8 @@ class Runtime:
             relogin: bool = False, email: str | None = None,
             password_file=None, password_provider=None,
             two_factor=None, verification=None,
-            use_pet: bool | None = None, login_platform: str | None = None) -> dict:
+            use_pet: bool | None = None, login_platform: str | None = None,
+            skip_precheck: bool = False) -> dict:
         quality = validate_quality(quality)
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
@@ -1071,7 +1182,9 @@ class Runtime:
             password_file=password_file, password_provider=password_provider,
             two_factor=two_factor, verification=verification,
             use_pet=use_pet, login_platform=login_platform,
+            skip_precheck=skip_precheck,
         )
+        self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
         link = parse_link(url)
@@ -1189,6 +1302,7 @@ class Runtime:
                 'failed': failed,
                 'concurrency': concurrency,
                 'relogged_in': bool(ctx.get('relogged_in', False)),
+                'precheck': ctx.get('precheck'),
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
@@ -1237,7 +1351,8 @@ class Runtime:
                   relogin: bool = False, email: str | None = None,
                   password_file=None, password_provider=None,
                   two_factor=None, verification=None,
-                  use_pet: bool | None = None, login_platform: str | None = None) -> dict:
+                  use_pet: bool | None = None, login_platform: str | None = None,
+                  skip_precheck: bool = False) -> dict:
         quality = validate_quality(quality)
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
@@ -1256,7 +1371,9 @@ class Runtime:
             password_file=password_file, password_provider=password_provider,
             two_factor=two_factor, verification=verification,
             use_pet=use_pet, login_platform=login_platform,
+            skip_precheck=skip_precheck,
         )
+        self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
         _, cert_info = self._ensure_run_certificate(ctx)
@@ -1403,6 +1520,7 @@ class Runtime:
             'failed': failed,
             'concurrency': concurrency,
             'relogged_in': bool(ctx.get('relogged_in', False)),
+            'precheck': ctx.get('precheck'),
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
@@ -1437,6 +1555,9 @@ def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack |
         artwork_height=primary.artwork_height or fallback.artwork_height,
         has_lyrics=primary.has_lyrics or fallback.has_lyrics,
         isrc=primary.isrc or fallback.isrc,
+        duration_ms=primary.duration_ms if primary.duration_ms is not None else fallback.duration_ms,
+        sample_rate=primary.sample_rate if primary.sample_rate is not None else fallback.sample_rate,
+        bit_rate=primary.bit_rate if primary.bit_rate is not None else fallback.bit_rate,
     )
 
 

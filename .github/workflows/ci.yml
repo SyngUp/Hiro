@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Verify KOTONE_TOKEN secret is configured
+        env:
+          KOTONE_TOKEN: ${{ secrets.KOTONE_TOKEN }}
+        run: |
+          if [ -z "${KOTONE_TOKEN}" ]; then
+            echo "::error::Missing required repository secret KOTONE_TOKEN for private dependency SyngUp/Kotone."
+            echo "Configure KOTONE_TOKEN (read-only PAT or fine-grained token with Contents: Read on SyngUp/Kotone) under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Check out Hiro
+        uses: actions/checkout@v4
+
+      - name: Check out private dependency (SyngUp/Kotone)
+        uses: actions/checkout@v4
+        with:
+          repository: SyngUp/Kotone
+          token: ${{ secrets.KOTONE_TOKEN }}
+          path: .ci-deps/kotone
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          GIT_CONFIG_COUNT=1 \
+          GIT_CONFIG_KEY_0="url.file://${{ github.workspace }}/.ci-deps/kotone.insteadOf" \
+          GIT_CONFIG_VALUE_0="https://github.com/SyngUp/Kotone.git" \
+          python -m pip install ".[dev]"
+          rm -rf .ci-deps
+
+      - name: Verify CLI entry point
+        run: |
+          hiro --version
+          python -m hiro --help >/dev/null
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t .
+
+  build:
+    name: Build Wheel & Sdist
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out Hiro
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Inspect wheel contents
+        run: python -m zipfile -l dist/*.whl
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hiro-dist
+          path: dist/
+          if-no-files-found: error

@@ -1,5 +1,7 @@
 # Hiro
 
+[![CI](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml/badge.svg)](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml)
+
 [中文](README.zh-CN.md)
 
 **Pure Python key acquisition and sample decryption toolkit.** Resolve media links,
@@ -153,11 +155,20 @@ atomic assembly. If the saved store session expires mid-run (HTTP 401 or rejecti
 hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> --password-file password.txt -o out.m4a
 ```
 
+**Subscription precheck and post-download verification:** before issuing `subPlaybackDispatch`,
+`hiro run` performs a lightweight subscription precheck (using cached `subscriptionStatus` in
+`session.json` with 0 extra requests, or probing the lightweight subscription status / account-flags
+endpoints when absent) and fails fast with a clear diagnosis if the account has no active
+subscription or is expired/restricted (distinct from `3058` / `5113`). Pass `--skip-precheck` to
+bypass this check. After decryption and remuxing, Hiro inspects the written MP4/M4A duration,
+sample rate, and size against dispatch/catalog/playlist metadata and logs warnings on mismatches
+without deleting the file.
+
 ## CLI reference
 
 | Command | Purpose |
 |---|---|
-| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), and write decrypted faststart `.m4a` with MP4 tags & cover art (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
+| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
 | `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
 | `hiro device <subcmd>` | Manage local device directories (`new`, `import`, `list`, `show`, `verify`, `export`, `remove`) and remote account device slots (`slots`, `unbind --remote`; supports `--email`/`--password-file` fresh auth, `--dry-run`, and `--yes` to resolve error `3058`). |
 | `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
@@ -203,6 +214,8 @@ of service.
 
 Development setup, test execution, and internal repository documentation live in
 [`dev/README.md`](dev/README.md) and [`dev/DEVELOPMENT.md`](dev/DEVELOPMENT.md).
+
+CI runs `python -m unittest discover -s tests -t .` across Python 3.11–3.13 (install test and build extras with `pip install -e ".[dev]"`) and builds wheel/sdist artifacts via `python -m build`.
 
 ## License
 

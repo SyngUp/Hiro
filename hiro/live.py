@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import plistlib
 import re
+import struct
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +15,7 @@ from . import ckc as ckc_mod
 from . import m3u8 as playlist_mod
 from . import spc as spc_mod
 from .errors import FpsError, PlaylistError
-from .media import TrackMetadata, detect_image_type
+from .media import TrackMetadata, detect_image_type, find_path, iter_boxes
 from .tokens import AMP_WEB, scrape_developer_token
 from .media_pipeline import write_plaintext_stream
 from .urls import validate_quality
@@ -90,6 +92,9 @@ class CatalogTrack:
     artwork_height: int = 0
     has_lyrics: bool = False
     isrc: str = ''
+    duration_ms: int | None = None
+    sample_rate: int | None = None
+    bit_rate: int | None = None
 
     @property
     def year(self) -> str:
@@ -153,6 +158,12 @@ class CatalogTrack:
             data['has_lyrics'] = True
         if self.isrc:
             data['isrc'] = self.isrc
+        if self.duration_ms is not None:
+            data['duration_ms'] = self.duration_ms
+        if self.sample_rate is not None:
+            data['sample_rate'] = self.sample_rate
+        if self.bit_rate is not None:
+            data['bit_rate'] = self.bit_rate
         return data
 
 
@@ -285,11 +296,59 @@ def select_variant(http, master_url: str, quality: str, headers: dict | None = N
     return variant, _join(master_url, variant.uri)
 
 
-def fetch_media_playlist(http, variant_url: str, headers: dict | None = None):
+_EXTINF_RE = re.compile(r'^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)')
+_MD5_HEX_RE = re.compile(r'^[0-9a-fA-F]{32}$')
+
+
+def parse_media_playlist_duration_ms(text: str) -> int | None:
+    """Sum #EXTINF durations in an HLS media playlist, returning milliseconds or None."""
+    total_sec = 0.0
+    found = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = _EXTINF_RE.match(line)
+        if m:
+            try:
+                val = float(m.group(1))
+            except ValueError:
+                continue
+            if val >= 0:
+                total_sec += val
+                found = True
+    if not found:
+        return None
+    return int(round(total_sec * 1000.0))
+
+
+def fetch_media_playlist_with_info(http, variant_url: str, headers: dict | None = None):
+    """Fetch and parse an HLS media playlist along with declared duration and range size info."""
     response = http(variant_url, b'', dict(headers or {}), 'GET')
     if response.status != 200:
         raise PlaylistError('media playlist HTTP %d' % response.status)
-    return playlist_mod.parse_media(response.text())
+    text = response.text()
+    media = playlist_mod.parse_media(text)
+    playlist_duration_ms = parse_media_playlist_duration_ms(text)
+    parts = getattr(media, 'parts', ()) or ()
+    expected_ranged_bytes: int | None = None
+    if parts and all(getattr(p, 'ranged', False) for p in parts):
+        total_len = sum(int(p.length) for p in parts)
+        if getattr(media, 'map_range', ''):
+            mr = playlist_mod.parse_range(media.map_range)
+            if mr is not None:
+                total_len += int(mr[1])
+        if total_len > 0:
+            expected_ranged_bytes = total_len
+    info = {
+        'playlist_duration_ms': playlist_duration_ms,
+        'expected_ranged_bytes': expected_ranged_bytes,
+        'segment_count': len(parts) if parts else len(media.segments),
+    }
+    return media, info
+
+
+def fetch_media_playlist(http, variant_url: str, headers: dict | None = None):
+    media, _ = fetch_media_playlist_with_info(http, variant_url, headers=headers)
+    return media
 
 
 def fetch_fps_certificate(http, headers: dict | None = None) -> bytes:
@@ -517,6 +576,7 @@ def _parse_amp_track_entry(entry: dict, *, collection_attrs: dict | None = None)
         artwork_height=art_h,
         has_lyrics=bool(attrs.get('hasLyrics') or attrs.get('hasTimeSyncedLyrics')),
         isrc=str(attrs.get('isrc') or ''),
+        duration_ms=_positive_int(attrs.get('durationInMillis')),
     )
 
 
@@ -677,6 +737,7 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
                 track_total=track_tot,
                 disc_total=disc_tot,
                 artwork_url=str(row.get('artworkUrl100') or row.get('artworkUrl60') or collection_artwork or ''),
+                duration_ms=_positive_int(row.get('trackTimeMillis')),
             ),
         ))
     indexed.sort(key=lambda pair: pair[0])
@@ -803,6 +864,7 @@ def fetch_itunes_lookup_song_metadata(http, adam_id: str, storefront: str = 'us'
             track_total=int(raw_track_count) if isinstance(raw_track_count, int) else None,
             disc_total=int(raw_disc_count) if isinstance(raw_disc_count, int) else None,
             artwork_url=str(row.get('artworkUrl100') or row.get('artworkUrl60') or ''),
+            duration_ms=_positive_int(row.get('trackTimeMillis')),
         )
     raise PlaylistError('lookup song API returned no track row', id=str(adam_id))
 
@@ -839,6 +901,13 @@ def extract_dispatch_metadata(document: dict | None, adam_id: str = '') -> Catal
     items = document.get('songList')
     item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else document
     meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    asset_art_url = ''
+    if not meta:
+        for asset in item.get('assets') or ():
+            if isinstance(asset, dict) and isinstance(asset.get('metadata'), dict) and asset['metadata']:
+                meta = asset['metadata']
+                asset_art_url = str(asset.get('artworkURL') or '').strip()
+                break
     if not meta:
         return None
     title = str(meta.get('itemName') or meta.get('songName') or meta.get('name') or '').strip()
@@ -852,8 +921,11 @@ def extract_dispatch_metadata(document: dict | None, adam_id: str = '') -> Catal
     raw_track_count = meta.get('trackCount')
     raw_disc = meta.get('discNumber')
     raw_disc_count = meta.get('discCount')
-    art_url = str(item.get('artworkURL') or meta.get('artworkURL') or '').strip()
-    if not any((title, artist, album, release_date, raw_track, art_url)):
+    duration_ms = _positive_int(meta.get('duration') or meta.get('durationInMillis'))
+    sample_rate = _positive_int(meta.get('sampleRate'))
+    bit_rate = _positive_int(meta.get('bitRate') or meta.get('bit-rate'))
+    art_url = str(item.get('artworkURL') or meta.get('artworkURL') or asset_art_url or '').strip()
+    if not any((title, artist, album, release_date, raw_track, art_url, duration_ms, sample_rate)):
         return None
     return CatalogTrack(
         adam_id=str(adam_id or item.get('songId') or ''),
@@ -869,6 +941,9 @@ def extract_dispatch_metadata(document: dict | None, adam_id: str = '') -> Catal
         track_total=int(raw_track_count) if isinstance(raw_track_count, int) else None,
         disc_total=int(raw_disc_count) if isinstance(raw_disc_count, int) else None,
         artwork_url=art_url,
+        duration_ms=duration_ms,
+        sample_rate=sample_rate,
+        bit_rate=bit_rate,
     )
 
 
@@ -1021,3 +1096,491 @@ def parse_ttml_lyrics(ttml: str) -> str:
         if cleaned:
             paragraphs_by_div.append(cleaned)
     return '\n\n'.join('\n'.join(group) for group in paragraphs_by_div)
+
+
+def _positive_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def extract_dispatch_verification_meta(document: dict | None) -> dict:
+    """Extract declared duration, sample rate, file-size, and chunks/hashes metadata from dispatch."""
+    empty = {
+        'duration_ms': None,
+        'sample_rate': None,
+        'bit_rate': None,
+        'audio_traits': [],
+        'asset_file_size': None,
+        'asset_md5': None,
+        'chunks': {'chunk_size': 0, 'hashes': [], 'hash_count': 0, 'source': 'none'},
+        'assets_count': 0,
+    }
+    if not isinstance(document, dict):
+        return empty
+    items = document.get('songList')
+    item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else document
+    if not isinstance(item, dict):
+        return empty
+
+    meta = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    duration_ms = _positive_int(meta.get('duration') or meta.get('durationInMillis'))
+    sample_rate = _positive_int(meta.get('sampleRate'))
+    bit_rate = _positive_int(meta.get('bitRate') or meta.get('bit-rate'))
+    audio_traits = [str(t) for t in (item.get('audioTraits') or ()) if isinstance(t, str)]
+
+    chunks_info = {'chunk_size': 0, 'hashes': [], 'hash_count': 0, 'source': 'none'}
+    item_chunks = item.get('chunks')
+    if isinstance(item_chunks, dict):
+        raw_hashes = [str(h) for h in (item_chunks.get('hashes') or ()) if isinstance(h, str) and h.strip()]
+        chunk_size = _positive_int(item_chunks.get('chunkSize')) or 0
+        if chunk_size or raw_hashes:
+            chunks_info = {
+                'chunk_size': chunk_size,
+                'hashes': raw_hashes,
+                'hash_count': len(raw_hashes),
+                'source': 'item',
+            }
+    elif isinstance(item.get('hashes'), list):
+        raw_hashes = [str(h) for h in item['hashes'] if isinstance(h, str) and h.strip()]
+        if raw_hashes:
+            chunks_info = {
+                'chunk_size': 0,
+                'hashes': raw_hashes,
+                'hash_count': len(raw_hashes),
+                'source': 'item',
+            }
+
+    assets = [a for a in (item.get('assets') or ()) if isinstance(a, dict)]
+    asset_file_size: int | None = None
+    asset_md5: str | None = None
+    for asset in assets:
+        ameta = asset.get('metadata') if isinstance(asset.get('metadata'), dict) else {}
+        if duration_ms is None:
+            duration_ms = _positive_int(ameta.get('duration') or ameta.get('durationInMillis'))
+        if sample_rate is None:
+            sample_rate = _positive_int(ameta.get('sampleRate'))
+        if bit_rate is None:
+            bit_rate = _positive_int(ameta.get('bitRate') or ameta.get('bit-rate'))
+        if asset_file_size is None:
+            asset_file_size = _positive_int(asset.get('file-size') or asset.get('fileSize'))
+        if asset_md5 is None and isinstance(asset.get('md5'), str) and asset['md5'].strip():
+            asset_md5 = asset['md5'].strip()
+        if chunks_info['source'] == 'none' and isinstance(asset.get('chunks'), dict):
+            achunks = asset['chunks']
+            ahashes = [str(h) for h in (achunks.get('hashes') or ()) if isinstance(h, str) and h.strip()]
+            achunk_size = _positive_int(achunks.get('chunkSize')) or 0
+            if achunk_size or ahashes:
+                chunks_info = {
+                    'chunk_size': achunk_size,
+                    'hashes': ahashes,
+                    'hash_count': len(ahashes),
+                    'source': 'asset',
+                }
+
+    return {
+        'duration_ms': duration_ms,
+        'sample_rate': sample_rate,
+        'bit_rate': bit_rate,
+        'audio_traits': audio_traits,
+        'asset_file_size': asset_file_size,
+        'asset_md5': asset_md5,
+        'chunks': chunks_info,
+        'assets_count': len(assets),
+    }
+
+
+def verify_chunk_hashes(
+    path: Path | str,
+    chunk_size: int,
+    hashes: list[str] | tuple[str, ...],
+) -> dict:
+    """Verify chunked MD5 hashes when chunk_size > 0 and all hashes are 32-hex MD5 digests."""
+    target = Path(path)
+    clean_hashes = [str(h).strip().lower() for h in (hashes or ()) if isinstance(h, str) and h.strip()]
+    if not chunk_size or chunk_size <= 0 or not clean_hashes:
+        return {
+            'applicable': False,
+            'ok': True,
+            'checked_chunks': 0,
+            'mismatches': [],
+            'reason': 'empty chunks/hashes metadata',
+        }
+    if not all(_MD5_HEX_RE.match(h) for h in clean_hashes):
+        return {
+            'applicable': False,
+            'ok': True,
+            'checked_chunks': 0,
+            'mismatches': [],
+            'reason': 'unsupported hash format (expected 32-char hex MD5)',
+        }
+    mismatches: list[dict] = []
+    checked = 0
+    with target.open('rb') as handle:
+        for idx, expected in enumerate(clean_hashes):
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                mismatches.append({'chunk': idx, 'reason': 'unexpected EOF'})
+                break
+            actual = hashlib.md5(chunk).hexdigest()
+            checked += 1
+            if actual != expected:
+                mismatches.append({'chunk': idx, 'expected': expected, 'actual': actual})
+        trailing = handle.read(1)
+        if trailing:
+            mismatches.append({'chunk': len(clean_hashes), 'reason': 'trailing bytes after last declared chunk'})
+    return {
+        'applicable': True,
+        'ok': len(mismatches) == 0,
+        'checked_chunks': checked,
+        'mismatches': mismatches,
+        'reason': None if not mismatches else f'{len(mismatches)} chunk hash mismatch(es)',
+    }
+
+
+def _parse_mvhd_duration(payload: bytes) -> tuple[int, int]:
+    if len(payload) < 20:
+        return 0, 0
+    version = payload[0]
+    if version == 0 and len(payload) >= 20:
+        timescale, duration = struct.unpack_from('>II', payload, 12)
+        if duration == 0xFFFFFFFF:
+            duration = 0
+        return timescale, duration
+    if version == 1 and len(payload) >= 32:
+        timescale = struct.unpack_from('>I', payload, 20)[0]
+        duration = struct.unpack_from('>Q', payload, 24)[0]
+        if duration == 0xFFFFFFFFFFFFFFFF:
+            duration = 0
+        return timescale, duration
+    return 0, 0
+
+
+def _parse_mdhd_duration(payload: bytes) -> tuple[int, int]:
+    return _parse_mvhd_duration(payload)
+
+
+def _parse_sidx_duration(payload: bytes) -> tuple[int, int]:
+    if len(payload) < 24:
+        return 0, 0
+    version = payload[0]
+    timescale = struct.unpack_from('>I', payload, 8)[0]
+    offset = 20 if version == 0 else 28
+    if offset + 4 > len(payload):
+        return timescale, 0
+    ref_count = struct.unpack_from('>H', payload, offset + 2)[0]
+    pos = offset + 4
+    total = 0
+    for _ in range(ref_count):
+        if pos + 12 > len(payload):
+            break
+        total += struct.unpack_from('>I', payload, pos + 4)[0]
+        pos += 12
+    return timescale, total
+
+
+def _parse_moof_duration(moof_bytes: bytes, trex_defaults: dict[int, int], audio_track_id: int | None) -> int:
+    total = 0
+    for traf_box in iter_boxes(moof_bytes, 8, len(moof_bytes)):
+        if traf_box.type != 'traf':
+            continue
+        track_id: int | None = None
+        default_sample_dur = 0
+        trun_payloads: list[bytes] = []
+        for child in iter_boxes(moof_bytes, traf_box.payload_start, traf_box.end):
+            if child.type == 'tfhd':
+                p = moof_bytes[child.payload_start:child.end]
+                if len(p) >= 8:
+                    flags = int.from_bytes(p[1:4], 'big')
+                    track_id = struct.unpack_from('>I', p, 4)[0]
+                    off = 8
+                    if flags & 0x000001:
+                        off += 8
+                    if flags & 0x000002:
+                        off += 4
+                    if flags & 0x000008 and off + 4 <= len(p):
+                        default_sample_dur = struct.unpack_from('>I', p, off)[0]
+            elif child.type == 'trun':
+                trun_payloads.append(moof_bytes[child.payload_start:child.end])
+        if audio_track_id is not None and track_id is not None and track_id != audio_track_id:
+            continue
+        if default_sample_dur == 0 and track_id is not None:
+            default_sample_dur = trex_defaults.get(track_id, 0)
+        for p in trun_payloads:
+            if len(p) < 8:
+                continue
+            flags = int.from_bytes(p[1:4], 'big')
+            sample_count = struct.unpack_from('>I', p, 4)[0]
+            off = 8
+            if flags & 0x000001:
+                off += 4
+            if flags & 0x000004:
+                off += 4
+            has_dur = bool(flags & 0x000100)
+            has_size = bool(flags & 0x000200)
+            has_flags = bool(flags & 0x000400)
+            has_cto = bool(flags & 0x000800)
+            if has_dur:
+                stride = 4 * (int(has_dur) + int(has_size) + int(has_flags) + int(has_cto))
+                for _ in range(sample_count):
+                    if off + 4 > len(p):
+                        break
+                    total += struct.unpack_from('>I', p, off)[0]
+                    off += stride
+            elif default_sample_dur > 0:
+                total += sample_count * default_sample_dur
+    return total
+
+
+def inspect_mp4_artifact(path: Path | str) -> dict:
+    """Stream-inspect an MP4/M4A/fMP4 artifact without external tools (duration, sample rate, codec, size)."""
+    target = Path(path)
+    file_size = target.stat().st_size if target.exists() else 0
+    box_types: list[str] = []
+    mvhd_ts = 0
+    mvhd_dur = 0
+    mehd_dur = 0
+    mdhd_ts = 0
+    mdhd_dur = 0
+    audio_track_id: int | None = None
+    trex_defaults: dict[int, int] = {}
+    stsd_sample_rate: int | None = None
+    alac_sample_rate: int | None = None
+    codec: str | None = None
+    sidx_ts = 0
+    sidx_dur = 0
+    moof_dur = 0
+    moof_count = 0
+
+    if file_size >= 8:
+        try:
+            with target.open('rb') as handle:
+                offset = 0
+                while offset + 8 <= file_size:
+                    handle.seek(offset)
+                    hdr = handle.read(8)
+                    if len(hdr) < 8:
+                        break
+                    size = int.from_bytes(hdr[:4], 'big')
+                    box_type = hdr[4:8].decode('latin-1')
+                    header_len = 8
+                    if size == 1:
+                        ext = handle.read(8)
+                        if len(ext) < 8:
+                            break
+                        size = int.from_bytes(ext, 'big')
+                        header_len = 16
+                    elif size == 0:
+                        size = file_size - offset
+                    if size < header_len or offset + size > file_size:
+                        break
+                    box_types.append(box_type)
+                    if box_type == 'moov' and size <= 64 * 1024 * 1024:
+                        handle.seek(offset)
+                        moov_bytes = handle.read(size)
+                        for start, end in find_path(moov_bytes, ['moov', 'mvhd']):
+                            mvhd_ts, mvhd_dur = _parse_mvhd_duration(moov_bytes[start:end])
+                        for start, end in find_path(moov_bytes, ['moov', 'mvex', 'mehd']):
+                            p = moov_bytes[start:end]
+                            if len(p) >= 8:
+                                ver = p[0]
+                                if ver == 0:
+                                    mehd_dur = struct.unpack_from('>I', p, 4)[0]
+                                elif ver == 1 and len(p) >= 12:
+                                    mehd_dur = struct.unpack_from('>Q', p, 4)[0]
+                        for start, end in find_path(moov_bytes, ['moov', 'mvex', 'trex']):
+                            p = moov_bytes[start:end]
+                            if len(p) >= 20:
+                                tid = struct.unpack_from('>I', p, 4)[0]
+                                ddur = struct.unpack_from('>I', p, 12)[0]
+                                trex_defaults[tid] = ddur
+                        for tstart, tend in find_path(moov_bytes, ['moov', 'trak']):
+                            trak_bytes = b'\x00\x00\x00\x08trak' + moov_bytes[tstart:tend]
+                            # Detect handler type (prefer soun)
+                            handler = ''
+                            for h_s, h_e in find_path(moov_bytes[tstart:tend], ['mdia', 'hdlr']):
+                                hp = moov_bytes[tstart + h_s:tstart + h_e]
+                                if len(hp) >= 12:
+                                    handler = hp[8:12].decode('latin-1')
+                            if handler and handler != 'soun' and codec is not None:
+                                continue
+                            for tk_s, tk_e in find_path(moov_bytes[tstart:tend], ['tkhd']):
+                                tkp = moov_bytes[tstart + tk_s:tstart + tk_e]
+                                if len(tkp) >= 20:
+                                    ver = tkp[0]
+                                    tid_off = 12 if ver == 0 else 20
+                                    if tid_off + 4 <= len(tkp):
+                                        audio_track_id = struct.unpack_from('>I', tkp, tid_off)[0]
+                            for md_s, md_e in find_path(moov_bytes[tstart:tend], ['mdia', 'mdhd']):
+                                ts, dur = _parse_mdhd_duration(moov_bytes[tstart + md_s:tstart + md_e])
+                                if ts > 0:
+                                    mdhd_ts, mdhd_dur = ts, dur
+                            for st_s, st_e in find_path(moov_bytes[tstart:tend], ['mdia', 'minf', 'stbl', 'stsd']):
+                                stsd_p = moov_bytes[tstart + st_s:tstart + st_e]
+                                if len(stsd_p) < 16:
+                                    continue
+                                for entry in iter_boxes(stsd_p, 8, len(stsd_p)):
+                                    codec = entry.type
+                                    ep = stsd_p[entry.payload_start:entry.end]
+                                    if len(ep) >= 28:
+                                        sr_fixed = struct.unpack_from('>I', ep, 24)[0]
+                                        sr_int = sr_fixed >> 16
+                                        if sr_int >= 8000:
+                                            stsd_sample_rate = sr_int
+                                        # Parse ALACSpecificConfig inside nested alac box (supports >65535 Hz)
+                                        try:
+                                            for sub in iter_boxes(ep, 28, len(ep)):
+                                                if sub.type == 'alac':
+                                                    ap = ep[sub.payload_start:sub.end]
+                                                    if len(ap) >= 28:
+                                                        sr32 = struct.unpack_from('>I', ap, 24)[0]
+                                                        if 8000 <= sr32 <= 768000:
+                                                            alac_sample_rate = sr32
+                                        except Exception:
+                                            pass
+                                    break
+                            if handler == 'soun':
+                                break
+                    elif box_type == 'sidx' and size <= 4 * 1024 * 1024:
+                        handle.seek(offset + header_len)
+                        ts, dur = _parse_sidx_duration(handle.read(size - header_len))
+                        if ts > 0 and dur > 0:
+                            sidx_ts = ts
+                            sidx_dur += dur
+                    elif box_type == 'moof' and size <= 16 * 1024 * 1024:
+                        handle.seek(offset)
+                        moof_bytes = handle.read(size)
+                        moof_count += 1
+                        moof_dur += _parse_moof_duration(moof_bytes, trex_defaults, audio_track_id)
+                    offset += size
+        except Exception:
+            pass
+
+    duration_ms: int | None = None
+    if moof_dur > 0 and mdhd_ts > 0:
+        duration_ms = int(round(moof_dur * 1000.0 / mdhd_ts))
+    elif sidx_dur > 0 and sidx_ts > 0:
+        duration_ms = int(round(sidx_dur * 1000.0 / sidx_ts))
+    elif mehd_dur > 0 and mvhd_ts > 0:
+        duration_ms = int(round(mehd_dur * 1000.0 / mvhd_ts))
+    elif mdhd_dur > 0 and mdhd_ts > 0:
+        duration_ms = int(round(mdhd_dur * 1000.0 / mdhd_ts))
+    elif mvhd_dur > 0 and mvhd_ts > 0:
+        duration_ms = int(round(mvhd_dur * 1000.0 / mvhd_ts))
+
+    sample_rate: int | None = None
+    if alac_sample_rate is not None:
+        sample_rate = alac_sample_rate
+    elif 8000 <= mdhd_ts <= 768000 and (stsd_sample_rate is None or mdhd_ts > 65535):
+        sample_rate = mdhd_ts
+    elif stsd_sample_rate is not None:
+        sample_rate = stsd_sample_rate
+    elif 8000 <= mdhd_ts <= 768000:
+        sample_rate = mdhd_ts
+
+    return {
+        'bytes': file_size,
+        'duration_ms': duration_ms,
+        'sample_rate': sample_rate,
+        'codec': codec,
+        'moof_count': moof_count,
+        'boxes': box_types[:16],
+    }
+
+
+def verify_downloaded_artifact(
+    path: Path | str,
+    *,
+    declared_duration_ms: int | None = None,
+    playlist_duration_ms: int | None = None,
+    declared_sample_rate: int | None = None,
+    variant_sample_rate: int | None = None,
+    declared_file_size: int | None = None,
+    expected_stream_bytes: int | None = None,
+    chunks_info: dict | None = None,
+    is_hls_stream: bool = True,
+    duration_tolerance_ratio: float = 0.05,
+    duration_tolerance_ms: int = 3000,
+    size_tolerance_ratio: float = 0.25,
+) -> dict:
+    """Verify downloaded MP4/M4A duration, sample rate, size, and applicable chunk hashes."""
+    actual = inspect_mp4_artifact(path)
+    warnings: list[str] = []
+
+    actual_bytes = int(actual.get('bytes') or 0)
+    actual_duration_ms = actual.get('duration_ms')
+    actual_sample_rate = actual.get('sample_rate')
+
+    if actual_bytes <= 0:
+        warnings.append('产物文件为空（0 bytes）')
+
+    ref_duration_ms = declared_duration_ms if (declared_duration_ms and declared_duration_ms > 0) else playlist_duration_ms
+    ref_duration_source = 'declared' if (declared_duration_ms and declared_duration_ms > 0) else ('playlist' if playlist_duration_ms else None)
+    if ref_duration_ms and actual_duration_ms:
+        tol_ms = max(int(duration_tolerance_ms), int(round(ref_duration_ms * float(duration_tolerance_ratio))))
+        diff_ms = abs(actual_duration_ms - ref_duration_ms)
+        if diff_ms > tol_ms:
+            warnings.append(
+                f'产物时长与声明不一致：实际 {actual_duration_ms / 1000.0:.2f}s，'
+                f'声明({ref_duration_source}) {ref_duration_ms / 1000.0:.2f}s（偏差 {diff_ms / 1000.0:.2f}s > 容差 {tol_ms / 1000.0:.2f}s）'
+            )
+
+    expected_sr = variant_sample_rate if (variant_sample_rate and variant_sample_rate > 0) else declared_sample_rate
+    if expected_sr and actual_sample_rate and actual_sample_rate != expected_sr:
+        warnings.append(
+            f'产物采样率与声明不一致：实际 {actual_sample_rate} Hz，声明 {expected_sr} Hz'
+        )
+
+    # Size verification: for HLS fMP4 compare against ranged stream bytes (allowing protection strip & artwork remux);
+    # for direct asset downloads compare against declared file-size.
+    ref_size = expected_stream_bytes if (expected_stream_bytes and expected_stream_bytes > 0) else (None if is_hls_stream else declared_file_size)
+    if ref_size and actual_bytes > 0:
+        min_expected = int(round(ref_size * (1.0 - float(size_tolerance_ratio))))
+        if actual_bytes < min_expected:
+            warnings.append(
+                f'产物大小显著低于声明流大小：实际 {actual_bytes} B，预期下界 {min_expected} B（参考 {ref_size} B）'
+            )
+
+    chunks_report: dict = {'applicable': False, 'ok': True, 'checked_chunks': 0, 'reason': 'no chunks/hashes metadata'}
+    if isinstance(chunks_info, dict) and chunks_info.get('hash_count'):
+        if is_hls_stream:
+            chunks_report = {
+                'applicable': False,
+                'ok': True,
+                'checked_chunks': 0,
+                'hash_count': int(chunks_info.get('hash_count') or 0),
+                'chunk_size': int(chunks_info.get('chunk_size') or 0),
+                'reason': 'HLS decrypted fMP4 stream differs from legacy single-file asset chunk hashes',
+            }
+        else:
+            chunks_report = verify_chunk_hashes(
+                path,
+                int(chunks_info.get('chunk_size') or 0),
+                chunks_info.get('hashes') or (),
+            )
+            if chunks_report.get('applicable') and not chunks_report.get('ok'):
+                warnings.append(f'产物分块哈希校验不一致：{chunks_report.get("reason")}')
+
+    return {
+        'ok': len(warnings) == 0,
+        'warnings': warnings,
+        'actual': {
+            'bytes': actual_bytes,
+            'duration_ms': actual_duration_ms,
+            'sample_rate': actual_sample_rate,
+            'codec': actual.get('codec'),
+        },
+        'declared': {
+            'duration_ms': declared_duration_ms,
+            'playlist_duration_ms': playlist_duration_ms,
+            'sample_rate': expected_sr,
+            'dispatch_sample_rate': declared_sample_rate,
+            'expected_stream_bytes': expected_stream_bytes,
+            'dispatch_asset_file_size': declared_file_size,
+            'chunks': chunks_report,
+        },
+    }

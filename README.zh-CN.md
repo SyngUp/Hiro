@@ -1,5 +1,7 @@
 # Hiro
 
+[![CI](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml/badge.svg)](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml)
+
 [English](README.md)
 
 **纯 Python 媒体密钥获取与样本解密工具集。** 在纯 Python 环境下完成媒体链接解析、
@@ -142,11 +144,17 @@ hiro run "<media-link>" \
 hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> --password-file password.txt -o out.m4a
 ```
 
+**订阅预检与产物一致性校验：** 在发起 `subPlaybackDispatch` 之前，`hiro run` 会执行轻量订阅预检
+（优先读取 `session.json` 中脱敏保存的 `subscriptionStatus` 实现 0 额外请求，缺失时轻量探测订阅状态/
+`account-flags` 端点），若账号无有效订阅、已过期或状态受限则提前中止并给出清晰报错（区别于 `3058` / `5113`），
+可通过 `--skip-precheck` 跳过。下载解密完成后，Hiro 会以纯 Python 检查输出 MP4/M4A 的实际时长、采样率与大小，
+与 dispatch/catalog/清单声明比对，存在显著偏差时输出告警而不删除已落盘文件。
+
 ## CLI 参考
 
 | 命令 | 用途 |
 |---|---|
-| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）并输出含 MP4 标签/封面与 faststart 的解密媒体（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
+| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
 | `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
 | `hiro device <subcmd>` | 管理本地设备目录（`new`、`import`、`list`、`show`、`verify`、`export`、`remove`）与账号远端设备槽位（`slots`、`unbind --remote`，支持 `--email`/`--password-file` 现场认证、`--dry-run` 预演与 `--yes` 确认，用于排查/解除 `3058`）。 |
 | `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
@@ -189,6 +197,8 @@ Hiro/
 
 开发环境搭建、单测跑法与仓库内部资料索引请参阅 [`dev/README.md`](dev/README.md)
 与 [`dev/DEVELOPMENT.md`](dev/DEVELOPMENT.md)。
+
+CI 在 Python 3.11–3.13 矩阵上运行 `python -m unittest discover -s tests -t .`（安装测试与构建依赖：`pip install -e ".[dev]"`），并通过 `python -m build` 构建 wheel/sdist 产物。
 
 ## 许可协议
 

@@ -79,6 +79,8 @@ def build_run_session(
     storefront: str = "",
 ) -> dict:
     """Build a flat session payload consumable directly by `hiro run --session`."""
+    raw_sub_status: Any = None
+    raw_account_flags: Any = None
     if isinstance(session, dict):
         account = session.get("account") if isinstance(session.get("account"), dict) else {}
         dsid = str(
@@ -96,6 +98,12 @@ def build_run_session(
         resolved_guid = guid or str(session.get("guid") or "")
         resolved_mid = machine_id or str(session.get("machine_id") or session.get("machineId") or "")
         cookies = normalize_cookies(session.get("cookies"))
+        raw_sub_status = session.get("subscriptionStatus")
+        if raw_sub_status is None:
+            raw_sub_status = account.get("subscriptionStatus")
+        raw_account_flags = session.get("accountFlags")
+        if raw_account_flags is None:
+            raw_account_flags = account.get("accountFlags")
     else:
         dsid = str(getattr(session, "dsid", "") or "")
         password_token = str(getattr(session, "password_token", "") or "")
@@ -104,6 +112,10 @@ def build_run_session(
         resolved_guid = guid or str(getattr(session, "guid", "") or "")
         resolved_mid = machine_id or str(getattr(session, "machine_id", "") or "")
         cookies = normalize_cookies(getattr(session, "cookies", None))
+        acct_obj = getattr(session, "account", None)
+        if isinstance(acct_obj, dict):
+            raw_sub_status = acct_obj.get("subscriptionStatus")
+            raw_account_flags = acct_obj.get("accountFlags")
 
     if not dsid:
         raise ConfigError("store session is missing dsid")
@@ -121,6 +133,12 @@ def build_run_session(
         payload["guid"] = resolved_guid
     if resolved_mid:
         payload["machine_id"] = resolved_mid
+    sanitized_sub = _sanitize_subscription_status(raw_sub_status)
+    if sanitized_sub:
+        payload["subscriptionStatus"] = sanitized_sub
+    sanitized_flags = _sanitize_account_flags(raw_account_flags)
+    if sanitized_flags:
+        payload["accountFlags"] = sanitized_flags
     return payload
 
 
@@ -138,12 +156,16 @@ def to_store_session_dict(
         normalized["cookies"] = normalize_cookies(data.get("cookies"))
         return normalized
     if any(key in data for key in ("dsid", "passwordToken", "password_token")):
-        account: dict[str, str] = {}
+        account: dict[str, Any] = {}
         if data.get("dsid") is not None:
             account["dsPersonId"] = str(data["dsid"])
         token = data.get("passwordToken") if data.get("passwordToken") is not None else data.get("password_token")
         if token is not None:
             account["passwordToken"] = str(token)
+        if isinstance(data.get("subscriptionStatus"), dict):
+            account["subscriptionStatus"] = data["subscriptionStatus"]
+        if isinstance(data.get("accountFlags"), dict):
+            account["accountFlags"] = data["accountFlags"]
         return {
             "guid": str(data.get("guid") or ""),
             "user_agent": str(data.get("user_agent") or data.get("userAgent") or default_agent),
@@ -345,6 +367,7 @@ def summarize_session_file(
             "domains": sorted(domains),
             "expired_count": expired_count,
         },
+        "subscription": evaluate_subscription_status(raw, now=current_time, source="session"),
     }
 
 
@@ -836,3 +859,406 @@ def format_session_expired_guidance(
         f"会话已失效（{reason}）；检测到可用的 store 设备档案，可直接运行 `{command}` 重新登录，"
         "或在 `hiro run` 中附加 `--relogin --email <email> --password-file <path>`（或交互输入密码）自动重登。"
     )
+
+
+SUBSCRIPTION_STATUS_ENDPOINT = "getSubscriptionStatusSrv"
+ACCOUNT_FLAGS_ENDPOINT = "account-flags"
+_SUB_ACTIVE_STATES = frozenset({"enabled", "active", "subscribed", "trial", "in_trial", "grace_period"})
+_SUB_EXPIRED_STATES = frozenset({"expired", "lapsed", "billing_retry_expired"})
+_SUB_INACTIVE_STATES = frozenset({
+    "disabled",
+    "inactive",
+    "none",
+    "not_subscribed",
+    "notsubscribed",
+    "unsubscribed",
+    "canceled",
+    "cancelled",
+    "revoked",
+    "suspended",
+})
+_SAFE_ACCOUNT_FLAG_KEYS = (
+    "isDisabledAccount",
+    "isRestrictedAccount",
+    "isInBadCredit",
+    "isInRestrictedRegion",
+    "isManagedAccount",
+    "underThirteen",
+    "hasAgreedToTerms",
+    "isInFamily",
+    "hasSubscriptionFamilySharingEnabled",
+)
+_RESTRICTED_ACCOUNT_FLAG_LABELS = (
+    ("isDisabledAccount", "账号已禁用"),
+    ("isRestrictedAccount", "账号受限"),
+    ("isInBadCredit", "账号存在欠费/支付异常"),
+    ("isInRestrictedRegion", "账号位于受限地区"),
+)
+_SAFE_MUSIC_SUB_KEYS = (
+    "status",
+    "reason",
+    "expirationDate",
+    "isAutoRenewEnabled",
+    "isInFreeTrial",
+    "isInFreePeriod",
+    "isFamilySubscription",
+    "isPurchaser",
+    "isActive",
+    "isSubscribed",
+    "active",
+    "subscribed",
+)
+
+
+def _sanitize_account_flags(raw: Any) -> dict[str, bool]:
+    """Extract only non-sensitive boolean account-availability flags."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, bool] = {}
+    for key in _SAFE_ACCOUNT_FLAG_KEYS:
+        val = raw.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    return out
+
+
+def _sanitize_subscription_status(raw: Any) -> dict[str, Any]:
+    """Retain only credential-free subscription status fields suitable for session.json."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    top_status = raw.get("status")
+    if isinstance(top_status, (str, int)) and not isinstance(top_status, bool):
+        out["status"] = top_status
+    for key in ("isSubscribed", "isActive", "active", "subscribed"):
+        if isinstance(raw.get(key), bool):
+            out[key] = raw[key]
+    if raw.get("expirationDate") is not None:
+        exp = _parse_epoch_seconds(raw.get("expirationDate"))
+        if exp is not None:
+            out["expirationDate"] = int(round(exp * 1000))
+    music_block = raw.get("music")
+    if isinstance(music_block, dict):
+        clean_music: dict[str, Any] = {}
+        for key in _SAFE_MUSIC_SUB_KEYS:
+            val = music_block.get(key)
+            if val is None:
+                continue
+            if isinstance(val, (bool, int, float)):
+                clean_music[key] = val
+            elif isinstance(val, str) and len(val) <= 64 and "@" not in val:
+                clean_music[key] = val
+        if clean_music:
+            out["music"] = clean_music
+    family = raw.get("family")
+    if isinstance(family, dict) and isinstance(family.get("hasFamily"), bool):
+        out["family"] = {"hasFamily": family["hasFamily"]}
+    terms = raw.get("terms")
+    if isinstance(terms, list):
+        clean_terms: list[dict[str, Any]] = []
+        for item in terms[:4]:
+            if not isinstance(item, dict):
+                continue
+            entry: dict[str, Any] = {}
+            if isinstance(item.get("type"), str) and len(item["type"]) <= 32:
+                entry["type"] = item["type"]
+            for num_key in ("agreedToTerms", "latestTerms"):
+                if isinstance(item.get(num_key), int) and not isinstance(item.get(num_key), bool):
+                    entry[num_key] = item[num_key]
+            if entry:
+                clean_terms.append(entry)
+        if clean_terms:
+            out["terms"] = clean_terms
+    return out
+
+
+def _parse_epoch_seconds(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if num <= 0:
+        return None
+    # Store endpoints commonly report 13-digit epoch milliseconds.
+    if num > 1e11:
+        return num / 1000.0
+    return num
+
+
+def evaluate_subscription_status(
+    doc: dict | None,
+    *,
+    now: float | None = None,
+    source: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate subscription and account-availability status from session/endpoint payloads."""
+    current_time = time.time() if now is None else float(now)
+    result: dict[str, Any] = {
+        "state": "unknown",
+        "active": None,
+        "raw_status": None,
+        "expires_at": None,
+        "reason": None,
+        "source": source,
+    }
+    if not isinstance(doc, dict):
+        return result
+
+    account_block = doc.get("account") if isinstance(doc.get("account"), dict) else {}
+    flags = doc.get("accountFlags") if isinstance(doc.get("accountFlags"), dict) else None
+    if flags is None and isinstance(account_block.get("accountFlags"), dict):
+        flags = account_block.get("accountFlags")
+    if isinstance(flags, dict):
+        flagged = [
+            f"{key}({label})"
+            for key, label in _RESTRICTED_ACCOUNT_FLAG_LABELS
+            if flags.get(key) is True
+        ]
+        if flagged:
+            result["state"] = "restricted"
+            result["active"] = False
+            result["raw_status"] = "restricted"
+            result["reason"] = "accountFlags 标记受限: " + ", ".join(flagged)
+            return result
+
+    sub_root = doc.get("subscriptionStatus") if isinstance(doc.get("subscriptionStatus"), dict) else None
+    if sub_root is None and isinstance(account_block.get("subscriptionStatus"), dict):
+        sub_root = account_block.get("subscriptionStatus")
+    if sub_root is None:
+        sub_root = doc
+
+    music_block = sub_root.get("music") if isinstance(sub_root.get("music"), dict) else None
+    candidate = music_block if music_block is not None else sub_root
+
+    expires_at = _parse_epoch_seconds(candidate.get("expirationDate"))
+    if expires_at is None and candidate is not sub_root:
+        expires_at = _parse_epoch_seconds(sub_root.get("expirationDate"))
+    result["expires_at"] = expires_at
+
+    raw_status_val = candidate.get("status")
+    raw_status = raw_status_val.strip() if isinstance(raw_status_val, str) and raw_status_val.strip() else None
+    result["raw_status"] = raw_status
+    raw_reason = candidate.get("reason")
+    reason_text = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+
+    if raw_status is not None:
+        lowered = raw_status.lower()
+        if lowered in _SUB_ACTIVE_STATES:
+            if expires_at is not None and expires_at <= current_time:
+                result["state"] = "expired"
+                result["active"] = False
+                result["reason"] = reason_text or f"subscription expired (status={raw_status})"
+            else:
+                result["state"] = "active"
+                result["active"] = True
+                result["reason"] = reason_text
+            return result
+        if lowered in _SUB_EXPIRED_STATES:
+            result["state"] = "expired"
+            result["active"] = False
+            result["reason"] = reason_text or f"subscription status={raw_status}"
+            return result
+        if lowered in _SUB_INACTIVE_STATES:
+            result["state"] = "inactive"
+            result["active"] = False
+            result["reason"] = reason_text or f"subscription status={raw_status}"
+            return result
+
+    for bool_key in ("isSubscribed", "isActive", "active", "subscribed"):
+        flag = candidate.get(bool_key)
+        if isinstance(flag, bool):
+            if not flag:
+                result["state"] = "inactive"
+                result["active"] = False
+                result["raw_status"] = result["raw_status"] or f"{bool_key}=false"
+                result["reason"] = reason_text or f"{bool_key}=false"
+                return result
+            if expires_at is not None and expires_at <= current_time:
+                result["state"] = "expired"
+                result["active"] = False
+                result["raw_status"] = result["raw_status"] or f"{bool_key}=true(expired)"
+                result["reason"] = reason_text or "subscription expirationDate has passed"
+                return result
+            result["state"] = "active"
+            result["active"] = True
+            result["raw_status"] = result["raw_status"] or f"{bool_key}=true"
+            result["reason"] = reason_text
+            return result
+
+    if expires_at is not None and expires_at <= current_time:
+        result["state"] = "expired"
+        result["active"] = False
+        result["reason"] = reason_text or "subscription expirationDate has passed"
+        return result
+
+    return result
+
+
+def format_subscription_error(info: dict[str, Any]) -> str:
+    """Format a clear subscription precheck error distinct from 3058/5113 dispatch failures."""
+    state = str(info.get("state") or "inactive")
+    raw_status = info.get("raw_status")
+    reason = info.get("reason")
+    expires_at = info.get("expires_at")
+    source = info.get("source") or "session"
+    detail_parts: list[str] = [f"source={source}"]
+    if raw_status:
+        detail_parts.append(f"status={raw_status}")
+    if isinstance(expires_at, (int, float)) and expires_at > 0:
+        detail_parts.append(f"expired_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(expires_at))}")
+    if reason and str(reason) != f"subscription status={raw_status}":
+        detail_parts.append(str(reason))
+    detail = "，".join(detail_parts)
+    if state == "expired":
+        headline = "订阅预检失败：账号订阅已过期"
+    elif state == "restricted":
+        headline = "订阅预检失败：账号状态受限"
+    else:
+        headline = "订阅预检失败：账号当前无有效订阅"
+    return (
+        f"{headline}（{detail}），已提前中止且未发起 subPlaybackDispatch"
+        "（此错误为订阅/账号资格预检失败，区别于 3058 设备槽位满或 5113 播放拒绝）。"
+        "请确认订阅有效后运行 `hiro login` 刷新会话，或使用 `--skip-precheck` 跳过预检。"
+    )
+
+
+def precheck_subscription(
+    client: Any,
+    session: Any,
+    *,
+    now: float | None = None,
+    allow_online: bool = True,
+    max_requests: int = 2,
+) -> dict[str, Any]:
+    """Run a lightweight subscription precheck before subPlaybackDispatch.
+
+    Step 1 inspects cached subscriptionStatus/accountFlags on the session (0 requests).
+    Step 2, when local status is unknown and allow_online=True, probes
+    getSubscriptionStatusSrv and falls back to account-flags (bounded by max_requests).
+    """
+    current_time = time.time() if now is None else float(now)
+    account = getattr(session, "account", None)
+    if isinstance(account, dict):
+        local_eval = evaluate_subscription_status(account, now=current_time, source="session")
+        if local_eval["active"] is True:
+            return {**local_eval, "ok": True, "requests": 0, "skipped": False}
+        if local_eval["active"] is False:
+            return {**local_eval, "ok": False, "requests": 0, "skipped": False}
+
+    if not allow_online or client is None or max_requests <= 0:
+        return {
+            "ok": True,
+            "state": "unknown",
+            "active": None,
+            "raw_status": None,
+            "expires_at": None,
+            "reason": None,
+            "source": "session",
+            "requests": 0,
+            "skipped": False,
+        }
+
+    requests_used = 0
+    for endpoint in (SUBSCRIPTION_STATUS_ENDPOINT, ACCOUNT_FLAGS_ENDPOINT):
+        if requests_used >= max_requests:
+            break
+        try:
+            response = client.request(
+                session,
+                endpoint,
+                b"",
+                "GET",
+                {"Accept": "application/json, text/xml, */*"},
+            )
+            requests_used += 1
+        except Exception:
+            continue
+
+        http_status = int(getattr(response, "status", 0) or 0)
+        if http_status in (401, 403):
+            failure_info = classify_session_failure(http_status=http_status)
+            return {
+                "ok": False,
+                "state": "session_expired",
+                "active": None,
+                "raw_status": f"HTTP {http_status}",
+                "expires_at": None,
+                "reason": (failure_info or {}).get("reason") or f"HTTP {http_status}",
+                "source": endpoint,
+                "requests": requests_used,
+                "skipped": False,
+                "session_expired": True,
+                "failure_info": failure_info,
+            }
+        if http_status != 200:
+            continue
+
+        body = getattr(response, "body", b"") or b""
+        if not body.strip():
+            continue
+        try:
+            doc = _decode_probe_body(body)
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+
+        failure_info = classify_session_failure(doc=doc, http_status=http_status)
+        if failure_info is not None:
+            return {
+                "ok": False,
+                "state": "session_expired",
+                "active": None,
+                "raw_status": failure_info.get("failure_type") or failure_info.get("error_code"),
+                "expires_at": None,
+                "reason": failure_info.get("reason"),
+                "source": endpoint,
+                "requests": requests_used,
+                "skipped": False,
+                "session_expired": True,
+                "failure_info": failure_info,
+            }
+
+        evaluated = evaluate_subscription_status(doc, now=current_time, source=endpoint)
+        if evaluated["active"] is True:
+            if isinstance(account, dict):
+                sanitized = _sanitize_subscription_status(doc)
+                if sanitized:
+                    account["subscriptionStatus"] = sanitized
+            return {**evaluated, "ok": True, "requests": requests_used, "skipped": False}
+        if evaluated["active"] is False:
+            return {**evaluated, "ok": False, "requests": requests_used, "skipped": False}
+        if endpoint == ACCOUNT_FLAGS_ENDPOINT and isinstance(doc.get("accountFlags"), dict):
+            if isinstance(account, dict):
+                sanitized_flags = _sanitize_account_flags(doc.get("accountFlags"))
+                if sanitized_flags:
+                    account["accountFlags"] = sanitized_flags
+            return {
+                **evaluated,
+                "ok": True,
+                "state": "account_ok",
+                "requests": requests_used,
+                "skipped": False,
+            }
+
+    return {
+        "ok": True,
+        "state": "unavailable",
+        "active": None,
+        "raw_status": None,
+        "expires_at": None,
+        "reason": "subscription precheck endpoint unavailable",
+        "source": "none",
+        "requests": requests_used,
+        "skipped": False,
+    }

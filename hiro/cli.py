@@ -222,6 +222,8 @@ def _run(args) -> int:
             kwargs['use_pet'] = True
         if getattr(args, 'platform', None):
             kwargs['login_platform'] = args.platform
+    if getattr(args, 'skip_precheck', False):
+        kwargs['skip_precheck'] = True
     if batch_file or len(urls) > 1:
         summary = runtime.run_batch(urls, args.quality, args.out, **kwargs)
     else:
@@ -481,6 +483,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("port", "native"),
         default="port",
         help="Auth backend to use (default: port).",
+    )
+    run.add_argument(
+        "--skip-precheck",
+        action="store_true",
+        help="Skip the lightweight subscription precheck before playback dispatch.",
     )
     run.set_defaults(func=_run)
 
