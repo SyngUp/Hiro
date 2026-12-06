@@ -51,6 +51,8 @@ hiro --version
 python -m hiro --help
 ```
 
+版本变更见 [`CHANGELOG.md`](CHANGELOG.md)，最小 Python 公开 API 示例脚本见 [`examples/`](examples/)（`single_track.py`、`album_batch.py`、`session_check.py`）。
+
 ## 快速上手
 
 ### 1. 检查本地环境
@@ -113,7 +115,7 @@ hiro run "<song-link>" --quality alac -o out.m4a
 下载完成的 `.m4a` 文件会自动执行纯 Python MP4 标签写入（标题/艺人/专辑/曲目号/碟片号/发行日期/流派/作曲）、
 封面图片（JPEG/PNG）嵌入与 faststart 重封装（`moov` 前置至 `mdat` 之前）。`--quality` 仅接受枚举值
 `alac`、`hi-res`、`atmos`、`ac3`、`aac`、`auto`（非法档位在联网前即清晰报错；MV 视频流合流暂不支持）。
-TTML 歌词需有效 `Media-User-Token`，令牌不可用时自动跳过不阻塞主流程。批量中单曲失败不会中断整批，
+TTML 歌词默认通过 `apiToken` → `createMusicToken` 令牌链自动获取并缓存 `Media-User-Token` 至 `session.json`（`--lyrics` 默认开启，可用 `--no-lyrics` 关闭；`hiro session show` 仅输出脱敏状态），写入 `©lyr`；无歌词曲目标注 `unavailable` 跳过，令牌不可用时自动跳过不阻塞主流程。批量中单曲失败不会中断整批，
 最终输出包含 `succeeded` / `failed` 清单的 JSON 汇总，并在存在失败项时返回非零退出码。
 
 ```bash
@@ -154,7 +156,7 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 
 | 命令 | 用途 |
 |---|---|
-| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
+| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、自动交换并缓存 `Media-User-Token`（`--lyrics`/`--no-lyrics`）写入 TTML `©lyr`、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
 | `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
 | `hiro device <subcmd>` | 管理本地设备目录（`new`、`import`、`list`、`show`、`verify`、`export`、`remove`）与账号远端设备槽位（`slots`、`unbind --remote`，支持 `--email`/`--password-file` 现场认证、`--dry-run` 预演与 `--yes` 确认，用于排查/解除 `3058`）。 |
 | `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
@@ -180,6 +182,7 @@ HTTP 摘要（method/url/status/耗时），`-q`/`--quiet` 静默进度仅保留
 Hiro/
   hiro/             核心 Python 包（CLI、运行时、媒体/密钥链路与认证子包）
   tests/            单元测试套件
+  examples/         最小 Python 公开 API 示例脚本
   dev/              开发文档、历史任务记录与内部工程工具
   pyproject.toml    包元数据与 CLI 入口定义
   README.md         英文说明文档

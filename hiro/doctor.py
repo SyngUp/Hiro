@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import socket
 import ssl
@@ -67,6 +69,38 @@ def check_kotone() -> tuple[bool, str | None]:
     except Exception as exc:  # noqa: BLE001
         return False, f'{type(exc).__name__}: {exc}'
 
+
+def run_kotone_selftest() -> dict:
+    """Run kotone's offline SPC/GUID self-test and return a structured summary."""
+    try:
+        from kotone import cli as kotone_cli
+    except Exception as exc:  # noqa: BLE001
+        return {
+            'available': False,
+            'ok': False,
+            'checks': {},
+            'error': f'{type(exc).__name__}: {exc}',
+        }
+
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            exit_code = int(kotone_cli.main(['selftest', '--json']))
+        payload = json.loads(buf.getvalue())
+    except Exception as exc:  # noqa: BLE001
+        return {
+            'available': True,
+            'ok': False,
+            'checks': {},
+            'error': f'{type(exc).__name__}: {exc}',
+        }
+    checks = dict(payload.get('checks') or {})
+    return {
+        'available': True,
+        'ok': bool(payload.get('ok')) and exit_code == 0,
+        'exit_code': exit_code,
+        'checks': checks,
+    }
 
 def _validate_der_bytes(data: bytes) -> str | None:
     if not data:
@@ -316,6 +350,8 @@ def inspect_key_sources(
 def build_doctor_report(
     state_dir: Path | str = 'state',
     cert_path: Path | str | None = None,
+    *,
+    selftest: bool = False,
 ) -> dict:
     """Build the complete local capability and state-readiness report for `hiro doctor`."""
     from .backends import available_backends
@@ -372,4 +408,5 @@ def build_doctor_report(
             'online_verified': False,
         },
         'state': state,
+        **({'kotone_selftest': run_kotone_selftest()} if selftest else {}),
     }

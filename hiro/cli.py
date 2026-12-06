@@ -199,6 +199,8 @@ def _run(args) -> int:
         kwargs['artwork_size'] = args.artwork_size
     if getattr(args, 'no_faststart', False):
         kwargs['faststart'] = False
+    if not getattr(args, 'fetch_lyrics', True):
+        kwargs['fetch_lyrics'] = False
     concurrency = validate_concurrency(getattr(args, 'concurrency', DEFAULT_CONCURRENCY))
     if concurrency != DEFAULT_CONCURRENCY:
         kwargs['concurrency'] = concurrency
@@ -257,6 +259,7 @@ def _doctor(args) -> int:
     report = build_doctor_report(
         state_dir=getattr(args, 'state', str(DEFAULT_STATE)),
         cert_path=getattr(args, 'cert', None),
+        selftest=bool(getattr(args, 'selftest', False)),
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
@@ -428,6 +431,20 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     run.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding cover artwork.")
     run.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
+    lyrics_group = run.add_mutually_exclusive_group()
+    lyrics_group.add_argument(
+        "--lyrics",
+        dest="fetch_lyrics",
+        action="store_true",
+        help="Fetch TTML lyrics via apiToken -> createAmpToken (cached in session.json) and embed ©lyr (default).",
+    )
+    lyrics_group.add_argument(
+        "--no-lyrics",
+        dest="fetch_lyrics",
+        action="store_false",
+        help="Skip fetching and embedding TTML lyrics.",
+    )
+    run.set_defaults(fetch_lyrics=True)
     run.add_argument(
         "--source",
         choices=("subplayback", "enhanced-hls"),
@@ -497,6 +514,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--cacert", help="Custom CA certificate bundle path.")
     doctor.add_argument("--state", default=str(DEFAULT_STATE), help="Account/store state directory to inspect (default: state).")
     doctor.add_argument("--cert", default=None, help="Optional FPS certificate DER path to validate.")
+    doctor.add_argument("--selftest", action="store_true", help="Run offline kotone SPC/GUID self-test checks.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     doctor.set_defaults(func=_doctor)
 

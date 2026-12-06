@@ -38,6 +38,8 @@ from .media_pipeline import (
 )
 from .live import (
     CatalogTrack,
+    acquire_amp_tokens,
+    is_api_token_fresh,
     DEFAULT_ARTWORK_SIZE,
     FPS_CERT_URL,
     download_and_decrypt,
@@ -65,7 +67,9 @@ from .session import (
     format_subscription_error,
     inspect_relogin_readiness,
     precheck_subscription,
+    read_session_amp_tokens,
     session_path_for,
+    update_session_amp_tokens,
     write_run_session,
 )
 from .subplayback import (
@@ -536,8 +540,13 @@ class Runtime:
             'certificate': None,
             'cert_info': None,
             'developer_token': None,
+            'api_token': None,
             'artwork_cache': {},
             'media_user_token': None,
+            'media_user_token_source': None,
+            'amp_token_attempted': False,
+            'amp_token_error': None,
+            'session_file_path': None,
             'relogin_options': {
                 'enabled': bool(relogin),
                 'email': email,
@@ -573,6 +582,24 @@ class Runtime:
         if not session.guid and getattr(store_profile, 'guid', None):
             session.guid = store_profile.guid
         ctx['session'] = session
+        candidate_session_file = (
+            Path(session_path).expanduser()
+            if session_path is not None
+            else session_path_for(self._path('store.json'))
+        )
+        if candidate_session_file.is_file():
+            ctx['session_file_path'] = candidate_session_file
+            cached_amp = read_session_amp_tokens(candidate_session_file)
+            if cached_amp.get('media_user_token'):
+                ctx['media_user_token'] = cached_amp['media_user_token']
+                ctx['media_user_token_source'] = 'cache'
+                if is_api_token_fresh(
+                    cached_amp.get('api_token'),
+                    cached_amp.get('api_token_expires_at'),
+                    now=self.clock.now(),
+                ):
+                    ctx['api_token'] = cached_amp['api_token']
+                    ctx['developer_token'] = cached_amp['api_token']
 
         self._fps_cert_logged = False
         return ctx
@@ -709,7 +736,13 @@ class Runtime:
             new_session.guid = store_profile.guid
         ctx['session'] = new_session
         ctx['developer_token'] = None
+        ctx['api_token'] = None
         ctx['media_user_token'] = None
+        ctx['media_user_token_source'] = None
+        ctx['amp_token_attempted'] = False
+        ctx['amp_token_error'] = None
+        if target_session.is_file():
+            ctx['session_file_path'] = target_session
         ctx['relogin_attempted'] = True
         ctx['relogged_in'] = True
         _log.info('relogin: session refreshed; retrying playback request')
@@ -822,10 +855,9 @@ class Runtime:
         lyrics_text = ''
         lyrics_status = 'disabled'
         if fetch_lyrics:
-            mut = ctx.get('media_user_token')
-            dev_tok = ctx.get('developer_token')
+            dev_tok, mut, skip_reason = self._ensure_amp_lyrics_tokens(ctx)
             if not mut:
-                lyrics_status = 'skipped: requires Media-User-Token (blocked by apiToken/createAmpToken)'
+                lyrics_status = skip_reason or 'skipped: requires Media-User-Token'
                 _log.debug('lyrics skipped (id=%s): %s', adam_id, lyrics_status)
             elif not dev_tok:
                 lyrics_status = 'skipped: missing developer token'
@@ -834,14 +866,34 @@ class Runtime:
                 storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
                 try:
                     lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok, mut)
+                except FpsError as exc:
+                    if ctx.get('media_user_token_source') == 'cache':
+                        dev_tok2, mut2, skip_reason2 = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
+                        if mut2 and dev_tok2:
+                            try:
+                                lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok2, mut2)
+                            except Exception as retry_exc:  # noqa: BLE001
+                                lyric_doc = None
+                                lyrics_status = f'skipped: {retry_exc}'
+                                _log.warning('lyrics fetch skipped after refresh (id=%s): %s', adam_id, retry_exc)
+                        else:
+                            lyric_doc = None
+                            lyrics_status = skip_reason2 or f'skipped: {exc}'
+                            _log.warning('lyrics token refresh failed (id=%s): %s', adam_id, lyrics_status)
+                    else:
+                        lyric_doc = None
+                        lyrics_status = f'skipped: {exc}'
+                        _log.warning('lyrics fetch skipped (id=%s): %s', adam_id, exc)
+                except Exception as exc:  # noqa: BLE001
+                    lyric_doc = None
+                    lyrics_status = f'skipped: {exc}'
+                    _log.warning('lyrics fetch skipped (id=%s): %s', adam_id, exc)
+                if lyrics_status == 'disabled':
                     if lyric_doc and lyric_doc.get('plain'):
                         lyrics_text = lyric_doc['plain']
                         lyrics_status = 'embedded'
                     else:
                         lyrics_status = 'unavailable'
-                except Exception as exc:  # noqa: BLE001
-                    lyrics_status = f'skipped: {exc}'
-                    _log.warning('lyrics fetch skipped (id=%s): %s', adam_id, exc)
 
         media_meta: TrackMetadata | None = None
         if embed_metadata and track is not None:
@@ -863,6 +915,67 @@ class Runtime:
             'artwork_embedded': bool(artwork_bytes),
             'lyrics_status': lyrics_status,
         }
+
+    def _ensure_amp_lyrics_tokens(
+        self,
+        ctx: dict,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[str | None, str | None, str | None]:
+        if not force_refresh:
+            existing_mut = ctx.get('media_user_token')
+            if existing_mut:
+                dev_tok = ctx.get('api_token') or ctx.get('developer_token')
+                if not dev_tok:
+                    try:
+                        dev_tok = scrape_developer_token(_LoggingHttpProxy(self.http))
+                        if dev_tok:
+                            ctx['developer_token'] = dev_tok
+                    except Exception:  # noqa: BLE001
+                        dev_tok = None
+                return dev_tok, existing_mut, None
+            if ctx.get('amp_token_attempted'):
+                reason = ctx.get('amp_token_error') or 'unavailable'
+                return ctx.get('developer_token'), None, f'skipped: requires Media-User-Token ({reason})'
+
+        ctx['amp_token_attempted'] = True
+        client = ctx['client']
+        session = ctx['session']
+        try:
+            tokens = acquire_amp_tokens(
+                client,
+                session,
+                seconds=self.clock.now(),
+                open_sap=lambda c: self.open_sap(c, platform='android'),
+            )
+        except Exception as exc:  # noqa: BLE001
+            reason = str(exc) or type(exc).__name__
+            ctx['amp_token_error'] = reason
+            if force_refresh:
+                ctx['media_user_token'] = None
+                ctx['media_user_token_source'] = None
+            _log.debug('lyrics token chain unavailable: %s', reason)
+            return ctx.get('developer_token'), None, f'skipped: requires Media-User-Token ({reason})'
+
+        ctx['api_token'] = tokens.api_token
+        ctx['developer_token'] = tokens.api_token
+        ctx['media_user_token'] = tokens.media_user_token
+        ctx['media_user_token_source'] = 'live'
+        ctx['amp_token_error'] = None
+        session_file = ctx.get('session_file_path')
+        if isinstance(session_file, Path) and session_file.is_file():
+            try:
+                update_session_amp_tokens(
+                    session_file,
+                    media_user_token=tokens.media_user_token,
+                    api_token=tokens.api_token,
+                    api_token_expires_at=tokens.api_token_expires_at,
+                    acquired_at=tokens.acquired_at,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.debug('failed to cache AMP tokens to session file: %s', exc)
+        _log.info('lyrics: acquired Media-User-Token via apiToken -> createAmpToken')
+        return tokens.api_token, tokens.media_user_token, None
 
     def _execute_single_track(
         self,
@@ -1187,6 +1300,7 @@ class Runtime:
         self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
+            ctx['media_user_token_source'] = 'explicit'
         link = parse_link(url)
         if link.kind == 'artist':
             raise LinkError(
@@ -1376,6 +1490,7 @@ class Runtime:
         self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
+            ctx['media_user_token_source'] = 'explicit'
         _, cert_info = self._ensure_run_certificate(ctx)
 
         succeeded: list[dict] = []

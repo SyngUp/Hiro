@@ -118,6 +118,29 @@ def build_spc(
     return SpcArtifact(data=data, materials=parsed, summary=summary)
 
 
+def inspect_spc(
+    spc_bytes: bytes,
+    *,
+    expected_cert_der: bytes | None = None,
+    spck: bytes | None = None,
+    private_key: Any | None = None,
+) -> dict[str, Any]:
+    """Inspect an SPC v2 message via kotone, optionally decrypting its TLLV payload."""
+    try:
+        from kotone import inspect_spc as _kotone_inspect_spc
+    except ImportError as error:
+        raise _kotone_missing_error('inspect an SPC') from error
+
+    spck_bytes = _require_len(bytes(spck), 16, 'spck') if spck is not None else None
+    cert_bytes = bytes(expected_cert_der) if expected_cert_der is not None else None
+    return _kotone_inspect_spc(
+        bytes(spc_bytes),
+        expected_cert_der=cert_bytes,
+        spck=spck_bytes,
+        private_key=private_key,
+    )
+
+
 def _parse_with_materials(spc_bytes: bytes, spck: bytes | None) -> SpcMaterials:
     try:
         from kotone import container as kotone_container

@@ -455,21 +455,29 @@ class StoreClient:
             raise StoreError(_format_store_rejection(result))
 
     def request(self, session: StoreSession, url: str, body: bytes = b'', method: str = 'GET',
-                headers: dict | None = None):
+                headers: dict | None = None, *, sign_data: bytes | None = None,
+                sign: bool = True):
         if '://' not in url:
             bag = self.load_bag()
             target = bag.get(url)
             if not isinstance(target, str):
                 raise StoreError('unknown store bag endpoint: ' + url)
             url = target
-        signature = b64encode(self.sap.sign(body)) if self.sap is not None else None
+        signature = (
+            b64encode(self.sap.sign(body if sign_data is None else sign_data))
+            if (sign and self.sap is not None)
+            else None
+        )
         extra = dict(headers or {})
+        has_explicit_ct = any(key.lower() == 'content-type' for key in extra)
         for name in ('x-token', 'x-dsid', 'cookie', 'x-apple-actionsignature',
-                     'x-Apple-amd', 'x-Apple-amd-m'):
+                     'x-apple-amd', 'x-apple-amd-m'):
             for key in list(extra):
                 if key.lower() == name:
                     extra.pop(key)
         final = self.base_headers()
+        if method.upper() == 'GET' and not has_explicit_ct:
+            final.pop('Content-Type', None)
         final.update(extra)
         final['X-Dsid'] = session.dsid
         final['X-Token'] = session.password_token

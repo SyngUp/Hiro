@@ -139,6 +139,15 @@ def build_run_session(
     sanitized_flags = _sanitize_account_flags(raw_account_flags)
     if sanitized_flags:
         payload["accountFlags"] = sanitized_flags
+    amp_tokens = extract_session_amp_tokens(session)
+    if amp_tokens.get("media_user_token"):
+        payload["mediaUserToken"] = amp_tokens["media_user_token"]
+    if amp_tokens.get("api_token"):
+        payload["apiToken"] = amp_tokens["api_token"]
+    if amp_tokens.get("api_token_expires_at") is not None:
+        payload["apiTokenExpiresAt"] = amp_tokens["api_token_expires_at"]
+    if amp_tokens.get("acquired_at") is not None:
+        payload["mediaUserTokenAcquiredAt"] = amp_tokens["acquired_at"]
     return payload
 
 
@@ -176,6 +185,95 @@ def to_store_session_dict(
         }
     return data
 
+
+def extract_session_amp_tokens(data: Any) -> dict[str, Any]:
+    """Extract optional cached AMP token fields from a session dict or object."""
+    if isinstance(data, dict):
+        raw_mut = data.get("mediaUserToken") or data.get("media_user_token")
+        raw_api = data.get("apiToken") or data.get("api_token")
+        raw_exp = data.get("apiTokenExpiresAt")
+        if raw_exp is None:
+            raw_exp = data.get("api_token_expires_at")
+        raw_acq = data.get("mediaUserTokenAcquiredAt")
+        if raw_acq is None:
+            raw_acq = data.get("media_user_token_acquired_at")
+    else:
+        raw_mut = getattr(data, "media_user_token", None)
+        raw_api = getattr(data, "api_token", None)
+        raw_exp = getattr(data, "api_token_expires_at", None)
+        raw_acq = getattr(data, "media_user_token_acquired_at", None)
+    mut = str(raw_mut).strip() if isinstance(raw_mut, str) and raw_mut.strip() else ""
+    api_tok = str(raw_api).strip() if isinstance(raw_api, str) and raw_api.strip() else ""
+    exp = (
+        float(raw_exp)
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) and raw_exp > 0
+        else None
+    )
+    acq = (
+        float(raw_acq)
+        if isinstance(raw_acq, (int, float)) and not isinstance(raw_acq, bool) and raw_acq > 0
+        else None
+    )
+    return {
+        "media_user_token": mut,
+        "api_token": api_tok,
+        "api_token_expires_at": exp,
+        "acquired_at": acq,
+    }
+
+
+def read_session_amp_tokens(path: Path | str) -> dict[str, Any]:
+    """Read cached AMP token fields from a session JSON file, returning empty defaults on miss."""
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return extract_session_amp_tokens({})
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return extract_session_amp_tokens({})
+    return extract_session_amp_tokens(raw if isinstance(raw, dict) else {})
+
+
+def update_session_amp_tokens(
+    path: Path | str,
+    *,
+    media_user_token: str,
+    api_token: str | None = None,
+    api_token_expires_at: float | None = None,
+    acquired_at: float | None = None,
+) -> Path | None:
+    """Atomically cache AMP lyrics tokens into an existing session JSON file."""
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    updated = dict(raw)
+    if isinstance(media_user_token, str) and media_user_token.strip():
+        updated["mediaUserToken"] = media_user_token.strip()
+    if isinstance(api_token, str) and api_token.strip():
+        updated["apiToken"] = api_token.strip()
+    if isinstance(api_token_expires_at, (int, float)) and not isinstance(api_token_expires_at, bool):
+        updated["apiTokenExpiresAt"] = float(api_token_expires_at)
+    if isinstance(acquired_at, (int, float)) and not isinstance(acquired_at, bool):
+        updated["mediaUserTokenAcquiredAt"] = float(acquired_at)
+    text = json.dumps(updated, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=".session-", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return target
 
 def write_run_session(
     path: Path | str,
@@ -368,6 +466,12 @@ def summarize_session_file(
             "expired_count": expired_count,
         },
         "subscription": evaluate_subscription_status(raw, now=current_time, source="session"),
+        "amp_tokens": {
+            "has_media_user_token": bool(extract_session_amp_tokens(raw)["media_user_token"]),
+            "has_api_token": bool(extract_session_amp_tokens(raw)["api_token"]),
+            "api_token_expires_at": extract_session_amp_tokens(raw)["api_token_expires_at"],
+            "acquired_at": extract_session_amp_tokens(raw)["acquired_at"],
+        },
     }
 
 

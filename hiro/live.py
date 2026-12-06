@@ -195,22 +195,139 @@ class KeyMaterial:
     ckc_bytes: bytes
 
 
-def request_media_user_token(store_client, session, developer_token: str, seconds: float) -> str:
-    body = json.dumps({
-        'guid': session.guid,
-        'assertion': developer_token,
-        'tcc-acceptance-date': str(int(seconds * 1000)),
-    }).encode()
-    headers = {
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Apple-Requesting-Bundle-Id': BUNDLE_ID,
-        'X-Apple-Requesting-Bundle-Version': BUNDLE_VERSION,
-        'Accept': 'application/json',
+DEFAULT_API_TOKEN_SIGNED_HEADERS: tuple[str, ...] = (
+    'x-apple-store-front',
+    'x-apple-client-application',
+    'x-request-timestamp',
+    'x-apple-amd-m',
+    'x-dsid',
+)
+DEFAULT_API_TOKEN_SIGNED_FIELDS: tuple[str, ...] = ('clientId',)
+DEFAULT_TOKEN_EXPIRY_SKEW = 300.0
+SF_API_TOKEN_BASE_URL = 'https://sf-api-token-service.itunes.apple.com/apiToken'
+
+
+@dataclass(frozen=True)
+class AmpTokens:
+    api_token: str
+    media_user_token: str
+    api_token_expires_at: float | None = None
+    acquired_at: float | None = None
+
+
+def parse_jwt_exp(token: str | None) -> float | None:
+    """Extract numeric JWT exp claim without exposing or logging token contents."""
+    if not isinstance(token, str) or token.count('.') != 2:
+        return None
+    try:
+        payload_b64 = token.split('.')[1]
+        padded = payload_b64 + '=' * (-len(payload_b64) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
+    except Exception:
+        return None
+    if not isinstance(decoded, dict):
+        return None
+    exp = decoded.get('exp')
+    if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp > 0:
+        return float(exp)
+    return None
+
+
+def is_api_token_fresh(
+    token: str | None,
+    expires_at: float | None = None,
+    *,
+    now: float | None = None,
+    skew: float = DEFAULT_TOKEN_EXPIRY_SKEW,
+) -> bool:
+    """Return True when an apiToken is present and not expired within skew seconds."""
+    import time as _time
+    if not isinstance(token, str) or not token.strip():
+        return False
+    exp = expires_at if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool) else parse_jwt_exp(token)
+    if exp is None:
+        return True
+    current = _time.time() if now is None else float(now)
+    return float(exp) > current + float(skew)
+
+
+def _signed_actions_spec(bag: dict | None, url: str, section: str = 'apiToken') -> tuple[tuple[str, ...], tuple[str, ...]]:
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    last_component = parsed.path.rstrip('/').rsplit('/', 1)[-1] if parsed.path else section
+    if isinstance(bag, dict):
+        signed_actions = bag.get('signed-actions')
+        if isinstance(signed_actions, dict):
+            sec = signed_actions.get(section)
+            if isinstance(sec, dict):
+                entry = sec.get(last_component)
+                if isinstance(entry, dict):
+                    raw_headers = entry.get('headers')
+                    raw_fields = entry.get('fields')
+                    hdrs = tuple(str(h) for h in raw_headers) if isinstance(raw_headers, (list, tuple)) else ()
+                    flds = tuple(str(f) for f in raw_fields) if isinstance(raw_fields, (list, tuple)) else ()
+                    return hdrs, flds
+    return DEFAULT_API_TOKEN_SIGNED_HEADERS, DEFAULT_API_TOKEN_SIGNED_FIELDS
+
+
+def build_signed_actions_payload(
+    bag: dict | None,
+    url: str,
+    headers: dict[str, str],
+    *,
+    section: str = 'apiToken',
+) -> bytes:
+    """Build the SAP/Mescal signed-actions payload for apiToken requests."""
+    from urllib.parse import parse_qs, urlparse
+    spec_headers, spec_fields = _signed_actions_spec(bag, url, section=section)
+    lower_headers: dict[str, str] = {}
+    for key, value in (headers or {}).items():
+        if value is not None:
+            lower_headers[str(key).lower()] = str(value)
+    query_values = {
+        key: values[0]
+        for key, values in parse_qs(urlparse(url).query, keep_blank_values=True).items()
+        if values
     }
-    response = store_client.request(session, AMP_TOKEN_URL, body, 'POST', headers)
-    if response.status != 200:
-        raise FpsError('createAmpToken HTTP %d' % response.status)
-    return media_token(decode_amp_reply(response))
+    parts: list[str] = []
+    for header_name in spec_headers:
+        val = lower_headers.get(header_name.lower())
+        if val is not None:
+            parts.append(val.strip())
+    for field_name in spec_fields:
+        val = query_values.get(field_name)
+        if val is not None:
+            parts.append(val)
+    return ''.join(parts).encode('utf-8')
+
+
+def _supports_sign_kwargs(store_client) -> bool:
+    import inspect as _inspect
+    req = getattr(store_client, 'request', None)
+    if not callable(req):
+        return False
+    try:
+        params = _inspect.signature(req).parameters
+    except (TypeError, ValueError):
+        return False
+    return 'sign_data' in params and 'sign' in params
+
+
+def _resolve_bag(store_client, bag: dict | None) -> dict | None:
+    if isinstance(bag, dict):
+        return bag
+    cached = getattr(store_client, 'bag', None)
+    if isinstance(cached, dict):
+        return cached
+    loader = getattr(store_client, 'load_bag', None)
+    if callable(loader):
+        try:
+            loaded = loader()
+            if isinstance(loaded, dict):
+                return loaded
+        except Exception:
+            return None
+    return None
 
 
 def decode_amp_reply(response) -> dict:
@@ -232,30 +349,140 @@ def media_token(document: dict) -> str:
     if isinstance(value, str) and value:
         return value
     for key, item in document.items():
-        if key.endswith('_token') and isinstance(item, str) and item:
+        if isinstance(key, str) and key.endswith('_token') and isinstance(item, str) and item:
             return item
+    customer_msg = document.get('customerMessage')
+    failure = document.get('failureType')
+    if customer_msg or failure:
+        raise FpsError(
+            f"createAmpToken refused (failure={failure or '-'}, message={customer_msg or '-'})"
+        )
     raise FpsError('createAmpToken returned no token')
 
 
-def request_api_token(store_client, session, *, version: int = 1) -> str:
-    url = SF_API_TOKEN_URL % {'client': CLIENT_ID, 'version': version}
-    response = store_client.request(session, url, b'', 'GET', {'Accept': '*/*'})
+def exchange_api_token(
+    store_client,
+    session,
+    *,
+    client_id: str = CLIENT_ID,
+    version: int = 1,
+    bag: dict | None = None,
+) -> str:
+    resolved_bag = _resolve_bag(store_client, bag)
+    base_url = (
+        resolved_bag.get('sf-api-token-service-url')
+        if isinstance(resolved_bag, dict) and isinstance(resolved_bag.get('sf-api-token-service-url'), str)
+        else SF_API_TOKEN_BASE_URL
+    )
+    url = f'{base_url}?clientId={client_id}&version={int(version)}'
+    req_headers = {'Accept': '*/*'}
+    if _supports_sign_kwargs(store_client):
+        sign_headers: dict[str, str] = {}
+        if getattr(session, 'storefront', None):
+            sign_headers['X-Apple-Store-Front'] = str(session.storefront)
+        if getattr(store_client, 'machine_id_header', None):
+            sign_headers['X-Apple-AMD-M'] = str(store_client.machine_id_header)
+        if getattr(session, 'dsid', None):
+            sign_headers['X-Dsid'] = str(session.dsid)
+        sign_data = build_signed_actions_payload(resolved_bag, url, sign_headers, section='apiToken')
+        response = store_client.request(
+            session, url, b'', 'GET', req_headers, sign_data=sign_data, sign=True
+        )
+    else:
+        response = store_client.request(session, url, b'', 'GET', req_headers)
     if response.status != 200:
         raise FpsError('apiToken HTTP %d' % response.status)
     document = response.json() or {}
-    value = document.get('token')
+    value = document.get('token') if isinstance(document, dict) else None
     if not isinstance(value, str) or not value:
         raise FpsError('apiToken returned no token')
     return value
 
 
+def exchange_media_user_token(
+    store_client,
+    session,
+    assertion: str,
+    seconds: float,
+    *,
+    bundle_id: str = BUNDLE_ID,
+    bundle_version: str = BUNDLE_VERSION,
+    bag: dict | None = None,
+) -> str:
+    resolved_bag = _resolve_bag(store_client, bag)
+    url = (
+        resolved_bag.get('createMusicToken')
+        if isinstance(resolved_bag, dict) and isinstance(resolved_bag.get('createMusicToken'), str)
+        else AMP_TOKEN_URL
+    )
+    body = json.dumps({
+        'guid': session.guid,
+        'assertion': assertion,
+        'tcc-acceptance-date': str(int(seconds * 1000)),
+    }).encode('utf-8')
+    headers = {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Apple-Requesting-Bundle-Id': bundle_id,
+        'X-Apple-Requesting-Bundle-Version': bundle_version,
+        'Accept': 'application/json',
+    }
+    if _supports_sign_kwargs(store_client):
+        response = store_client.request(session, url, body, 'POST', headers, sign=False)
+    else:
+        response = store_client.request(session, url, body, 'POST', headers)
+    if response.status != 200:
+        raise FpsError('createAmpToken HTTP %d' % response.status)
+    return media_token(decode_amp_reply(response))
+
+
+def acquire_amp_tokens(
+    store_client,
+    session,
+    *,
+    seconds: float | None = None,
+    open_sap=None,
+    client_id: str = CLIENT_ID,
+    version: int = 1,
+    bundle_id: str = BUNDLE_ID,
+    bundle_version: str = BUNDLE_VERSION,
+) -> AmpTokens:
+    import time as _time
+    bag = _resolve_bag(store_client, None)
+    if getattr(store_client, 'sap', None) is None and callable(open_sap):
+        store_client.sap = open_sap(store_client)
+    now = _time.time() if seconds is None else float(seconds)
+    api_token = exchange_api_token(
+        store_client, session, client_id=client_id, version=version, bag=bag
+    )
+    mut = exchange_media_user_token(
+        store_client, session, api_token, now,
+        bundle_id=bundle_id, bundle_version=bundle_version, bag=bag,
+    )
+    return AmpTokens(
+        api_token=api_token,
+        media_user_token=mut,
+        api_token_expires_at=parse_jwt_exp(api_token),
+        acquired_at=now,
+    )
+
+
+def request_media_user_token(store_client, session, developer_token: str, seconds: float) -> str:
+    return exchange_media_user_token(
+        store_client, session, developer_token, seconds,
+        bundle_id=BUNDLE_ID, bundle_version=BUNDLE_VERSION,
+    )
+
+
+def request_api_token(store_client, session, *, version: int = 1) -> str:
+    return exchange_api_token(store_client, session, client_id=CLIENT_ID, version=version)
+
+
 def request_developer_token(store_client, session, http) -> str:
-    # The apiToken service is device-gated; the public player bundle is the fallback.
+    # Prefer the signed apiToken service; fall back to the public web player bundle.
     try:
         return request_api_token(store_client, session)
     except Exception:
         return scrape_developer_token(http)
-
 def request_master_playlist(http, developer_token: str, media_user_token: str, adam_id: str,
                             user_agent: str) -> str:
     body = json.dumps({'salableAdamId': str(adam_id)}).encode()

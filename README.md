@@ -54,6 +54,8 @@ hiro --version
 python -m hiro --help
 ```
 
+See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`examples/`](examples/) for minimal Python API scripts (`single_track.py`, `album_batch.py`, `session_check.py`).
+
 ## Quick start
 
 ### 1. Check local environment
@@ -121,7 +123,9 @@ Downloaded `.m4a` files automatically receive pure-Python MP4 tags (title, artis
 disc, date, genre, composer), embedded JPEG/PNG cover artwork, and faststart (`moov` before `mdat`).
 Valid `--quality` choices are `alac`, `hi-res`, `atmos`, `ac3`, `aac`, and `auto` (invalid values
 fail fast before network requests; music-video stream muxing is not supported). Lyrics (TTML) are
-skipped gracefully when no `Media-User-Token` is available. Individual track failures do not abort
+fetched automatically via the `apiToken` → `createMusicToken` chain (`--lyrics` enabled by default;
+disable with `--no-lyrics`), cached in `session.json` (summarized without secrets by `hiro session show`),
+and embedded into `©lyr` (tracks without lyrics are marked `unavailable` and skipped gracefully). Individual track failures do not abort
 the rest of the batch; Hiro prints a JSON summary with `succeeded`/`failed` lists and exits
 non-zero if any item failed.
 
@@ -168,7 +172,7 @@ without deleting the file.
 
 | Command | Purpose |
 |---|---|
-| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
+| `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), exchange & cache `Media-User-Token` (`--lyrics`/`--no-lyrics`) to embed TTML `©lyr`, write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
 | `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
 | `hiro device <subcmd>` | Manage local device directories (`new`, `import`, `list`, `show`, `verify`, `export`, `remove`) and remote account device slots (`slots`, `unbind --remote`; supports `--email`/`--password-file` fresh auth, `--dry-run`, and `--yes` to resolve error `3058`). |
 | `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
@@ -195,6 +199,7 @@ Run `hiro <command> --help` for full option details.
 Hiro/
   hiro/             Core package (CLI, runtime, media/key pipeline, auth subpackage)
   tests/            Unit test suite
+  examples/         Minimal public Python API usage scripts
   dev/              Development documentation, task history, and internal tools
   pyproject.toml    Package metadata and console entry point
   README.md         English documentation
