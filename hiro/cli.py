@@ -48,10 +48,12 @@ from .runtime import (
     _unique_batch_target,
 )
 from .session import check_session_online, classify_session_failure, resolve_session_target, summarize_session_file
+from .live import dispatch_classic_assets, dispatch_hls_playlist_url
 from .subplayback import dispatch_document, playlist_url as dispatch_playlist_url
 from .urls import (
     DEFAULT_NAME_TEMPLATE,
     SUPPORTED_QUALITIES,
+    SUPPORTED_VIDEO_QUALITIES,
     StoreLink,
     parse_link,
     parse_track_selection,
@@ -59,6 +61,7 @@ from .urls import (
     select_tracks,
     validate_name_template,
     validate_quality,
+    validate_video_quality,
 )
 
 DEFAULT_STATE = Path('state')
@@ -277,6 +280,11 @@ def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tupl
                     continue
                 raise
             try:
+                hls_url = dispatch_hls_playlist_url(doc)
+                classic_assets = dispatch_classic_assets(doc)
+                if classic_assets and not hls_url:
+                    dispatch_meta = extract_dispatch_metadata(doc, adam_id)
+                    return '', {'classic_assets': classic_assets}, dispatch_meta
                 master_url = dispatch_playlist_url(doc)
             except PlaylistError as error:
                 failure_info = classify_session_failure(doc=doc)
@@ -325,6 +333,7 @@ def _run_inspect(
 ) -> int:
     """Execute `hiro run --dry-run` or `--list-variants` without media segment or key downloads."""
     quality = validate_quality(args.quality)
+    video_quality = validate_video_quality(getattr(args, 'video_quality', 'best') or 'best')
     tracks_spec = kwargs.get('tracks')
     if tracks_spec is not None:
         parse_track_selection(tracks_spec)
@@ -459,7 +468,65 @@ def _run_inspect(
             title = merged.title if merged is not None else ''
             artist = merged.artist if merged is not None else ''
             album = merged.album if merged is not None else ''
-            if list_variants:
+            if isinstance(master, dict) and 'classic_assets' in master:
+                from .classic import describe_classic_asset, select_classic_asset
+                classic_assets = master['classic_assets']
+                prefer_video = kind in ('music-video', 'music-videos') or any(a.is_video for a in classic_assets)
+                chosen_asset = select_classic_asset(classic_assets, video_quality=video_quality, prefer_video=prefer_video)
+                if not title and chosen_asset.metadata:
+                    title = str(chosen_asset.metadata.get('itemName') or '')
+                if not artist and chosen_asset.metadata:
+                    artist = str(chosen_asset.metadata.get('artistName') or '')
+                if list_variants:
+                    serialized = []
+                    for v_idx, asset in enumerate(classic_assets, 1):
+                        item = describe_classic_asset(asset)
+                        item['index'] = v_idx
+                        item['selected'] = (asset == chosen_asset)
+                        serialized.append(item)
+                    _log.info(
+                        'variants: %d/%d id=%s%s (%d classic asset(s))',
+                        pos, len(queue), adam_id,
+                        f' title={title!r}' if title else '',
+                        len(serialized),
+                    )
+                    for item in serialized:
+                        marker = ' *' if item.get('selected') else ''
+                        _log.info(
+                            '  [%d] classic %s | %s | tracks=%s%s',
+                            item['index'], item['flavor'], item['resolution'] or item['file_extension'],
+                            ','.join(item['tracks']), marker,
+                        )
+                    entries.append({
+                        'index': pos, 'url': track_link.url, 'adam_id': adam_id, 'kind': kind,
+                        'protocol': 'classic', 'title': title, 'artist': artist, 'album': album,
+                        'selected_video_quality': video_quality, 'variants': serialized,
+                    })
+                else:
+                    if is_collection_or_batch:
+                        naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                        assert out_dir is not None
+                        target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
+                    else:
+                        out_is_dir = _is_directory_output(args.out)
+                        target = _plan_single_output_path(
+                            args.out, adam_id, track_link.kind, track=merged,
+                            name_template=effective_template if (out_is_dir or name_template is not None) else None,
+                        )
+                    chosen_desc = describe_classic_asset(chosen_asset)
+                    _log.info(
+                        'dry-run: %d/%d id=%s%s classic=%s (%s) -> %s',
+                        pos, len(queue), adam_id,
+                        f' title={title!r}' if title else '',
+                        chosen_asset.flavor, ','.join(chosen_desc['tracks']), target,
+                    )
+                    entries.append({
+                        'index': pos, 'url': track_link.url, 'adam_id': adam_id, 'kind': kind,
+                        'protocol': 'classic', 'title': title, 'artist': artist, 'album': album,
+                        'output': str(target), 'video_quality': video_quality,
+                        'selected_asset': chosen_desc,
+                    })
+            elif list_variants:
                 chosen = master.by_quality(quality)
                 serialized = [
                     _serialize_variant(
@@ -659,6 +726,8 @@ def _run(args) -> int:
         kwargs['skip_precheck'] = True
     if getattr(args, 'lease', False):
         kwargs['lease'] = True
+    if getattr(args, 'video_quality', None) and args.video_quality != 'best':
+        kwargs['video_quality'] = args.video_quality
     if getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False):
         return _run_inspect(
             args,
@@ -883,6 +952,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
     run.add_argument("--quality", choices=SUPPORTED_QUALITIES, default="alac", help="Preferred audio quality (default: alac).")
+    run.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for music-video/Classic assets (default: best).")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
     run.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
@@ -1049,6 +1119,29 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     session_check.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     session_check.set_defaults(func=_session_check)
 
+    classic_cmd = sub.add_parser("classic", help="Offline Classic sinf2 key derivation and non-fragmented MP4/M4V/M4P decryption.")
+    classic_sub = classic_cmd.add_subparsers(dest="classic_command", required=True)
+    classic_derive = classic_sub.add_parser("derive", help="Derive AES-128 key and IV from a Classic sinf2 DER payload.")
+    classic_derive.add_argument("--sinf2", required=True, help="Path to a Classic sinf2 DER file.")
+    classic_derive.add_argument("--track", choices=("audio", "video", "subtitle"), default="audio", help="Track type (default: audio).")
+    classic_derive.set_defaults(func=_classic_derive)
+    classic_decrypt = classic_sub.add_parser("decrypt", help="Decrypt a non-fragmented Classic MP4/M4V/M4P file offline.")
+    classic_decrypt.add_argument("input", help="Encrypted Classic .m4p/.m4v/.mp4 input file.")
+    classic_decrypt.add_argument("-o", "--out", required=True, help="Decrypted output file path.")
+    classic_decrypt.add_argument("--keys-json", default=None, help="JSON file with tracks.{audio,video,subtitle}.{key,iv}.")
+    classic_decrypt.add_argument("--audio-sinf2", default=None, help="Classic audio sinf2 file.")
+    classic_decrypt.add_argument("--video-sinf2", default=None, help="Classic video sinf2 file.")
+    classic_decrypt.add_argument("--subtitle-sinf2", default=None, help="Classic subtitle sinf2 file.")
+    classic_decrypt.add_argument("--audio-key", default=None, help="Audio AES-128 key hex.")
+    classic_decrypt.add_argument("--audio-iv", default=None, help="Audio AES-128 IV hex.")
+    classic_decrypt.add_argument("--video-key", default=None, help="Video AES-128 key hex.")
+    classic_decrypt.add_argument("--video-iv", default=None, help="Video AES-128 IV hex.")
+    classic_decrypt.add_argument("--subtitle-key", default=None, help="Subtitle AES-128 key hex.")
+    classic_decrypt.add_argument("--subtitle-iv", default=None, help="Subtitle AES-128 IV hex.")
+    classic_decrypt.add_argument("--keep-boxes", action="store_true", help="Do not rewrite drms/drmi/sinf box types.")
+    classic_decrypt.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
+    classic_decrypt.set_defaults(func=_classic_decrypt)
+
     for sub_p in (login, run, doctor, session_check):
         sub_p.add_argument(
             "--timeout", type=float, default=None,
@@ -1063,6 +1156,83 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         apply_config_to_parser(parser, config)
     return parser
 
+
+def _classic_derive(args) -> int:
+    from .classic import derive_track_key_iv
+    sinf2_path = Path(args.sinf2).expanduser()
+    if not sinf2_path.is_file():
+        raise ConfigError('sinf2 file not found', path=str(sinf2_path))
+    sinf2_bytes = sinf2_path.read_bytes()
+    key, iv, steps = derive_track_key_iv(sinf2_bytes, track=args.track)
+    _print_json({
+        'track': args.track,
+        'key': key.hex(),
+        'iv': iv.hex(),
+        'steps': steps,
+        'sinf2_bytes': len(sinf2_bytes),
+    })
+    return 0
+
+
+def _classic_decrypt(args) -> int:
+    from .classic import derive_track_key_iv
+    from .media import decrypt_classic_mp4
+    from .media_pipeline import _check_output_target, _cleanup_part, _commit_part, part_path_for
+
+    src = Path(args.input).expanduser()
+    if not src.is_file():
+        raise ConfigError('input file not found', path=str(src))
+    target = Path(args.out).expanduser()
+    _check_output_target(target, overwrite=bool(args.overwrite))
+
+    keys_by_track: dict[str, tuple[bytes, bytes]] = {}
+    if getattr(args, 'keys_json', None):
+        meta_path = Path(args.keys_json).expanduser()
+        if not meta_path.is_file():
+            raise ConfigError('keys JSON file not found', path=str(meta_path))
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        tracks_map = meta.get('tracks', meta) if isinstance(meta, dict) else {}
+        for name in ('audio', 'video', 'subtitle'):
+            entry = tracks_map.get(name) if isinstance(tracks_map, dict) else None
+            if isinstance(entry, dict) and entry.get('key') and entry.get('iv'):
+                keys_by_track[name] = (bytes.fromhex(entry['key']), bytes.fromhex(entry['iv']))
+
+    for name in ('audio', 'video', 'subtitle'):
+        sinf_arg = getattr(args, f'{name}_sinf2', None)
+        if sinf_arg:
+            p = Path(sinf_arg).expanduser()
+            if not p.is_file():
+                raise ConfigError(f'{name} sinf2 file not found', path=str(p))
+            k, iv, _steps = derive_track_key_iv(p.read_bytes(), track=name)
+            keys_by_track[name] = (k, iv)
+        k_hex = getattr(args, f'{name}_key', None)
+        iv_hex = getattr(args, f'{name}_iv', None)
+        if k_hex or iv_hex:
+            if not (k_hex and iv_hex):
+                raise ConfigError(f'--{name}-key and --{name}-iv must be supplied together')
+            keys_by_track[name] = (bytes.fromhex(k_hex), bytes.fromhex(iv_hex))
+
+    if not keys_by_track:
+        raise ConfigError('provide --keys-json, --<track>-sinf2, or --<track>-key/--<track>-iv')
+
+    raw = src.read_bytes()
+    plaintext, stats = decrypt_classic_mp4(raw, keys_by_track, patch_boxes=not bool(args.keep_boxes))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = part_path_for(target)
+    try:
+        part.write_bytes(plaintext)
+        _commit_part(part, target, overwrite=bool(args.overwrite))
+    except BaseException:
+        _cleanup_part(part)
+        raise
+    _print_json({
+        'input': str(src),
+        'output': str(target),
+        'tracks_decrypted': stats['tracks_decrypted'],
+        'boxes_patched': stats['boxes_patched'],
+        'bytes': stats['total_bytes'],
+    })
+    return 0
 
 def main(argv: list[str] | None = None) -> int:
     try:

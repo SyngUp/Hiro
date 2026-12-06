@@ -122,7 +122,7 @@ falling back to `{adamId}.m4a` when metadata is absent) and `--tracks` to pick a
 Downloaded `.m4a` files automatically receive pure-Python MP4 tags (title, artist, album, track,
 disc, date, genre, composer), embedded JPEG/PNG cover artwork, and faststart (`moov` before `mdat`).
 Valid `--quality` choices are `alac`, `hi-res`, `atmos`, `ac3`, `aac`, and `auto` (invalid values
-fail fast before network requests; music-video stream muxing is not supported). Lyrics (TTML) are
+fail fast before network requests). For `music-video` links and Classic non-fragmented assets (`sinf2` + `.m4v`/`.m4p`), Hiro automatically runs the bundled pure-Python Classic `sinf2` VM for video/audio/subtitle tracks, verifies chunk MD5 hashes, decrypts all tracks in place (video offset-16/stride-512/chunk-32 CBC, audio/subtitle full-sample CBC), patches codec boxes (`drms`→`mp4a`, `drmi`→`avc1`, `sinf`→`free`), and selects resolution via `--video-quality best|1080p|720p|480p|sd` (aliases `hdmv`/`sdmv`). Lyrics (TTML) are
 fetched automatically via the `apiToken` → `createMusicToken` chain (`--lyrics` enabled by default;
 disable with `--no-lyrics`), cached in `session.json` (summarized without secrets by `hiro session show`),
 and embedded into `©lyr` (tracks without lyrics are marked `unavailable` and skipped gracefully). Individual track failures do not abort
@@ -188,6 +188,7 @@ deterministically even on mid-batch errors.
 | `hiro link <url>` | Parse a media URL into resource identifiers. |
 | `hiro spc` | Build an SPC v2 message and matching session materials (`--cert`, `--key-uri`, `--adam-id`, `-o/--out`). |
 | `hiro ckc` | Unwrap a CKC payload using saved SPC materials (`--ckc`, `--materials`). |
+| `hiro classic <subcmd>` | Offline Classic `sinf2` VM key derivation (`derive --sinf2 <file> --track audio\|video\|subtitle`) and non-fragmented `.m4p`/`.m4v`/`.mp4` multi-track decryption (`decrypt <in> -o <out>` with `--keys-json`, `--<track>-sinf2`, or `--<track>-key/--<track>-iv`). |
 
 Common network flags supported by online commands (`run`, `login`, `session check`, `doctor --net`,
 `device new`, `device import`, `device slots`, `device unbind`): `--proxy <url>`, `--cacert <pem>`, `--insecure`;

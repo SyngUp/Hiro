@@ -326,6 +326,12 @@ def inspect_key_sources(
     cert_info: dict | None = None,
 ) -> dict:
     """Check dynamic key-source capabilities (kotone importability, FPS cert, classic-fpc gaps)."""
+    def _classic_available() -> bool:
+        try:
+            from .classic import is_classic_vm_available
+            return bool(is_classic_vm_available())
+        except Exception:
+            return False
     kotone_ok, kotone_error = check_kotone()
     resolved_cert = cert_info if cert_info is not None else inspect_cert_state(state_dir, cert_path=cert_path)
     fps_missing: list[str] = []
@@ -344,8 +350,8 @@ def inspect_key_sources(
             'fps_cert': resolved_cert,
         },
         'classic-fpc': {
-            'available': False,
-            'missing': ['sinf2 VM', 'non-fragmented decryption'],
+            'available': _classic_available(),
+            'missing': [] if _classic_available() else ['classic_vm.xz'],
         },
     }
 

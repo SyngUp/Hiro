@@ -80,11 +80,10 @@ class DoctorTruthTests(unittest.TestCase):
             self.assertTrue(report_ok['key_sources']['fps']['kotone']['available'])
             self.assertEqual(report_ok['key_sources']['fps']['fps_cert']['mode'], 'auto-fetch')
             self.assertTrue(report_ok['key_sources']['fps']['fps_cert']['auto_fetch'])
-            self.assertFalse(report_ok['key_sources']['classic-fpc']['available'])
+            self.assertTrue(report_ok['key_sources']['classic-fpc']['available'])
             classic_missing = report_ok['key_sources']['classic-fpc']['missing']
             self.assertNotIn('sbsync', classic_missing)
-            self.assertIn('sinf2 VM', classic_missing)
-            self.assertIn('non-fragmented decryption', classic_missing)
+            self.assertEqual(classic_missing, [])
 
             with mock.patch.dict(sys.modules, {'kotone': None}):
                 report_missing = doctor.build_doctor_report(state_dir=tmp)

@@ -735,6 +735,24 @@ def request_lease_dispatch(
     return document
 
 
+def dispatch_hls_playlist_url(document: dict) -> str | None:
+    """Return the HLS master playlist URL from a subPlaybackDispatch plist, or None if absent."""
+    item = (document.get('songList') or [{}])[0]
+    if not isinstance(item, dict):
+        return None
+    for key in ('mp-hls-playlist-url', 'hls-playlist-url'):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def dispatch_classic_assets(document: dict):
+    """Extract Classic downloadable assets (URL + sinfs) from a subPlaybackDispatch plist."""
+    from .classic import extract_classic_assets
+    return extract_classic_assets(document)
+
+
 def dispatch_playlist_url(document: dict) -> str:
     item = (document.get('songList') or [{}])[0]
     for key in ('mp-hls-playlist-url', 'hls-playlist-url'):

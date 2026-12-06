@@ -156,6 +156,27 @@ def validate_quality(quality: str) -> str:
         )
     return normalized
 
+SUPPORTED_VIDEO_QUALITIES: tuple[str, ...] = ('best', '1080p', '720p', '480p', 'sd', 'hdmv', 'sdmv')
+
+
+def validate_video_quality(quality: str) -> str:
+    """Validate and normalize a --video-quality value for music-video/Classic assets."""
+    from .classic import VIDEO_QUALITY_ALIASES
+    if not isinstance(quality, str) or not quality.strip():
+        raise ConfigError(
+            f"invalid --video-quality {quality!r}; valid choices: {', '.join(SUPPORTED_VIDEO_QUALITIES)}",
+            video_quality=quality,
+            valid=list(SUPPORTED_VIDEO_QUALITIES),
+        )
+    normalized = quality.strip().lower()
+    if normalized not in VIDEO_QUALITY_ALIASES:
+        raise ConfigError(
+            f"unsupported --video-quality {quality!r}; valid choices: {', '.join(SUPPORTED_VIDEO_QUALITIES)}",
+            video_quality=quality,
+            valid=list(SUPPORTED_VIDEO_QUALITIES),
+        )
+    return VIDEO_QUALITY_ALIASES[normalized]
+
 
 def validate_name_template(template: str) -> str:
     """Validate a filename template string and its placeholder fields."""

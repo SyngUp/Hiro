@@ -312,7 +312,7 @@ def _senc_ivs(moof: bytes, senc: Box, *, iv_size: int = 16) -> list:
     return entries
 
 
-SAMPLE_ENTRY_ALIAS = {'enca': 'mp4a', 'encv': 'avc1', 'encs': 'mp4a'}
+SAMPLE_ENTRY_ALIAS = {'enca': 'mp4a', 'encv': 'avc1', 'encs': 'mp4a', 'drms': 'mp4a', 'drmi': 'avc1'}
 CONTAINERS = CONTAINERS | {'stsd'}
 
 
@@ -856,3 +856,211 @@ def read_mp4_metadata(source: bytes | bytearray | Path | str) -> dict:
                 result['artwork_type'] = 'jpeg' if indicator == IMAGE_TYPE_JPEG else ('png' if indicator == IMAGE_TYPE_PNG else str(indicator))
             break
     return result
+
+CLASSIC_VIDEO_OFFSET = 16
+CLASSIC_VIDEO_STRIDE = 512
+CLASSIC_VIDEO_CHUNK = 32
+CLASSIC_TRACK_HANDLERS: dict[str, bytes] = {'audio': b'soun', 'video': b'vide', 'subtitle': b'clcp'}
+
+
+def _find_raw_box(data: bytes | bytearray | memoryview, start: int, end: int, target: bytes) -> tuple[int, int, int] | None:
+    for b_type, b_start, b_payload, b_end in _iter_raw_boxes(data, start, end):
+        if b_type == target:
+            return (b_start, b_payload, b_end)
+    return None
+
+
+def _classic_track_stbl(data: bytes | bytearray | memoryview, trak_payload: int, trak_end: int) -> tuple[bytes, tuple[int, int, int]] | None:
+    mdia = _find_raw_box(data, trak_payload, trak_end, b'mdia')
+    if mdia is None:
+        return None
+    hdlr = _find_raw_box(data, mdia[1], mdia[2], b'hdlr')
+    if hdlr is None or hdlr[1] + 12 > hdlr[2]:
+        return None
+    handler = bytes(data[hdlr[1] + 8 : hdlr[1] + 12])
+    minf = _find_raw_box(data, mdia[1], mdia[2], b'minf')
+    if minf is None:
+        return None
+    stbl = _find_raw_box(data, minf[1], minf[2], b'stbl')
+    if stbl is None:
+        return None
+    return handler, stbl
+
+
+def list_classic_track_handlers(data: bytes | bytearray | memoryview) -> list[bytes]:
+    """List 4CC media handler types (e.g. ``b'vide'``, ``b'soun'``, ``b'clcp'``) in a non-fragmented MP4."""
+    moov = _find_raw_box(data, 0, len(data), b'moov')
+    if moov is None:
+        raise MediaError('no moov box in classic media container')
+    handlers: list[bytes] = []
+    for b_type, _s, b_payload, b_end in _iter_raw_boxes(data, moov[1], moov[2]):
+        if b_type != b'trak':
+            continue
+        info = _classic_track_stbl(data, b_payload, b_end)
+        if info is not None:
+            handlers.append(info[0])
+    return handlers
+
+
+def list_classic_track_samples(data: bytes | bytearray | memoryview, handler: bytes) -> list[tuple[int, int]]:
+    """Extract ``(file_offset, byte_size)`` sample entries for one track handler from ``moov/stbl``."""
+    moov = _find_raw_box(data, 0, len(data), b'moov')
+    if moov is None:
+        raise MediaError('no moov box in classic media container')
+    for b_type, _s, b_payload, b_end in _iter_raw_boxes(data, moov[1], moov[2]):
+        if b_type != b'trak':
+            continue
+        info = _classic_track_stbl(data, b_payload, b_end)
+        if info is None:
+            continue
+        hd, stbl = info
+        if hd != handler:
+            continue
+        stsz = _find_raw_box(data, stbl[1], stbl[2], b'stsz')
+        stsc = _find_raw_box(data, stbl[1], stbl[2], b'stsc')
+        stco = _find_raw_box(data, stbl[1], stbl[2], b'stco')
+        co64 = _find_raw_box(data, stbl[1], stbl[2], b'co64')
+        if not (stsz and stsc and (stco or co64)):
+            continue
+        sample_size, sample_count = struct.unpack_from('>II', data, stsz[1] + 4)
+        if sample_size:
+            sizes = [sample_size] * sample_count
+        else:
+            sizes = list(struct.unpack_from(f'>{sample_count}I', data, stsz[1] + 12))
+        if stco is not None:
+            chunk_count = struct.unpack_from('>I', data, stco[1] + 4)[0]
+            chunks = list(struct.unpack_from(f'>{chunk_count}I', data, stco[1] + 8))
+        else:
+            assert co64 is not None
+            chunk_count = struct.unpack_from('>I', data, co64[1] + 4)[0]
+            chunks = list(struct.unpack_from(f'>{chunk_count}Q', data, co64[1] + 8))
+        stsc_count = struct.unpack_from('>I', data, stsc[1] + 4)[0]
+        if stsc_count <= 0:
+            return []
+        entries = [struct.unpack_from('>III', data, stsc[1] + 8 + 12 * i) for i in range(stsc_count)]
+        samples: list[tuple[int, int]] = []
+        sample_idx = 0
+        ent_idx = 0
+        for chunk_idx, chunk_off in enumerate(chunks):
+            chunk_num = chunk_idx + 1
+            while ent_idx + 1 < len(entries) and chunk_num >= entries[ent_idx + 1][0]:
+                ent_idx += 1
+            spc = entries[ent_idx][1]
+            off = chunk_off
+            for _ in range(spc):
+                if sample_idx >= sample_count:
+                    break
+                sz = sizes[sample_idx]
+                samples.append((off, sz))
+                off += sz
+                sample_idx += 1
+        return samples
+    return []
+
+
+def decrypt_classic_audio_samples(buf: bytearray, samples: list[tuple[int, int]], key: bytes, iv: bytes) -> int:
+    """Decrypt Classic full-sample AES-128-CBC audio or subtitle samples in place."""
+    decrypted = 0
+    total_len = len(buf)
+    for off, size in samples:
+        if off < 0 or off + size > total_len:
+            raise MediaError('classic sample offset out of container bounds', offset=off, size=size)
+        nblk = (size // BLOCK) * BLOCK
+        if nblk <= 0:
+            continue
+        buf[off : off + nblk] = cbc_decrypt(key, iv, bytes(buf[off : off + nblk]))
+        decrypted += 1
+    return decrypted
+
+
+def decrypt_classic_video_samples(buf: bytearray, samples: list[tuple[int, int]], key: bytes, iv: bytes) -> int:
+    """Decrypt Classic video samples in place (offset 16, stride 512, 32-byte continuous CBC chunks)."""
+    decrypted = 0
+    total_len = len(buf)
+    for off, size in samples:
+        if off < 0 or off + size > total_len:
+            raise MediaError('classic video sample offset out of container bounds', offset=off, size=size)
+        chunks: list[tuple[int, int]] = []
+        pos = CLASSIC_VIDEO_OFFSET
+        while pos < size:
+            nblk = (min(CLASSIC_VIDEO_CHUNK, size - pos) // BLOCK) * BLOCK
+            if nblk > 0:
+                chunks.append((pos, nblk))
+            pos += CLASSIC_VIDEO_STRIDE
+        if not chunks:
+            continue
+        ciphertext = b''.join(bytes(buf[off + p : off + p + n]) for p, n in chunks)
+        plaintext = cbc_decrypt(key, iv, ciphertext)
+        cursor = 0
+        for p, n in chunks:
+            buf[off + p : off + p + n] = plaintext[cursor : cursor + n]
+            cursor += n
+        decrypted += 1
+    return decrypted
+
+
+def patch_classic_codec_boxes(buf: bytearray) -> dict[str, int]:
+    """Patch Classic encrypted codec sample entries (``drms``/``drmi``) and ``sinf`` boxes inside ``moov``."""
+    counts = {'mp4a': 0, 'avc1': 0, 'free': 0}
+    moov = _find_raw_box(buf, 0, len(buf), b'moov')
+    if moov is None:
+        return counts
+    moov_end = moov[2]
+    replacements = ((b'drms', b'mp4a'), (b'drmi', b'avc1'), (b'sinf', b'free'))
+    for old_tag, new_tag in replacements:
+        key_name = new_tag.decode('ascii')
+        start = moov[1]
+        while start < moov_end:
+            idx = buf.find(old_tag, start, moov_end)
+            if idx < 4:
+                break
+            start = idx + 4
+            box_size = int.from_bytes(buf[idx - 4 : idx], 'big')
+            if box_size < 8 or idx - 4 + box_size > moov_end:
+                continue
+            buf[idx : idx + 4] = new_tag
+            counts[key_name] += 1
+    return counts
+
+
+def decrypt_classic_mp4(
+    data: bytes | bytearray,
+    keys_by_track: dict[str, tuple[bytes, bytes]],
+    *,
+    patch_boxes: bool = True,
+) -> tuple[bytes, dict]:
+    """Decrypt a non-fragmented Classic MP4/M4V/M4P container across audio, video, and subtitle tracks."""
+    buf = bytearray(data)
+    present_handlers = set(list_classic_track_handlers(buf))
+    tracks_decrypted: dict[str, int] = {}
+    for track_name, handler in CLASSIC_TRACK_HANDLERS.items():
+        if handler not in present_handlers:
+            continue
+        material = keys_by_track.get(track_name)
+        if material is None:
+            continue
+        if hasattr(material, 'key') and hasattr(material, 'iv'):
+            key, iv = material.key, material.iv
+        else:
+            key, iv = material
+        samples = list_classic_track_samples(buf, handler)
+        if not samples:
+            tracks_decrypted[track_name] = 0
+            continue
+        if track_name == 'video':
+            tracks_decrypted[track_name] = decrypt_classic_video_samples(buf, samples, key, iv)
+        else:
+            tracks_decrypted[track_name] = decrypt_classic_audio_samples(buf, samples, key, iv)
+    if not tracks_decrypted:
+        raise MediaError(
+            'no matching encrypted tracks decrypted in classic container',
+            handlers=[h.decode('latin-1', 'replace') for h in sorted(present_handlers)],
+            provided=sorted(keys_by_track.keys()),
+        )
+    patched = patch_classic_codec_boxes(buf) if patch_boxes else {'mp4a': 0, 'avc1': 0, 'free': 0}
+    stats = {
+        'tracks_decrypted': tracks_decrypted,
+        'boxes_patched': patched,
+        'total_bytes': len(buf),
+    }
+    return bytes(buf), stats

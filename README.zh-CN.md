@@ -114,7 +114,7 @@ hiro run "<song-link>" --quality alac -o out.m4a
 默认按 `{artist} - {title}` 模板命名，元数据缺失时回退 `<adamId>.m4a`），并可通过 `--tracks` 选择 1-based 曲目子集。
 下载完成的 `.m4a` 文件会自动执行纯 Python MP4 标签写入（标题/艺人/专辑/曲目号/碟片号/发行日期/流派/作曲）、
 封面图片（JPEG/PNG）嵌入与 faststart 重封装（`moov` 前置至 `mdat` 之前）。`--quality` 仅接受枚举值
-`alac`、`hi-res`、`atmos`、`ac3`、`aac`、`auto`（非法档位在联网前即清晰报错；MV 视频流合流暂不支持）。
+`alac`、`hi-res`、`atmos`、`ac3`、`aac`、`auto`（非法档位在联网前即清晰报错）。对 `music-video` 链接与 Classic 非分片资产（`sinf2` + `.m4v`/`.m4p`），Hiro 自动调用内置纯 Python Classic `sinf2` VM 推导视频/音频/字幕密钥、校验分段 MD5、完成非分片多轨解密（视频偏移 16 / 步长 512 / 块 32 连续 CBC，音频/字幕整样本 CBC）与盒修补（`drms`→`mp4a`、`drmi`→`avc1`、`sinf`→`free`），支持 `--video-quality best|1080p|720p|480p|sd`（别名 `hdmv`/`sdmv`）选择清晰度。
 TTML 歌词默认通过 `apiToken` → `createMusicToken` 令牌链自动获取并缓存 `Media-User-Token` 至 `session.json`（`--lyrics` 默认开启，可用 `--no-lyrics` 关闭；`hiro session show` 仅输出脱敏状态），写入 `©lyr`；无歌词曲目标注 `unavailable` 跳过，令牌不可用时自动跳过不阻塞主流程。批量中单曲失败不会中断整批，
 最终输出包含 `succeeded` / `failed` 清单的 JSON 汇总，并在存在失败项时返回非零退出码。
 
@@ -171,6 +171,7 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 | `hiro link <url>` | 解析媒体链接中的资源标识。 |
 | `hiro spc` | 构建 SPC v2 请求消息与会话材料（`--cert`、`--key-uri`、`--adam-id`、`-o/--out`）。 |
 | `hiro ckc` | 使用已保存的 SPC 材料解包 CKC 载荷（`--ckc`、`--materials`）。 |
+| `hiro classic <subcmd>` | 离线 Classic `sinf2` VM 密钥推导（`derive --sinf2 <file> --track audio\|video\|subtitle`）与非分片 `.m4p`/`.m4v`/`.mp4` 多轨解密（`decrypt <in> -o <out>`，支持 `--keys-json`、`--<track>-sinf2` 或 `--<track>-key/--<track>-iv`）。 |
 
 联网命令（`run`、`login`、`session check`、`doctor --net`、`device new`、`device import`、`device slots`、`device unbind`）
 均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项；

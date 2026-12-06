@@ -20,6 +20,7 @@ from .media import (
     FASTSTART_HEAD_TYPES,
     TrackMetadata,
     _patch_moov_chunk_offsets,
+    decrypt_classic_mp4,
     decrypt_fragment,
     find_path,
     is_faststart_boxes,
@@ -577,6 +578,232 @@ def download_and_decrypt_segments(
         metadata=metadata,
         faststart=faststart,
     )
+
+
+CLASSIC_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _download_classic_bytes(
+    http,
+    url: str,
+    headers: dict | None,
+    *,
+    expected_size: int | None = None,
+    retries: int = DEFAULT_SEGMENT_RETRIES,
+    backoff_base: float = DEFAULT_SEGMENT_BACKOFF,
+    sleep_fn=time.sleep,
+) -> bytes:
+    if expected_size is not None and expected_size > CLASSIC_DOWNLOAD_CHUNK_BYTES:
+        first = _fetch_range_with_retry(
+            http,
+            url,
+            headers,
+            byte_range=(0, CLASSIC_DOWNLOAD_CHUNK_BYTES),
+            label='classic chunk 1',
+            retries=retries,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
+        )
+        if len(first) >= expected_size:
+            return first
+        buf = bytearray(first)
+        offset = len(buf)
+        chunk_idx = 2
+        last_log_t = time.monotonic()
+        while offset < expected_size:
+            length = min(CLASSIC_DOWNLOAD_CHUNK_BYTES, expected_size - offset)
+            chunk = _fetch_range_with_retry(
+                http,
+                url,
+                headers,
+                byte_range=(offset, length),
+                label=f'classic chunk {chunk_idx}',
+                retries=retries,
+                backoff_base=backoff_base,
+                sleep_fn=sleep_fn,
+            )
+            if not chunk:
+                break
+            buf.extend(chunk)
+            offset += len(chunk)
+            chunk_idx += 1
+            now = time.monotonic()
+            if now - last_log_t >= 2.0 or offset >= expected_size:
+                pct = min(100, int(offset * 100 / expected_size))
+                _log.info('classic download: %s / %s (%d%%)', format_bytes(offset), format_bytes(expected_size), pct)
+                last_log_t = now
+        return bytes(buf)
+
+    return _fetch_range_with_retry(
+        http,
+        url,
+        headers,
+        byte_range=None,
+        label='classic asset',
+        retries=retries,
+        backoff_base=backoff_base,
+        sleep_fn=sleep_fn,
+    )
+
+
+def download_and_decrypt_classic(
+    http,
+    asset,
+    keys_by_track: dict,
+    out_path,
+    *,
+    headers: dict | None = None,
+    overwrite: bool = False,
+    keep_part_on_error: bool = False,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = True,
+    verify_chunks: bool = True,
+    patch_boxes: bool = True,
+    retries: int = DEFAULT_SEGMENT_RETRIES,
+    backoff_base: float = DEFAULT_SEGMENT_BACKOFF,
+    sleep_fn=time.sleep,
+) -> tuple[Path, dict]:
+    """Download, verify, decrypt, and atomically commit a non-fragmented Classic MP4/M4V/M4P asset."""
+    from .classic import verify_classic_chunks
+
+    target = Path(out_path)
+    _check_output_target(target, overwrite=overwrite)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = part_path_for(target)
+    try:
+        raw = _download_classic_bytes(
+            http,
+            asset.url,
+            headers,
+            expected_size=getattr(asset, 'file_size', None),
+            retries=retries,
+            backoff_base=backoff_base,
+            sleep_fn=sleep_fn,
+        )
+        chunk_report = None
+        if verify_chunks:
+            chunk_report = verify_classic_chunks(
+                raw,
+                getattr(asset, 'chunks', None),
+                expected_md5=getattr(asset, 'md5', '') or '',
+                expected_size=getattr(asset, 'file_size', None),
+            )
+            if not chunk_report['ok']:
+                raise MediaError(
+                    'classic asset integrity check failed: ' + '; '.join(chunk_report['errors']),
+                    errors=chunk_report['errors'],
+                )
+        plaintext, dec_stats = decrypt_classic_mp4(raw, keys_by_track, patch_boxes=patch_boxes)
+        part.write_bytes(plaintext)
+        apply_meta = metadata is not None and not metadata.is_empty()
+        if apply_meta or faststart:
+            finalize_m4a_file(
+                part,
+                metadata=metadata if apply_meta else None,
+                faststart=faststart,
+            )
+        _commit_part(part, target, overwrite=overwrite)
+    except BaseException:
+        if not keep_part_on_error:
+            _cleanup_part(part)
+        raise
+    info = {
+        'tracks_decrypted': dec_stats['tracks_decrypted'],
+        'boxes_patched': dec_stats['boxes_patched'],
+        'total_bytes': target.stat().st_size,
+        'chunk_verification': chunk_report,
+        'faststart': bool(faststart),
+        'metadata_applied': bool(apply_meta),
+    }
+    return target, info
+
+
+def build_classic_mp4(
+    *,
+    audio_samples: list[bytes] | None = None,
+    audio_key: bytes | None = None,
+    audio_iv: bytes | None = None,
+    video_samples: list[bytes] | None = None,
+    video_key: bytes | None = None,
+    video_iv: bytes | None = None,
+    subtitle_samples: list[bytes] | None = None,
+    subtitle_key: bytes | None = None,
+    subtitle_iv: bytes | None = None,
+    use_co64: bool = False,
+) -> bytes:
+    """Build a synthetic encrypted non-fragmented Classic MP4/M4V container for offline tests."""
+    from .media import CLASSIC_VIDEO_CHUNK, CLASSIC_VIDEO_OFFSET, CLASSIC_VIDEO_STRIDE
+
+    def _enc_full(sample: bytes, k: bytes, iv: bytes) -> bytes:
+        nblk = (len(sample) // BLOCK) * BLOCK
+        return (cbc_encrypt(k, iv, sample[:nblk]) if nblk else b'') + sample[nblk:]
+
+    def _enc_video(sample: bytes, k: bytes, iv: bytes) -> bytes:
+        buf = bytearray(sample)
+        chunks: list[tuple[int, int]] = []
+        pos = CLASSIC_VIDEO_OFFSET
+        while pos < len(buf):
+            nblk = (min(CLASSIC_VIDEO_CHUNK, len(buf) - pos) // BLOCK) * BLOCK
+            if nblk > 0:
+                chunks.append((pos, nblk))
+            pos += CLASSIC_VIDEO_STRIDE
+        if chunks:
+            cat = b''.join(bytes(buf[p : p + n]) for p, n in chunks)
+            ct = cbc_encrypt(k, iv, cat)
+            cur = 0
+            for p, n in chunks:
+                buf[p : p + n] = ct[cur : cur + n]
+                cur += n
+        return bytes(buf)
+
+    tracks_spec: list[tuple[bytes, str, list[bytes]]] = []
+    if video_samples is not None and video_key is not None and video_iv is not None:
+        tracks_spec.append((b'vide', 'drmi', [_enc_video(s, video_key, video_iv) for s in video_samples]))
+    if audio_samples is not None and audio_key is not None and audio_iv is not None:
+        tracks_spec.append((b'soun', 'drms', [_enc_full(s, audio_key, audio_iv) for s in audio_samples]))
+    if subtitle_samples is not None and subtitle_key is not None and subtitle_iv is not None:
+        tracks_spec.append((b'clcp', 'c608', [_enc_full(s, subtitle_key, subtitle_iv) for s in subtitle_samples]))
+    if not tracks_spec:
+        raise ValueError('build_classic_mp4 requires at least one track')
+
+    ftyp = build_box('ftyp', b'M4V ' + (0).to_bytes(4, 'big') + b'M4V mp42isom')
+
+    def _build_moov(chunk_offsets: list[int]) -> bytes:
+        traks = bytearray()
+        for idx, (handler, entry_4cc, enc_samples) in enumerate(tracks_spec):
+            hdlr_payload = (0).to_bytes(4, 'big') + (0).to_bytes(4, 'big') + handler + bytes(12)
+            hdlr = build_box('hdlr', hdlr_payload)
+            sinf = build_box('sinf', build_box('frma', (b'avc1' if entry_4cc == 'drmi' else b'mp4a')))
+            sample_entry = build_box(entry_4cc, bytes(8) + sinf)
+            stsd = build_box('stsd', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + sample_entry)
+            stsz_payload = (0).to_bytes(4, 'big') + (0).to_bytes(4, 'big') + len(enc_samples).to_bytes(4, 'big')
+            for s in enc_samples:
+                stsz_payload += len(s).to_bytes(4, 'big')
+            stsz = build_box('stsz', stsz_payload)
+            stsc_payload = (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + len(enc_samples).to_bytes(4, 'big') + (1).to_bytes(4, 'big')
+            stsc = build_box('stsc', stsc_payload)
+            if use_co64:
+                co_box = build_box('co64', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + chunk_offsets[idx].to_bytes(8, 'big'))
+            else:
+                co_box = build_box('stco', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + chunk_offsets[idx].to_bytes(4, 'big'))
+            stbl = build_box('stbl', stsd + stsz + stsc + co_box)
+            minf = build_box('minf', stbl)
+            mdia = build_box('mdia', hdlr + minf)
+            traks += build_box('trak', mdia)
+        return build_box('moov', bytes(traks))
+
+    dummy_moov = _build_moov([0] * len(tracks_spec))
+    mdat_data_start = len(ftyp) + len(dummy_moov) + 8
+    offsets: list[int] = []
+    mdat_payload = bytearray()
+    for _h, _e, enc_samples in tracks_spec:
+        offsets.append(mdat_data_start + len(mdat_payload))
+        for s in enc_samples:
+            mdat_payload += s
+    moov = _build_moov(offsets)
+    assert len(moov) == len(dummy_moov)
+    mdat = build_box('mdat', bytes(mdat_payload))
+    return ftyp + moov + mdat
 
 
 def build_box(box_type: str, payload: bytes) -> bytes:

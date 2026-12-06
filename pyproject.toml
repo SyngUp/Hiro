@@ -46,6 +46,9 @@ Issues = "https://github.com/SyngUp/Hiro/issues"
 where = ["."]
 include = ["hiro*"]
 
+[tool.setuptools.package-data]
+hiro = ["data/*.xz"]
+
 [tool.mypy]
 python_version = "3.10"
 files = ["hiro"]

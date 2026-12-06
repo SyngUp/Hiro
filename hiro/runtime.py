@@ -32,6 +32,7 @@ from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media import TrackMetadata
 from .media_pipeline import (
     DEFAULT_CONCURRENCY,
+    download_and_decrypt_classic,
     download_and_decrypt_segments,
     segment_progress_context,
     validate_concurrency,
@@ -42,6 +43,8 @@ from .live import (
     is_api_token_fresh,
     DEFAULT_ARTWORK_SIZE,
     FPS_CERT_URL,
+    dispatch_classic_assets,
+    dispatch_hls_playlist_url,
     download_and_decrypt,
     extract_dispatch_metadata,
     extract_dispatch_verification_meta,
@@ -92,6 +95,7 @@ from .urls import (
     select_tracks,
     validate_name_template,
     validate_quality,
+    validate_video_quality,
 )
 
 
@@ -1071,6 +1075,127 @@ class Runtime:
         _log.info('lyrics: acquired Media-User-Token via apiToken -> createAmpToken')
         return tokens.api_token, tokens.media_user_token, None
 
+    def _execute_classic_track(
+        self,
+        ctx: dict,
+        *,
+        link: StoreLink,
+        adam_id: str,
+        doc: dict,
+        classic_assets: list,
+        quality: str,
+        video_quality: str,
+        target: Path,
+        cdn_headers: dict,
+        overwrite: bool = False,
+        track_meta: CatalogTrack | None = None,
+        embed_metadata: bool = True,
+        embed_artwork: bool = True,
+        artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        fetch_lyrics: bool = True,
+        faststart: bool = True,
+        concurrency: int = DEFAULT_CONCURRENCY,
+    ) -> dict:
+        from .classic import derive_asset_keys, describe_classic_asset, select_classic_asset
+        traced_http = ctx['traced_http']
+        prefer_video = link.kind in ('music-video', 'music-videos') or any(a.is_video for a in classic_assets)
+        asset = select_classic_asset(classic_assets, video_quality=video_quality, prefer_video=prefer_video)
+        asset_desc = describe_classic_asset(asset)
+        track_title = _extract_track_title(doc) or str(asset.metadata.get('itemName') or '')
+        _log.info(
+            'dispatch: id=%s%s (classic %s, %s, tracks=%s)',
+            adam_id,
+            f' track={track_title!r}' if track_title else '',
+            asset.flavor or 'classic',
+            format_bytes(asset.file_size) if asset.file_size else '-',
+            ','.join(asset_desc['tracks']) or '-',
+        )
+        keys_by_track = derive_asset_keys(asset.sinfs, is_video=asset.is_video, include_subtitles=True)
+        _log.info(
+            'classic: derived %d track key(s) (%s)',
+            len(keys_by_track),
+            ', '.join(sorted(keys_by_track.keys())),
+        )
+        dispatch_meta = extract_dispatch_metadata(doc, adam_id)
+        if dispatch_meta is None and asset.metadata:
+            meta = asset.metadata
+            dur = meta.get('duration')
+            sr = meta.get('sampleRate')
+            rel = str(meta.get('releaseDate') or '')
+            dispatch_meta = CatalogTrack(
+                adam_id=str(meta.get('itemId') or adam_id),
+                title=str(meta.get('itemName') or ''),
+                artist=str(meta.get('artistName') or ''),
+                album=str(meta.get('playlistName') or ''),
+                album_artist=str(meta.get('artistName') or ''),
+                genre=str(meta.get('genre') or ''),
+                release_date=rel,
+                year=rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else '',
+                duration_ms=int(dur) if isinstance(dur, int) and dur > 0 else None,
+                sample_rate=int(sr) if isinstance(sr, int) and sr > 0 else None,
+                artwork_url=asset.artwork_url,
+                kind=asset.kind or link.kind,
+            )
+        resolved_track = track_meta
+        if resolved_track is None and (embed_metadata or embed_artwork):
+            resolved_track = self._resolve_song_meta(ctx, link, adam_id)
+        merged_track = _merge_catalog_tracks(resolved_track, dispatch_meta)
+        media_meta, meta_info = self._prepare_media_metadata(
+            ctx,
+            merged_track,
+            link=link,
+            adam_id=adam_id,
+            embed_metadata=embed_metadata,
+            embed_artwork=embed_artwork,
+            artwork_size=artwork_size,
+            fetch_lyrics=fetch_lyrics and not asset.is_video,
+        )
+        path, classic_info = download_and_decrypt_classic(
+            traced_http,
+            asset,
+            keys_by_track,
+            target,
+            headers=cdn_headers,
+            overwrite=overwrite,
+            metadata=media_meta,
+            faststart=faststart,
+        )
+        out_bytes = path.stat().st_size
+        _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
+        return {
+            'source': ctx['normalized_source'],
+            'protocol': 'classic',
+            'link': link.to_dict(),
+            'quality': quality,
+            'video_quality': video_quality,
+            'variant': asset.flavor or 'classic',
+            'key_uri': 'classic:sinf2',
+            'key_uris': [f'classic:sinf2:{name}' for name in sorted(keys_by_track.keys())],
+            'classic': {
+                'asset': asset_desc,
+                'tracks_decrypted': classic_info['tracks_decrypted'],
+                'boxes_patched': classic_info['boxes_patched'],
+                'chunk_verification': classic_info['chunk_verification'],
+            },
+            'output': str(path),
+            'bytes': out_bytes,
+            'metadata_applied': bool(meta_info['metadata_applied'] or classic_info['metadata_applied']),
+            'artwork_embedded': meta_info['artwork_embedded'],
+            'lyrics_status': meta_info['lyrics_status'],
+            'faststart': bool(classic_info['faststart']),
+            'concurrency': concurrency,
+            'relogged_in': bool(ctx.get('relogged_in', False)),
+            'precheck': ctx.get('precheck'),
+            'verification': {
+                'ok': bool(classic_info['chunk_verification']['ok']) if classic_info['chunk_verification'] else True,
+                'warnings': list((classic_info['chunk_verification'] or {}).get('warnings', ())),
+                'actual': {'bytes': out_bytes, 'tracks_decrypted': classic_info['tracks_decrypted']},
+            },
+            'control_requests': ctx['control_requests'],
+            'media_request_count': ctx['stats']['media_request_count'],
+            'fps_cert': ctx.get('fps_cert_info'),
+        }
+
     def _execute_single_track(
         self,
         ctx: dict,
@@ -1089,12 +1214,12 @@ class Runtime:
         fetch_lyrics: bool = True,
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
+        video_quality: str = 'best',
     ) -> dict:
         normalized_source = ctx['normalized_source']
         store_profile = ctx['store_profile']
         traced_http = ctx['traced_http']
         client = ctx['client']
-        certificate, cert_info = self._ensure_run_certificate(ctx)
         target.parent.mkdir(parents=True, exist_ok=True)
 
         while True:
@@ -1114,6 +1239,29 @@ class Runtime:
                         if self._handle_session_expired(ctx, failure_info, source_error=exc):
                             continue
                     raise
+                hls_url = dispatch_hls_playlist_url(doc)
+                classic_assets = dispatch_classic_assets(doc)
+                if classic_assets and (link.kind in ('music-video', 'music-videos') or not hls_url):
+                    return self._execute_classic_track(
+                        ctx,
+                        link=link,
+                        adam_id=adam_id,
+                        doc=doc,
+                        classic_assets=classic_assets,
+                        quality=quality,
+                        video_quality=video_quality,
+                        target=target,
+                        cdn_headers=cdn_headers,
+                        overwrite=overwrite,
+                        track_meta=track_meta,
+                        embed_metadata=embed_metadata,
+                        embed_artwork=embed_artwork,
+                        artwork_size=artwork_size,
+                        fetch_lyrics=fetch_lyrics,
+                        faststart=faststart,
+                        concurrency=concurrency,
+                    )
+                certificate, cert_info = self._ensure_run_certificate(ctx)
                 try:
                     master_url = dispatch_playlist_url(doc)
                 except PlaylistError as error:
@@ -1252,6 +1400,7 @@ class Runtime:
                     'fps_cert': cert_info,
                 }
 
+            certificate, cert_info = self._ensure_run_certificate(ctx)
             try:
                 developer_token = ctx.get('developer_token') or request_developer_token(
                     client, session, _LoggingHttpProxy(self.http),
@@ -1377,8 +1526,10 @@ class Runtime:
             two_factor=None, verification=None,
             use_pet: bool | None = None, login_platform: str | None = None,
             skip_precheck: bool = False,
-            lease: bool = False) -> dict:
+            lease: bool = False,
+            video_quality: str = 'best') -> dict:
         quality = validate_quality(quality)
+        video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
             validate_name_template(name_template)
@@ -1462,6 +1613,7 @@ class Runtime:
                             artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
                             faststart=faststart,
                             concurrency=concurrency,
+                            video_quality=video_quality,
                         )
                         succeeded.append({
                             'index': pos,
@@ -1556,6 +1708,7 @@ class Runtime:
                 artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
                 faststart=faststart,
                 concurrency=concurrency,
+                video_quality=video_quality,
             )
         finally:
             lease_summary = self._stop_lease(ctx)
@@ -1579,8 +1732,10 @@ class Runtime:
                   two_factor=None, verification=None,
                   use_pet: bool | None = None, login_platform: str | None = None,
                   skip_precheck: bool = False,
-                  lease: bool = False) -> dict:
+                  lease: bool = False,
+                  video_quality: str = 'best') -> dict:
         quality = validate_quality(quality)
+        video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
             validate_name_template(name_template)
@@ -1705,6 +1860,7 @@ class Runtime:
                         artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
                         faststart=faststart,
                         concurrency=concurrency,
+                        video_quality=video_quality,
                     )
                     succeeded.append({
                         'index': pos,
