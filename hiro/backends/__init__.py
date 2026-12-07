@@ -1,20 +1,17 @@
-"""Auth backends: the only place that may reach into the native client port."""
+"""Auth backend registry (single pure-Python ``port`` backend)."""
 
 from __future__ import annotations
 
 from . import port
 from ..auth_types import AuthBackend
 
-KNOWN_BACKENDS = ('port', 'native')
+KNOWN_BACKENDS = ('port',)
 
 
-def get_backend(name: str, **options) -> AuthBackend:
-    """Instantiate an authentication backend by name (``port`` or ``native``)."""
+def get_backend(name: str = 'port', **options) -> AuthBackend:
+    """Instantiate the registered authentication backend (``port``)."""
     if name == 'port':
         return port.PortBackend(**options)
-    if name == 'native':
-        from . import native  # imported lazily: the module may be absent
-        return native.NativeBackend(**options)
     raise ValueError('unknown auth backend: ' + name)
 
 

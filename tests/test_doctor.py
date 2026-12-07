@@ -50,14 +50,16 @@ class DoctorTruthTests(unittest.TestCase):
             {'available': True, 'missing': [], 'online_verified': False},
         )
 
-    def test_playback_sources_unified_with_legacy_alias(self) -> None:
+    def test_playback_sources_canonical_without_legacy_alias(self) -> None:
+        from hiro.errors import ConfigError
         self.assertEqual(doctor.SUBPLAYBACK.name, 'subplayback')
         self.assertIn('subplayback', doctor.PLAYBACK_SOURCES)
         self.assertIn('enhanced-hls', doctor.PLAYBACK_SOURCES)
-        self.assertEqual(doctor.PLAYBACK_SOURCE_ALIASES.get('subplayback-dispatch'), 'subplayback')
+        self.assertFalse(hasattr(doctor, 'PLAYBACK_SOURCE_ALIASES'))
 
         self.assertEqual(runtime._normalize_run_source('subplayback'), 'subplayback')
-        self.assertEqual(runtime._normalize_run_source('subplayback-dispatch'), 'subplayback')
+        with self.assertRaises(ConfigError):
+            runtime._normalize_run_source('subplayback-dispatch')
 
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
@@ -67,9 +69,8 @@ class DoctorTruthTests(unittest.TestCase):
         sources = json.loads(buf.getvalue())['playback_sources']
         self.assertTrue(sources['subplayback']['available'])
         self.assertEqual(sources['subplayback']['missing'], [])
-        self.assertIn('subplayback-dispatch', sources['subplayback']['aliases'])
-        self.assertTrue(sources['subplayback-dispatch']['available'])
-        self.assertEqual(sources['subplayback-dispatch']['alias_for'], 'subplayback')
+        self.assertNotIn('aliases', sources['subplayback'])
+        self.assertNotIn('subplayback-dispatch', sources)
 
     def test_key_sources_dynamic_kotone_and_real_classic_fpc_gaps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

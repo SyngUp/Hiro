@@ -82,9 +82,9 @@ class SbsyncGenerationTests(unittest.TestCase):
         by_name = {item['name']: item['val'] for item in tlvs}
         self.assertEqual(by_name['sync_type'], struct.pack('>I', sync_type))
         self.assertEqual(by_name['dsid'], struct.pack('>Q', dsid))
-        self.assertEqual(by_name['const_42'], sbsync.DEFAULT_TLV2_CONST42)
-        self.assertEqual(by_name['const_0'], sbsync.DEFAULT_TLV3_CONST0)
-        self.assertEqual(by_name['version_0149'], sbsync.DEFAULT_TLV4_VERSION)
+        self.assertEqual(by_name['const_42'], sbsync.TLV2_CONST42)
+        self.assertEqual(by_name['const_0'], sbsync.TLV3_CONST0)
+        self.assertEqual(by_name['version_0149'], sbsync.TLV4_VERSION)
         self.assertEqual(by_name['unix_ts'], struct.pack('>Q', timestamp))
         self.assertEqual(by_name['in_payload_60'], in60)
         self.assertEqual(by_name['nonce_4b'], nonce4)
@@ -214,16 +214,19 @@ class SubplaybackProductizeTests(unittest.TestCase):
     def test_chain_subplayback_source_available(self) -> None:
         self.assertTrue(doctor.SUBPLAYBACK.available)
         self.assertEqual(doctor.SUBPLAYBACK.missing, ())
-        self.assertEqual(doctor.PLAYBACK_SOURCE_ALIASES['subplayback-dispatch'], 'subplayback')
-        self.assertEqual(runtime._normalize_run_source('subplayback-dispatch'), 'subplayback')
+        self.assertEqual(runtime._normalize_run_source('subplayback'), 'subplayback')
+        from hiro.errors import ConfigError
+        with self.assertRaises(ConfigError):
+            runtime._normalize_run_source('subplayback-dispatch')
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = cli.main(['doctor'])
         self.assertEqual(code, 0)
         matrix = json.loads(buf.getvalue())
-        self.assertTrue(matrix['playback_sources']['subplayback-dispatch']['available'])
-        self.assertEqual(matrix['playback_sources']['subplayback-dispatch']['missing'], [])
+        self.assertTrue(matrix['playback_sources']['subplayback']['available'])
+        self.assertEqual(matrix['playback_sources']['subplayback']['missing'], [])
+        self.assertNotIn('subplayback-dispatch', matrix['playback_sources'])
 
     def test_load_store_session_accepts_flat_live_session_format(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

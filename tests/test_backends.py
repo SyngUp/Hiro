@@ -35,13 +35,13 @@ class BackendRegistryTests(unittest.TestCase):
         report = available_backends()
         self.assertIn('port', report)
         self.assertTrue(report['port'][0])
-        self.assertIn('native', report)
-        self.assertIsInstance(report['native'][1], tuple)
+        self.assertEqual(list(report.keys()), ['port'])
+        self.assertNotIn('native', report)
 
-    def test_unknown_backend_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            get_backend('nope')
-
+    def test_unknown_or_removed_backend_raises(self) -> None:
+        for name in ('native', 'nope'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                get_backend(name)
 
 class IsolationBoundaryTests(unittest.TestCase):
     def test_only_the_port_backend_imports_auth(self) -> None:

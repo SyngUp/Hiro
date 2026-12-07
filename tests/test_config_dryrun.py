@@ -306,9 +306,9 @@ class ConfigLoaderTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(bad_toml)
 
-    def test_extract_config_flag_ignores_spc_hex_config(self) -> None:
-        self.assertIsNone(extract_config_flag(["spc", "--cert", "c.der", "--key-uri", "skd://1", "--adam-id", "1", "--config", "deadbeef", "-o", "out.spc"]))
-        self.assertEqual(extract_config_flag(["--config", "my.toml", "spc", "--config", "deadbeef"]), "my.toml")
+    def test_extract_config_flag_stops_after_double_dash(self) -> None:
+        self.assertIsNone(extract_config_flag(["run", "--", "--config", "ignored.toml"]))
+        self.assertEqual(extract_config_flag(["--config", "my.toml", "run", "--", "--config", "other.toml"]), "my.toml")
         self.assertEqual(extract_config_flag(["run", "--config=sub.toml", "https://example.com/song/1"]), "sub.toml")
 
     def test_cli_precedence_explicit_args_override_hiro_toml(self) -> None:

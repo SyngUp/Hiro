@@ -7,31 +7,7 @@ import struct
 import time
 from typing import Optional
 
-try:
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-    def _aes_ecb_encrypt(key: bytes, data: bytes) -> bytes:
-        enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
-        return enc.update(data) + enc.finalize()
-
-    def _aes_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-        enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
-        return enc.update(data) + enc.finalize()
-
-    def _aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-        dec = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-        return dec.update(data) + dec.finalize()
-except ImportError:
-    from Crypto.Cipher import AES  # type: ignore
-
-    def _aes_ecb_encrypt(key: bytes, data: bytes) -> bytes:
-        return AES.new(key, AES.MODE_ECB).encrypt(data)
-
-    def _aes_cbc_encrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-        return AES.new(key, AES.MODE_CBC, iv).encrypt(data)
-
-    def _aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
-        return AES.new(key, AES.MODE_CBC, iv).decrypt(data)
+from .crypto import cbc_decrypt, cbc_encrypt, ecb_encrypt
 
 
 # === 协议与算法固定常量（来自 S4/S5 实证） ===
@@ -46,13 +22,6 @@ TLV12_CONST16 = bytes.fromhex('00000001000000000000000000000000')
 TLV13_CONST12 = bytes.fromhex('000000010000000005000002')
 FSI_EXPIRY_WINDOW_SECONDS = 30 * 86400
 PROV_BLOB_DEFAULT_LEN = 103
-
-# 向后兼容别名（协议固定常量）
-DEFAULT_TLV2_CONST42 = TLV2_CONST42
-DEFAULT_TLV3_CONST0 = TLV3_CONST0
-DEFAULT_TLV4_VERSION = TLV4_VERSION
-DEFAULT_TLV12 = TLV12_CONST16
-DEFAULT_TLV13 = TLV13_CONST12
 
 # 14 条 16B 对齐 TLV 定义（总计 672B = 42 * 16B）
 # 元组: (name, tag_8b, padded_len, default_val_len)
@@ -102,7 +71,7 @@ def derive_keys(
     msg42 = header_4b + machine_id18 + struct.pack('>Q', dsid) + context_12b
     h20 = hashlib.sha1(msg42).digest()
     mac_key = bytes(a ^ b for a, b in zip(h20, MAC_KEY_MASK_20B))
-    raw_k16 = _aes_ecb_encrypt(WB3_MASTER_KEY, h20[:16])
+    raw_k16 = ecb_encrypt(WB3_MASTER_KEY, h20[:16])
     return h20, mac_key, raw_k16
 
 
@@ -227,7 +196,7 @@ def generate_sbsync(
         tlv13=tlv13,
         tlv_pads=tlv_pads,
     )
-    ct672 = _aes_cbc_encrypt(raw_k16, INNER_IV_16B, plain672)
+    ct672 = cbc_encrypt(raw_k16, INNER_IV_16B, plain672)
     body688 = HEADER_4B + ctx + ct672
     mac20 = hmac.new(mac_key, body688, hashlib.sha1).digest()
     pkt = body688 + mac20
@@ -282,7 +251,7 @@ def decrypt_sbsync(
     h20, mac_key, raw_k16 = derive_keys(ctx, dsid=dsid, machine_id18=machine_id18, header_4b=hdr)
     exp_mac = hmac.new(mac_key, pkt_708b[:688], hashlib.sha1).digest()
     mac_ok = (exp_mac == mac20)
-    plain672 = _aes_cbc_decrypt(raw_k16, INNER_IV_16B, ct672)
+    plain672 = cbc_decrypt(raw_k16, INNER_IV_16B, ct672)
     if mac_ok:
         tlvs = parse_plaintext_672(plain672)
     else:

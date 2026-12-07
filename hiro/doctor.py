@@ -39,7 +39,6 @@ class PlaybackSource:
 ENHANCED_HLS = PlaybackSource(name='enhanced-hls', available=True)
 SUBPLAYBACK = PlaybackSource(name='subplayback', available=True)
 PLAYBACK_SOURCES = {source.name: source for source in (ENHANCED_HLS, SUBPLAYBACK)}
-PLAYBACK_SOURCE_ALIASES = {'subplayback-dispatch': 'subplayback'}
 
 def tls_report(host: str, timeout: float = 10.0) -> dict:
     """Perform a TLS handshake against *host* on port 443 and return verification status."""
@@ -383,19 +382,7 @@ def build_doctor_report(
 
     sources: dict[str, dict] = {}
     for name, source in PLAYBACK_SOURCES.items():
-        entry: dict = {'available': source.available, 'missing': list(source.missing)}
-        aliases = [alias for alias, target in PLAYBACK_SOURCE_ALIASES.items() if target == name]
-        if aliases:
-            entry['aliases'] = aliases
-        sources[name] = entry
-    for alias, target in PLAYBACK_SOURCE_ALIASES.items():
-        target_source = PLAYBACK_SOURCES.get(target)
-        if target_source is not None:
-            sources[alias] = {
-                'available': target_source.available,
-                'missing': list(target_source.missing),
-                'alias_for': target,
-            }
+        sources[name] = {'available': source.available, 'missing': list(source.missing)}
 
     backends: dict[str, dict[str, Any]] = {
         name: {'available': ok, 'missing': list(missing)}

@@ -115,5 +115,5 @@ class AuthBackend(Protocol):
     def store_login(self, *, state_dir: Path, out: Path,
                     account: AccountSession | None = None,
                     email: str = '', password: str = '',
-                    two_factor=None, mode: str = 'auto') -> StoreSessionInfo:
-        """Second leg. mode: auto | pet | password | configurator."""
+                    two_factor=None, mode: str = 'direct') -> StoreSessionInfo:
+        """Second leg. mode: direct | pet."""

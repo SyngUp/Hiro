@@ -16,7 +16,7 @@ from .urls import parse_track_selection, validate_name_template, validate_qualit
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
 _GLOBAL_SECTIONS = frozenset({"defaults", "global", "network"})
-_FLAT_COMMANDS = frozenset({"run", "login", "doctor", "identity", "link", "spc", "ckc"})
+_FLAT_COMMANDS = frozenset({"run", "login", "doctor"})
 _NESTED_COMMANDS: dict[str, frozenset[str]] = {
     "session": frozenset({"show", "check"}),
     "device": frozenset({"new", "import", "list", "show", "verify", "export", "remove", "slots", "unbind"}),
@@ -34,7 +34,6 @@ _STRING_KEYS = frozenset({
     "email",
     "password_file",
     "two_factor",
-    "sms_phone",
     "session_out",
     "pod",
     "bag_url",
@@ -50,7 +49,6 @@ _BOOL_KEYS = frozenset({
     "dry_run",
     "list_variants",
     "insecure",
-    "sms",
     "verbose",
     "quiet",
     "net",
@@ -102,7 +100,7 @@ def extract_config_flag(argv: Sequence[str] | None = None) -> str | None:
     idx = 0
     while idx < len(raw_args):
         token = raw_args[idx]
-        if token == "--" or token == "spc":
+        if token == "--":
             break
         if token == "--config":
             if idx + 1 >= len(raw_args):
@@ -224,18 +222,6 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["use_pet"] = _require_bool(value, key=raw_key, path=path)
             continue
 
-        if key == "no_pet":
-            if "use_pet" in seen_dest_sources:
-                raise ConfigError(
-                    f"conflicting config keys {seen_dest_sources['use_pet']!r} and {raw_key!r}",
-                    section=section,
-                    path=str(path),
-                )
-            seen_dest_sources["use_pet"] = raw_key
-            if _require_bool(value, key=raw_key, path=path):
-                parsed["use_pet"] = False
-            continue
-
         if key == "quality":
             raw_quality = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["quality"] = validate_quality(raw_quality)
@@ -254,8 +240,6 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
 
         if key == "source":
             raw_source = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
-            if raw_source == "subplayback-dispatch":
-                raw_source = "subplayback"
             if raw_source not in ("subplayback", "enhanced-hls"):
                 raise ConfigError(
                     "config key 'source' must be 'subplayback' or 'enhanced-hls'",
@@ -308,18 +292,6 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
                     path=str(path),
                 )
             parsed["retries"] = value
-            continue
-
-        if key == "backend":
-            raw_backend = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
-            if raw_backend not in ("port", "native"):
-                raise ConfigError(
-                    "config key 'backend' must be 'port' or 'native'",
-                    key=raw_key,
-                    value=value,
-                    path=str(path),
-                )
-            parsed["backend"] = raw_backend
             continue
 
         if key == "platform":

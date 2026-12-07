@@ -35,7 +35,6 @@ def _device_new(args) -> int:
         proxy=args.proxy,
         cafile=args.cacert,
         insecure=args.insecure,
-        backend=getattr(args, "backend", "port"),
     )
     profile = runtime.provision_device(args.username, start_url=args.start_url)
     payload = {
@@ -147,12 +146,6 @@ def register_device_commands(
     device_new.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     device_new.add_argument("--cacert", help="Custom CA certificate bundle path.")
     device_new.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
-    device_new.add_argument(
-        "--backend",
-        choices=("port", "native"),
-        default="port",
-        help="Auth backend to use (default: port).",
-    )
     device_new.set_defaults(func=_device_new)
 
     device_import = device_sub.add_parser(

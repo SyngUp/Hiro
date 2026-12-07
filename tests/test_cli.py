@@ -29,17 +29,12 @@ class CliStoreStateTests(unittest.TestCase):
         self.assertEqual(args_use.store_state, 'store_dir')
         self.assertIs(args_use.use_pet, True)
 
-        args_no = parser.parse_args([
-            'login', '--email', 'user@example.com', '--no-pet',
-        ])
-        self.assertIs(args_no.use_pet, False)
-
-    def test_login_parser_pet_flags_mutually_exclusive(self):
+    def test_login_parser_rejects_removed_no_pet_flag(self):
         parser = cli.build_parser()
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as ctx:
                 parser.parse_args([
-                    'login', '--email', 'user@example.com', '--use-pet', '--no-pet',
+                    'login', '--email', 'user@example.com', '--no-pet',
                 ])
         self.assertEqual(ctx.exception.code, 2)
 
@@ -108,17 +103,9 @@ class CliStoreStateTests(unittest.TestCase):
                     '--store-state', str(store_dir),
                     '--use-pet',
                 ])
-                code2 = cli.main([
-                    'login', '--email', 'user@example.com',
-                    '--password-file', str(pw_file),
-                    '--state', str(state_dir),
-                    '--no-pet',
-                ])
         self.assertEqual(code1, 0)
-        self.assertEqual(code2, 0)
         self.assertEqual(calls, [
             {'store_state': str(store_dir), 'use_pet': True},
-            {'store_state': str(state_dir), 'use_pet': False},
         ])
 
     def test_run_forwards_store_state_default_and_explicit(self):
@@ -193,8 +180,24 @@ class CliPackagingTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc_help.returncode, 0, msg=proc_help.stderr)
-        for cmd in ('run', 'login', 'device', 'session', 'doctor', 'identity', 'link', 'spc', 'ckc'):
+        for cmd in ('run', 'login', 'device', 'session', 'doctor'):
             self.assertIn(cmd, proc_help.stdout)
+        parser = cli.build_parser()
+        for removed in ('identity', 'link', 'spc', 'ckc'):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                parser.parse_args([removed])
+            self.assertEqual(ctx.exception.code, 2)
+        for argv in (
+            ['login', '--email', 'u@example.com', '--sms'],
+            ['login', '--email', 'u@example.com', '--sms-phone', '1'],
+            ['login', '--email', 'u@example.com', '--backend', 'native'],
+            ['run', 'https://example.com/song/1', '--sms'],
+            ['run', 'https://example.com/song/1', '--backend', 'native'],
+            ['device', 'new', '--backend', 'native'],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(argv)
+            self.assertEqual(ctx.exception.code, 2)
 
         proc_ver = subprocess.run(
             [sys.executable, '-m', 'hiro', '--version'],
@@ -226,7 +229,7 @@ class CliPackagingTests(unittest.TestCase):
         help_text = buf.getvalue()
         self.assertIn('默认', help_text)
         self.assertIn('可选：经 GSA PET 免 2FA 加速（需主设备档案）', help_text)
-        self.assertIn('兼容别名', help_text)
+        self.assertNotIn('--no-pet', help_text)
 
     def test_run_emits_single_line_fps_cert_notice_on_stderr_and_updates_help(self) -> None:
         for source, expected in (

@@ -26,12 +26,6 @@ from hiro.auth.adi_mac import decode_mac_device_key, generate_mac_otp, mac_hash
 from hiro.auth.adi_state import PROFILE_STORE
 from hiro.auth.adi_store import decode_store_device_key, decode_store_secondary
 from hiro.auth.file_key import derive_file_key_digest
-from hiro.auth.gsa_provisioning import (
-    PLATFORM_ANDROID,
-    PLATFORM_MAC,
-    PLATFORM_WINDOWS,
-    GrandSlamProvisioningSession,
-)
 from hiro.auth.profile import DeviceProfile
 from hiro.auth.provisioning import derive_end_payload_key
 from hiro.auth.provisioning_hardware import (
@@ -248,33 +242,6 @@ class AdiMathParityTests(unittest.TestCase):
             "AAAABAAAABDmt8jpSabAenwxGyG/rTLE",
         )
 
-    def test_grandslam_android_and_mac_e2e_parity(self) -> None:
-        and_sess = GrandSlamProvisioningSession(
-            REF_SPIM, ENT_SELECTOR, HW_HASH, ENT_BODY, ENT_NONCE, PROV_SECONDS, PLATFORM_ANDROID
-        )
-        self.assertEqual(and_sess.request(), REF_ANDROID_CPIM)
-        and_state = and_sess.finish(REF_ANDROID_PTM, TRUST_KEY)
-        and_prof = DeviceProfile(android_id="", guid="AABBCCDDEEFF", state=and_state, platform_name="android")
-        self.assertEqual(and_prof.device_key().hex(), "e32031b11bebd23803c08d45ae7a6087")
-        self.assertEqual(and_prof.otp_header(COUNTER * 30), "AAAABQAAABAYv0F1GhSq9JfawJpgxEbRAAAABA==")
-
-        mac_sess = GrandSlamProvisioningSession(
-            REF_SPIM, ENT_SELECTOR, HW_HASH, ENT_BODY, ENT_NONCE, PROV_SECONDS, PLATFORM_MAC
-        )
-        self.assertEqual(mac_sess.request(), REF_MAC_CPIM)
-        mac_state = mac_sess.finish(REF_MAC_PTM, TRUST_KEY)
-        mac_prof = DeviceProfile(android_id="", guid="AABBCCDDEEFF", state=mac_state, platform_name="mac")
-        self.assertEqual(mac_prof.device_key().hex(), "edd791a11e609a65610751c52f8c42f2")
-        self.assertEqual(mac_prof.otp_header(COUNTER * 30), "AAAABQAAABBfCw2qlYMJKnca0IW4GEHrAAAAAQ==")
-
-        win_sess = GrandSlamProvisioningSession(
-            REF_SPIM, ENT_SELECTOR, HW_HASH, ENT_BODY, ENT_NONCE, PROV_SECONDS, PLATFORM_WINDOWS
-        )
-        self.assertEqual(win_sess.request(), REF_WIN_CPIM)
-        win_state = win_sess.finish(REF_WIN_PTM, TRUST_KEY)
-        self.assertEqual(win_state.secondary, WIN_SEC_RAW)
-
-
     def test_store_profile_device_key_and_otp_matches_reference(self) -> None:
         """Store 置备产出的 StateBody 经 DeviceProfile.device_key()/otp_header() 与参考实现逐字节一致。"""
         session = StoreProvisioningSession(
@@ -323,17 +290,6 @@ class AdiKnownDivergenceTests(unittest.TestCase):
             StoreProvisioningSession(
                 bytes(tampered), ENT_SELECTOR, HW_HASH, ENT_BODY, ENT_NONCE, PROV_SECONDS
             )
-
-    @unittest.expectedFailure
-    def test_windows_gsa_208b_profile_otp_matches_reference(self) -> None:
-        """P2: profile.py:100-109,121-127 未实现 Windows 208B GSA 密钥解密与 OTP 生成。"""
-        win_sess = GrandSlamProvisioningSession(
-            REF_SPIM, ENT_SELECTOR, HW_HASH, ENT_BODY, ENT_NONCE, PROV_SECONDS, PLATFORM_WINDOWS
-        )
-        win_state = win_sess.finish(REF_WIN_PTM, TRUST_KEY)
-        win_prof = DeviceProfile(android_id="", guid="AABBCCDDEEFF", state=win_state, platform_name="windows")
-        self.assertEqual(win_prof.device_key().hex(), "f68038e276ce9c9d26982549c22ea0b7")
-        self.assertEqual(win_prof.otp_header(COUNTER * 30), "AAAABQAAABA1gYcYYelksbxHsKr1HAd1AAAAAg==")
 
 
 if __name__ == "__main__":

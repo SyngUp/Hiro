@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project aims
 to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Removed
+- Removed standalone research subcommands (`hiro identity`, `hiro link`, `hiro spc`, `hiro ckc`);
+  underlying `hiro.identity`, `hiro.spc`, and `hiro.ckc` modules remain available for the `run` pipeline and library callers.
+- Removed legacy CLI flags and config keys: `--no-pet` / `no_pet`, `--sms`, `--sms-phone`,
+  `--backend` / `backend`, `subplayback-dispatch` playback source alias, and `store_login` `mode='auto'|'password'` aliases.
+- Removed the external WSL `native` auth backend (`hiro.backends.native`, `hiro.backends.wsl`);
+  authentication now uses the single pure-Python `port` backend.
+- Removed deprecated compatibility and offline probe modules (`hiro.auth.amp_token`,
+  `hiro.auth.gsa_provisioning`, `hiro.auth.state_probe`) as well as the `pycryptodome` fallback
+  and `DEFAULT_TLV*` constant aliases in `hiro.sbsync`.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

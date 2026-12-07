@@ -2013,7 +2013,7 @@ def _resolve_batch_output_dir(out: str | None) -> Path:
 
 
 def _normalize_run_source(source: str) -> str:
-    if source in ('subplayback', 'subplayback-dispatch'):
+    if source == 'subplayback':
         return 'subplayback'
     if source == 'enhanced-hls':
         return 'enhanced-hls'

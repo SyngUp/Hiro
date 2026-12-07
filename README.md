@@ -18,8 +18,8 @@ decrypt audio streams in pure Python.
   (`hiro run`) from a single `hiro` entry point.
 - **Built-in diagnostics.** `hiro doctor` inspects local capability availability
   and can optionally probe endpoint connectivity (`--net`).
-- **Modular subcommands.** Standalone helpers (`identity`, `link`, `spc`, `ckc`)
-  support offline inspection and building blocks independently of the full pipeline.
+- **Offline Classic tooling.** `hiro classic` provides standalone `sinf2` VM key
+  derivation and non-fragmented `.m4p`/`.m4v`/`.mp4` multi-track decryption.
 
 ## Install
 
@@ -94,8 +94,8 @@ hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/sto
 hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
 ```
 
-`hiro login` defaults to direct Android native password login (`--no-pet` is kept as a
-compatibility alias), using the full 111-byte store `guid` and writing `session.json` directly.
+`hiro login` defaults to direct Android native password login, using the full 111-byte
+store `guid` and writing `session.json` directly.
 Registered store devices sign in with 0 2FA prompts; new devices prompt for a 6-digit code
 (`-22947`) and retry automatically with `attempt=2`. If `--password-file` or `--two-factor` is
 omitted, Hiro prompts interactively.
@@ -180,14 +180,10 @@ deterministically even on mid-batch errors.
 | Command | Purpose |
 |---|---|
 | `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), preview execution without downloading (`--dry-run`) or inspect available stream variants (`--list-variants`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), exchange & cache `Media-User-Token` (`--lyrics`/`--no-lyrics`) to embed TTML `©lyr`, write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
-| `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--no-pet` compatibility alias, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
+| `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
 | `hiro device <subcmd>` | Manage local device directories (`new`, `import`, `list`, `show`, `verify`, `export`, `remove`) and remote account device slots (`slots`, `unbind --remote`; supports `--email`/`--password-file` fresh auth, `--dry-run`, and `--yes` to resolve error `3058`). |
 | `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
 | `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN; supports `--timeout`, `--retries`). |
-| `hiro identity` | Derive device identifiers offline from `--username` or `--android-id`. |
-| `hiro link <url>` | Parse a media URL into resource identifiers. |
-| `hiro spc` | Build an SPC v2 message and matching session materials (`--cert`, `--key-uri`, `--adam-id`, `-o/--out`). |
-| `hiro ckc` | Unwrap a CKC payload using saved SPC materials (`--ckc`, `--materials`). |
 | `hiro classic <subcmd>` | Offline Classic `sinf2` VM key derivation (`derive --sinf2 <file> --track audio\|video\|subtitle`) and non-fragmented `.m4p`/`.m4v`/`.mp4` multi-track decryption (`decrypt <in> -o <out>` with `--keys-json`, `--<track>-sinf2`, or `--<track>-key/--<track>-iv`). |
 
 Common network flags supported by online commands (`run`, `login`, `session check`, `doctor --net`,
@@ -196,10 +192,10 @@ Common network flags supported by online commands (`run`, `login`, `session chec
 
 Global output and logging flags supported by all commands (progress logs are emitted to `stderr`,
 leaving `stdout` clean for results):
-- **Output policy (`--json`):** action commands (`run`, `login`, `spc`, `ckc`, `classic derive`/`decrypt`,
+- **Output policy (`--json`):** action commands (`run`, `login`, `classic derive`/`decrypt`,
   `device new`/`import`/`remove`/`unbind`) print a concise human-readable summary to `stdout` by default;
-  pass `--json` to print the full structured JSON payload. Inspection/query commands (`identity`, `link`,
-  `doctor`, `session show`/`check`, `device list`/`show`/`verify`/`export`/`slots`, `run --dry-run`,
+  pass `--json` to print the full structured JSON payload. Inspection/query commands (`doctor`,
+  `session show`/`check`, `device list`/`show`/`verify`/`export`/`slots`, `run --dry-run`,
   `run --list-variants`, `device unbind --dry-run`) print JSON by default.
 - **Logging (`-v`/`--verbose`, `-q`/`--quiet`):** default shows concise single-line stage progress (`INFO`);
   `-v`/`--verbose` enables `DEBUG` with sanitized per-request HTTP summaries; `-q`/`--quiet` suppresses
@@ -208,8 +204,7 @@ leaving `stdout` clean for results):
 ### Global configuration (`hiro.toml`)
 
 Hiro automatically reads `./hiro.toml` from the current working directory when present, or an
-explicit TOML file via `--config <path>` (supported globally and on subcommands other than `spc`,
-where `--config` remains the hex device config ID; pass `--config <file>` before `spc`).
+explicit TOML file via `--config <path>` (supported globally or on any subcommand).
 Explicit CLI options always take precedence over values in `hiro.toml`.
 
 ```toml

@@ -16,7 +16,7 @@ from hiro import spc as spc_mod
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.profile import DeviceProfile
 from hiro.identity import build_identity
-from hiro.auth.amp_token import (
+from hiro.live import (
     AMP_TOKEN_URL,
     BUNDLE_ID,
     BUNDLE_VERSION,

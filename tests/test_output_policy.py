@@ -151,66 +151,9 @@ class OutputPolicyTests(unittest.TestCase):
         self.assertNotIn("secret-adsid-99", text)
         self.assertNotIn("secret-pt-value", text)
 
-    def test_spc_ckc_classic_derive_and_decrypt_summaries_and_json(self) -> None:
-        from hiro import ckc as ckc_mod, spc as spc_mod
-
-        fake_materials = spc_mod.SpcMaterials(
-            spck=b"\x00" * 16,
-            data_iv=b"\x00" * 16,
-            anti_replay_seed=b"\x02" * 16,
-            r2=b"\x00" * 16,
-            dask=b"\x00" * 16,
-            sk=b"\x03" * 16,
-            hu=b"\x00" * 20,
-            r1=b"\x01" * 44,
-            r1_integrity=b"\x00" * 16,
-            asset_id="123",
-            media_playback_hex="00",
-        )
-        fake_artifact = spc_mod.SpcArtifact(data=b"SPC_BYTES", materials=fake_materials, summary={})
-        fake_ckc = ckc_mod.CkcKey(key=b"\xaa" * 16, iv=b"\xbb" * 16, r1=b"\x01" * 44, slabs=())
-
+    def test_classic_derive_and_decrypt_summaries_and_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cert = root / "cert.der"
-            cert.write_bytes(b"cert")
-            spc_out = root / "req.spc"
-            ckc_in = root / "resp.ckc"
-            ckc_in.write_bytes(b"ckc")
-
-            with patch.object(spc_mod, "build_spc", return_value=fake_artifact):
-                out_spc = io.StringIO()
-                with contextlib.redirect_stdout(out_spc):
-                    rc_spc = cli.main([
-                        "spc", "--cert", str(cert), "--key-uri", "skd://123",
-                        "--adam-id", "123", "-o", str(spc_out),
-                    ])
-                self.assertEqual(rc_spc, 0)
-                self.assertIn("spc:", out_spc.getvalue())
-                self.assertNotIn("{", out_spc.getvalue())
-
-                out_spc_j = io.StringIO()
-                with contextlib.redirect_stdout(out_spc_j):
-                    rc_spc_j = cli.main([
-                        "--json", "spc", "--cert", str(cert), "--key-uri", "skd://123",
-                        "--adam-id", "123", "-o", str(spc_out),
-                    ])
-                self.assertEqual(rc_spc_j, 0)
-                self.assertEqual(json.loads(out_spc_j.getvalue())["bytes"], 9)
-
-            with patch.object(ckc_mod, "parse_ckc", return_value=object()), patch.object(ckc_mod, "unwrap_ckc", return_value=fake_ckc):
-                out_ckc = io.StringIO()
-                with contextlib.redirect_stdout(out_ckc):
-                    rc_ckc = cli.main(["ckc", "--ckc", str(ckc_in), "--materials", str(spc_out.with_suffix(".materials.json"))])
-                self.assertEqual(rc_ckc, 0)
-                self.assertIn("ckc: key=" + "aa" * 16, out_ckc.getvalue())
-
-                out_ckc_q = io.StringIO()
-                with contextlib.redirect_stdout(out_ckc_q):
-                    rc_ckc_q = cli.main(["ckc", "--ckc", str(ckc_in), "--materials", str(spc_out.with_suffix(".materials.json")), "-q"])
-                self.assertEqual(rc_ckc_q, 0)
-                self.assertEqual(out_ckc_q.getvalue(), "")
-
             sinf2_file = root / "a.sinf2"
             sinf2_file.write_bytes(b"dummy")
             with patch("hiro.classic.derive_track_key_iv", return_value=(b"\x11" * 16, b"\x22" * 16, 4)):
@@ -305,17 +248,11 @@ class OutputPolicyTests(unittest.TestCase):
             self.assertNotIn("{", out_new.getvalue())
 
     def test_query_commands_keep_default_json(self) -> None:
-        out_id = io.StringIO()
-        with contextlib.redirect_stdout(out_id):
-            rc_id = cli.main(["identity", "--android-id", "0123456789abcdef"])
-        self.assertEqual(rc_id, 0)
-        self.assertEqual(json.loads(out_id.getvalue())["android_id"], "0123456789abcdef")
-
-        out_link = io.StringIO()
-        with contextlib.redirect_stdout(out_link):
-            rc_link = cli.main(["link", f"https://{STORE_HOST}/us/song/1234"])
-        self.assertEqual(rc_link, 0)
-        self.assertEqual(json.loads(out_link.getvalue())["id"], "1234")
+        out_doc = io.StringIO()
+        with contextlib.redirect_stdout(out_doc):
+            rc_doc = cli.main(["doctor"])
+        self.assertEqual(rc_doc, 0)
+        self.assertIn("backends", json.loads(out_doc.getvalue()))
 
     def test_summary_print_survives_strict_gbk_stdout(self) -> None:
         raw = io.BytesIO()

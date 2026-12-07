@@ -15,8 +15,8 @@
   账号登录（`hiro login`）与曲目获取解密（`hiro run`）。
 - **内置环境诊断。** `hiro doctor` 检查本地组件就绪状态，并支持通过 `--net`
   探测网络连通性。
-- **独立模块子命令。** 提供 `identity`、`link`、`spc`、`ckc` 等子命令，可脱离
-  完整在线链路单独构建或解析相关产物。
+- **离线 Classic 工具链。** `hiro classic` 支持独立的 `sinf2` VM 密钥推导与
+  非分片 `.m4p`/`.m4v`/`.mp4` 多轨解密。
 
 ## 安装
 
@@ -90,7 +90,7 @@ hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/sto
 hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
 ```
 
-`hiro login` 默认采用密码直连 Android native（`--no-pet` 保留为兼容别名），使用完整 111B
+`hiro login` 默认采用密码直连 Android native，使用完整 111B
 `guid` 直接签发 Android 域 `session.json`。已登记的商店设备可 0 次 2FA 直出会话；
 新设备收到 `-22947` 挑战后会自动提示输入 6 位验证码并以 `attempt=2` 完成验证。
 省略 `--password-file` 时通过终端安全提示输入密码；省略 `--two-factor` 时改为交互式输码。
@@ -163,14 +163,10 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 | 命令 | 用途 |
 |---|---|
 | `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、支持仅解析规划不下载（`--dry-run`）与列出可用流变体后退出（`--list-variants`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、自动交换并缓存 `Media-User-Token`（`--lyrics`/`--no-lyrics`）写入 TTML `©lyr`、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
-| `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--no-pet` 兼容别名、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
+| `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
 | `hiro device <subcmd>` | 管理本地设备目录（`new`、`import`、`list`、`show`、`verify`、`export`、`remove`）与账号远端设备槽位（`slots`、`unbind --remote`，支持 `--email`/`--password-file` 现场认证、`--dry-run` 预演与 `--yes` 确认，用于排查/解除 `3058`）。 |
 | `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
 | `hiro doctor` | 检查本地能力就绪状态；`--state <dir>` / `--cert <path>` 检查工作区就绪；`--net` 探测五个远端端点（bag、GSA lookup、AMP web、播放主机、证书 CDN；支持 `--timeout`、`--retries`）。 |
-| `hiro identity` | 根据 `--username` 或 `--android-id` 离线派生设备标识。 |
-| `hiro link <url>` | 解析媒体链接中的资源标识。 |
-| `hiro spc` | 构建 SPC v2 请求消息与会话材料（`--cert`、`--key-uri`、`--adam-id`、`-o/--out`）。 |
-| `hiro ckc` | 使用已保存的 SPC 材料解包 CKC 载荷（`--ckc`、`--materials`）。 |
 | `hiro classic <subcmd>` | 离线 Classic `sinf2` VM 密钥推导（`derive --sinf2 <file> --track audio\|video\|subtitle`）与非分片 `.m4p`/`.m4v`/`.mp4` 多轨解密（`decrypt <in> -o <out>`，支持 `--keys-json`、`--<track>-sinf2` 或 `--<track>-key/--<track>-iv`）。 |
 
 联网命令（`run`、`login`、`session check`、`doctor --net`、`device new`、`device import`、`device slots`、`device unbind`）
@@ -178,9 +174,9 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 `run`、`login`、`session check`、`doctor`、`device slots`、`device unbind` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
 
 所有命令均支持全局输出与日志选项（过程日志统一输出至 `stderr`，`stdout` 仅输出最终结果）：
-- **输出策略（`--json`）：** 操作型命令（`run`、`login`、`spc`、`ckc`、`classic derive`/`decrypt`、
+- **输出策略（`--json`）：** 操作型命令（`run`、`login`、`classic derive`/`decrypt`、
   `device new`/`import`/`remove`/`unbind`）默认向 `stdout` 输出简洁的人类可读摘要；传入 `--json` 时
-  输出完整结构化 JSON。查询型命令（`identity`、`link`、`doctor`、`session show`/`check`、
+  输出完整结构化 JSON。查询型命令（`doctor`、`session show`/`check`、
   `device list`/`show`/`verify`/`export`/`slots`、`run --dry-run`、`run --list-variants`、
   `device unbind --dry-run`）保持默认输出 JSON。
 - **日志级别（`-v`/`--verbose`、`-q`/`--quiet`）：** 默认输出简洁单行阶段进度（`INFO`）；
@@ -190,8 +186,7 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 ### 全局配置文件（`hiro.toml`）
 
 Hiro 会自动读取当前工作目录下的 `./hiro.toml`（若存在），也可通过 `--config <path>`
-显式指定 TOML 配置文件（支持全局或各子命令位置；`spc` 子命令自身的 `--config` 仍表示
-十六进制设备配置 ID，与 `spc` 联用时请将 `--config <file>` 写在 `spc` 之前）。
+显式指定 TOML 配置文件（支持全局或任意子命令位置）。
 命令行显式传入的参数始终优先于配置文件。
 
 ```toml

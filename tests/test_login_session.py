@@ -274,7 +274,7 @@ class PortBackendSessionOutputTests(unittest.TestCase):
                 out=out_session,
                 email="user@example.com",
                 password="secret-not-saved",
-                mode="password",
+                mode="direct",
             )
             self.assertEqual(info.dsid, "444555")
             self.assertEqual(calls[0], ("password", "user@example.com", "sap-android"))
@@ -294,8 +294,6 @@ class PortBackendSessionOutputTests(unittest.TestCase):
         for label, extra in (
             ("omitted", {}),
             ("direct", {"mode": "direct"}),
-            ("auto", {"mode": "auto"}),
-            ("password", {"mode": "password"}),
         ):
             with self.subTest(mode=label), tempfile.TemporaryDirectory() as tmp:
                 calls: list = []
@@ -346,13 +344,14 @@ class PortBackendSessionOutputTests(unittest.TestCase):
                     mode="pet",
                 )
             self.assertIn("PET", str(ctx_empty.exception))
-            with self.assertRaises(ConfigError):
-                backend.store_login(
-                    state_dir=st,
-                    out=st / "s3.json",
-                    email="user@example.com",
-                    mode="invalid-mode",
-                )
+            for bad_mode in ("auto", "password", "invalid-mode"):
+                with self.subTest(bad_mode=bad_mode), self.assertRaises(ConfigError):
+                    backend.store_login(
+                        state_dir=st,
+                        out=st / "s3.json",
+                        email="user@example.com",
+                        mode=bad_mode,
+                    )
             self.assertEqual(calls_err, [])
 
 class TwoFactorBranchTests(unittest.TestCase):
