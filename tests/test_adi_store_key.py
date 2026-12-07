@@ -9,7 +9,7 @@ from hiro.auth.adi_mac import decode_mac_device_key
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.adi_store import decode_store_device_key, decode_store_secondary
 from hiro.auth.profile import DeviceProfile
-from hiro.auth.state_import import import_store_profile
+from tests._fixtures_auth import import_store_profile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIXTURE_DIR = REPO_ROOT / 'dev' / 'tmp' / 'b1-state' / 'store'

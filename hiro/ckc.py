@@ -136,24 +136,3 @@ def unwrap_ckc(ckc: CkcMessage, *, r1: bytes, anti_replay_seed: bytes, sk: bytes
     content_iv = encrypted[0:16]
     content_key = ecb_decrypt(sk, encrypted[16:32])
     return CkcKey(key=content_key, iv=content_iv, r1=bytes(r1), slabs=slabs)
-
-
-def build_ckc_for_test(*, r1: bytes, anti_replay_seed: bytes, sk: bytes, content_key: bytes, content_iv: bytes, iv_seed: bytes = b'0123456789abcdef') -> bytes:
-    """Construct a synthetic binary CKC payload for offline unit tests."""
-    # Server-side construction used only by tests: mirrors the reference
-    # implementation so the client path can be checked without the network.
-    if len(content_key) != 16 or len(content_iv) != 16 or len(iv_seed) != 16:
-        raise CkcError('test CKC inputs must be 16 bytes each')
-    encrypted_ck = bytes(content_iv) + ecb_encrypt(sk, bytes(content_key))
-    payload = slab_bytes(TAG_R1, bytes(r1)) + slab_bytes(TAG_ENCRYPTED_CK, encrypted_ck)
-    wrap_key = ckc_wrap_key(r1, anti_replay_seed)
-    from .crypto import cbc_encrypt
-    ciphertext = cbc_encrypt(wrap_key, iv_seed, payload)
-    return be32(1) + be32(0) + iv_seed + be32(len(ciphertext)) + ciphertext
-
-
-def slab_bytes(tag: int, value: bytes) -> bytes:
-    """Encode a single 16-byte-padded CKC TLV slab for ``tag`` and ``value``."""
-    total = ((len(value) // 16) + 1) * 16
-    padding = b'\x00' * (total - len(value))
-    return tag.to_bytes(8, 'big') + be32(total) + be32(len(value)) + value + padding

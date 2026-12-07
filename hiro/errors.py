@@ -44,12 +44,6 @@ class NetError(HiroError):
     stage = 'net'
 
 
-class ClockError(HiroError):
-    """Raised when trusted server clock synchronization is required but unavailable."""
-
-    stage = 'clock'
-
-
 class SpcError(HiroError):
     """Raised when FairPlay SPC construction, validation, or parsing fails."""
 
@@ -78,13 +72,6 @@ class MediaError(HiroError):
     """Raised when MP4 container parsing, sample decryption, or muxing fails."""
 
     stage = 'media'
-
-
-class UnsupportedPath(HiroError):
-    """Raised when encountering an explicitly unsupported media or protocol variant."""
-
-    # A deliberately unimplemented branch. Never a silent fallback.
-    stage = 'unsupported'
 
 
 SERVICE_ERROR_HINTS: dict[str, tuple[str, str]] = {

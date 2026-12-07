@@ -90,10 +90,6 @@ class KeyInfo:
     iv: str = ''
     keyformat: str = ''
 
-    @property
-    def is_skd(self) -> bool:
-        """Return ``True`` when the key URI uses the ``skd://`` scheme."""
-        return self.uri.lower().startswith('skd://')
 
 
 @dataclass(frozen=True)
@@ -106,14 +102,6 @@ class MediaPlaylist:
     map_range: str = ''
     parts: tuple = ()
 
-    def key_for(self, index: int) -> KeyInfo | None:
-        """Return the ``KeyInfo`` active for segment ``index``, or ``None`` if clear."""
-        # A playlist may switch keys between segments, so the key is a per-segment
-        # property; the flat field only reports the last one seen.
-        if index < len(self.parts):
-            return self.parts[index].key
-        return self.key
-
 
 @dataclass(frozen=True)
 class MasterPlaylist:
@@ -121,13 +109,13 @@ class MasterPlaylist:
 
     variants: tuple = field(default_factory=tuple)
 
-    def by_quality(self, quality: str, *, alac_max: int = 192000, atmos_max: int = 16) -> Variant | None:
+    def by_quality(self, quality: str, *, alac_max: int = 192000) -> Variant | None:
         """Select the best matching ``Variant`` for ``quality`` within ceiling limits."""
         if quality not in QUALITIES:
             raise PlaylistError('unknown quality', quality=quality)
         if quality == 'auto':
             for candidate in ('hi-res', 'alac', 'atmos', 'ac3', 'aac'):
-                chosen = self.by_quality(candidate, alac_max=alac_max, atmos_max=atmos_max)
+                chosen = self.by_quality(candidate, alac_max=alac_max)
                 if chosen is not None:
                     return chosen
             return None
@@ -154,12 +142,9 @@ class MasterPlaylist:
         return max(candidates, key=lambda v: v.bandwidth)
 
 
-def is_master(text: str) -> bool:
-    """Return ``True`` if ``text`` appears to be an HLS master playlist."""
-    return '#EXT-X-STREAM-INF' in text
 
 
-def parse_master(text: str, base_url: str = '') -> MasterPlaylist:
+def parse_master(text: str) -> MasterPlaylist:
     """Parse an HLS master playlist into a ``MasterPlaylist`` of ``Variant`` entries."""
     variants = []
     pending = None

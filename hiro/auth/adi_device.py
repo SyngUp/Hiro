@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .adi_core import aes_block_decrypt
-from .backend import AES_SBOX, expand_aes128_key, recover_aes128_key
+from .backend import recover_aes128_key
 from .tables_gen import TABLES
 
 ANDROID_SECONDARY = bytes(TABLES['adi/data/android_profile_data.hpp:secondary_cipher'])

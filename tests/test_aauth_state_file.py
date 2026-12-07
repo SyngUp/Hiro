@@ -3,18 +3,20 @@ import unittest
 
 from hiro.auth.adi_state import StateBody
 from hiro.auth.file_key import derive_file_key_digest
+from tests._fixtures_auth import (
+    encode_bound_state_file,
+    encode_state_file_body,
+    native_state_binding,
+    serialize_state_body,
+)
 from hiro.auth.state_file import (
     compute_state_file_tag,
     decode_bound_state_file,
     decode_state_file_body,
     derive_state_file_body_key,
     derive_state_file_tag_key,
-    encode_bound_state_file,
-    encode_state_file_body,
-    native_state_binding,
     parse_state_body,
     parse_state_file,
-    serialize_state_body,
     state_file_profile_hash,
     state_parameters,
     verify_state_file_tag,

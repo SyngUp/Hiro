@@ -30,10 +30,10 @@ from hiro.auth.amp_token import (
     parse_jwt_exp,
 )
 from hiro.auth.store import CookieJar, StoreClient, StoreSession
-from hiro.ckc import build_ckc_for_test
+from tests._fixtures_ckc import build_ckc_for_test, with_fixed_spc
 from hiro.errors import FpsError
-from hiro.media import read_mp4_metadata
-from hiro.media_pipeline import build_init, build_segment
+from tests._fixtures_mp4 import read_mp4_metadata
+from tests._fixtures_mp4 import build_init, build_segment
 from hiro.net import Clock, Response
 from hiro.runtime import Runtime
 from hiro.session import (
@@ -369,6 +369,7 @@ class RuntimeLyricsTokenChainTests(unittest.TestCase):
 
         return handler, counts
 
+    @with_fixed_spc(SPCK, SEED)
     def test_auto_token_chain_embeds_lyrics_caches_and_reuses_on_second_run(self):
         api_jwt = _make_jwt({'iss': 'UDK28SN10P', 'iat': 1700000000, 'exp': 2500000000})
         handler, counts = self._base_media_handler(api_jwt=api_jwt, mut_seq=['LIVE_MUT_1'])
@@ -379,7 +380,7 @@ class RuntimeLyricsTokenChainTests(unittest.TestCase):
             with mock.patch('hiro.runtime.scrape_developer_token', return_value='SCRAPED_DEV'):
                 res1 = rt.run(
                     'https://music.apple.com/jp/song/demo/7001',
-                    'alac', str(out1), spck=SPCK, seed=SEED, session_path=sess_path, fetch_lyrics=True,
+                    'alac', str(out1), session_path=sess_path, fetch_lyrics=True,
                 )
             self.assertEqual(res1['lyrics_status'], 'embedded')
             self.assertEqual(read_mp4_metadata(out1)['lyrics'], 'Line One\nLine Two')
@@ -392,13 +393,14 @@ class RuntimeLyricsTokenChainTests(unittest.TestCase):
             with mock.patch('hiro.runtime.scrape_developer_token', return_value='SCRAPED_DEV'):
                 res2 = rt.run(
                     'https://music.apple.com/jp/song/demo/7001',
-                    'alac', str(out2), spck=SPCK, seed=SEED, session_path=sess_path, fetch_lyrics=True,
+                    'alac', str(out2), session_path=sess_path, fetch_lyrics=True,
                 )
             self.assertEqual(res2['lyrics_status'], 'embedded')
             self.assertEqual(read_mp4_metadata(out2)['lyrics'], 'Line One\nLine Two')
             self.assertEqual(counts['apiToken'], 1)
             self.assertEqual(counts['createAmpToken'], 1)
 
+    @with_fixed_spc(SPCK, SEED)
     def test_stale_cached_mut_auto_refreshes_once_on_401(self):
         api_jwt = _make_jwt({'iss': 'UDK28SN10P', 'iat': 1700000000, 'exp': 2500000000})
         handler, counts = self._base_media_handler(
@@ -411,7 +413,7 @@ class RuntimeLyricsTokenChainTests(unittest.TestCase):
             out = root / 'refreshed.m4a'
             res = rt.run(
                 'https://music.apple.com/jp/song/demo/7001',
-                'alac', str(out), spck=SPCK, seed=SEED, session_path=sess_path, fetch_lyrics=True,
+                'alac', str(out), session_path=sess_path, fetch_lyrics=True,
             )
             self.assertEqual(res['lyrics_status'], 'embedded')
             self.assertEqual(read_mp4_metadata(out)['lyrics'], 'Line One\nLine Two')
@@ -420,6 +422,7 @@ class RuntimeLyricsTokenChainTests(unittest.TestCase):
             self.assertEqual(counts['lyrics'], 2)
             self.assertEqual(read_session_amp_tokens(sess_path)['media_user_token'], 'FRESH_MUT_2')
 
+    @with_fixed_spc(SPCK, SEED)
     def test_unavailable_lyrics_404_marks_unavailable_and_no_lyrics_skips_chain(self):
         api_jwt = _make_jwt({'iss': 'UDK28SN10P', 'iat': 1700000000, 'exp': 2500000000})
         handler, counts = self._base_media_handler(api_jwt=api_jwt, mut_seq=['LIVE_MUT'], lyrics_mode='404')
@@ -430,7 +433,7 @@ class RuntimeLyricsTokenChainTests(unittest.TestCase):
             with mock.patch('hiro.runtime.scrape_developer_token', return_value='SCRAPED_DEV'):
                 res_no = rt.run(
                     'https://music.apple.com/jp/song/demo/7001',
-                    'alac', str(out_no), spck=SPCK, seed=SEED, session_path=sess_path, fetch_lyrics=False,
+                    'alac', str(out_no), session_path=sess_path, fetch_lyrics=False,
                 )
             self.assertEqual(res_no['lyrics_status'], 'disabled')
             self.assertEqual(counts['apiToken'], 0)
@@ -439,7 +442,7 @@ class RuntimeLyricsTokenChainTests(unittest.TestCase):
             with mock.patch('hiro.runtime.scrape_developer_token', return_value='SCRAPED_DEV'):
                 res_404 = rt.run(
                     'https://music.apple.com/jp/song/demo/7001',
-                    'alac', str(out_404), spck=SPCK, seed=SEED, session_path=sess_path, fetch_lyrics=True,
+                    'alac', str(out_404), session_path=sess_path, fetch_lyrics=True,
                 )
             self.assertEqual(res_404['lyrics_status'], 'unavailable')
             self.assertFalse(read_mp4_metadata(out_404).get('lyrics'))

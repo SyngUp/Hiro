@@ -1,9 +1,7 @@
 import unittest
 
+from tests._fixtures_mp4 import build_init, build_segment, decrypt_media
 from hiro.media_pipeline import (
-    build_init,
-    build_segment,
-    decrypt_media,
     decrypt_segment,
     parse_segment,
 )
@@ -48,7 +46,8 @@ class SyntheticTests(unittest.TestCase):
     def test_write_plaintext_creates_file(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import write_plaintext, write_plaintext_stream
+        from hiro.media_pipeline import write_plaintext_stream
+        from tests._fixtures_mp4 import write_plaintext
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'nested' / 'out.m4a'
             written = write_plaintext(target, self.init, [self.segment], self.key)
@@ -60,7 +59,8 @@ class SyntheticTests(unittest.TestCase):
     def test_stream_writer_matches_buffer_writer(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import write_plaintext, write_plaintext_stream
+        from hiro.media_pipeline import write_plaintext_stream
+        from tests._fixtures_mp4 import write_plaintext
         with tempfile.TemporaryDirectory() as root:
             buffered = write_plaintext(Path(root) / 'a.m4a', self.init, [self.segment], self.key)
             streamed = write_plaintext_stream(
@@ -95,7 +95,8 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_write_plaintext_stream_writes_part_then_commits_atomically(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+        from hiro.media_pipeline import part_path_for
+        from hiro.media_pipeline import write_plaintext_stream
 
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'out.m4a'
@@ -120,7 +121,8 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_write_plaintext_commits_cleanly_without_part_residue(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import part_path_for, write_plaintext
+        from hiro.media_pipeline import part_path_for
+        from tests._fixtures_mp4 import write_plaintext
 
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'track.m4a'
@@ -133,7 +135,9 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_refuse_overwrite_by_default_without_consuming_segments(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import part_path_for, write_plaintext, write_plaintext_stream
+        from hiro.media_pipeline import part_path_for
+        from hiro.media_pipeline import write_plaintext_stream
+        from tests._fixtures_mp4 import write_plaintext
 
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'existing.m4a'
@@ -164,7 +168,9 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_overwrite_true_replaces_existing_target(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import part_path_for, write_plaintext, write_plaintext_stream
+        from hiro.media_pipeline import part_path_for
+        from hiro.media_pipeline import write_plaintext_stream
+        from tests._fixtures_mp4 import write_plaintext
 
         expected = decrypt_media(self.init, [self.seg1], self.key)
         with tempfile.TemporaryDirectory() as root:
@@ -182,7 +188,8 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_interrupted_stream_cleans_part_and_never_pollutes_target(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+        from hiro.media_pipeline import part_path_for
+        from hiro.media_pipeline import write_plaintext_stream
 
         for exc in (RuntimeError('network dropped'), KeyboardInterrupt(), MediaError('bad segment')):
             with self.subTest(exc=type(exc).__name__):
@@ -202,7 +209,8 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_keep_part_on_error_and_stale_part_recovery(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+        from hiro.media_pipeline import part_path_for
+        from hiro.media_pipeline import write_plaintext_stream
 
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'recover.m4a'
@@ -229,7 +237,8 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_concurrent_target_creation_mid_stream_refuses_overwrite(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import part_path_for, write_plaintext_stream
+        from hiro.media_pipeline import part_path_for
+        from hiro.media_pipeline import write_plaintext_stream
 
         with tempfile.TemporaryDirectory() as root:
             target = Path(root) / 'race.m4a'
@@ -249,7 +258,8 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
     def test_target_is_directory_raises_media_error(self) -> None:
         import tempfile
         from pathlib import Path
-        from hiro.media_pipeline import write_plaintext, write_plaintext_stream
+        from hiro.media_pipeline import write_plaintext_stream
+        from tests._fixtures_mp4 import write_plaintext
 
         with tempfile.TemporaryDirectory() as root:
             dir_target = Path(root) / 'subdir'

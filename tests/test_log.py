@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hiro import cli, device_cli
+from hiro import cli
 from hiro.log import (
     REDACTED,
     RedactingFilter,
@@ -20,9 +20,8 @@ from hiro.log import (
     sanitize_url,
     setup_logging,
 )
+from tests._fixtures_mp4 import build_init, build_segment
 from hiro.media_pipeline import (
-    build_init,
-    build_segment,
     segment_progress_context,
     write_plaintext_stream,
 )
@@ -147,8 +146,7 @@ class LoggingLevelAndCliTests(unittest.TestCase):
         args4 = parser.parse_args(["device", "new", "--username", "u@example.com", "--verbose"])
         self.assertTrue(args4.verbose)
 
-        dev_parser = device_cli.build_device_parser()
-        dargs = dev_parser.parse_args(["--quiet", "device", "list"])
+        dargs = parser.parse_args(["--quiet", "device", "list"])
         self.assertTrue(dargs.quiet)
 
     def test_cli_stdout_json_is_pure_across_default_verbose_and_quiet(self) -> None:

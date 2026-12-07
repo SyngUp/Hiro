@@ -10,11 +10,11 @@ from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.profile import DeviceProfile
 from hiro.auth.store import STORE_BAG_URL, CookieJar, StoreSession
 from hiro.backends.port import MACOS_BAG_URL
-from hiro.ckc import build_ckc_for_test
+from tests._fixtures_ckc import build_ckc_for_test, with_fixed_spc
 from hiro import spc as spc_mod
 from hiro.live import _join
 from hiro.media import strip_protection
-from hiro.media_pipeline import build_init, build_segment
+from tests._fixtures_mp4 import build_init, build_segment
 from hiro.runtime import Runtime
 from hiro.identity import build_identity
 
@@ -102,7 +102,7 @@ class TestRuntime(Runtime):
         self.last_sap_platform = platform
         return FakeSap()
 
-    def store_session(self, client):
+    def store_session(self):
         return StoreSession(guid='g', user_agent='ua', machine_id='mid',
                             storefront='sf', cookies=CookieJar(),
                             account={'dsPersonId': '1', 'passwordToken': 'pt'})
@@ -150,16 +150,21 @@ class RuntimeTests(unittest.TestCase):
         return runtime
 
     def test_missing_state_raises(self) -> None:
-        runtime = TestRuntime.create(self.state, http=FakeHttp(lambda *a: None), clock=lambda: 0.0)
+        runtime = Runtime.create(self.state, http=FakeHttp(lambda *a: None), clock=lambda: 0.0)
         self.assertIsNotNone(runtime.device())
+        empty = self.state / 'empty_state'
+        empty.mkdir()
+        missing_rt = Runtime.create(empty, http=FakeHttp(lambda *a: None), clock=lambda: 0.0)
+        self.assertIsNone(missing_rt.device())
         with self.assertRaises(Exception):
-            runtime.load_json('nope.json')
+            missing_rt.store_session()
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_produces_plaintext(self) -> None:
         runtime = self._runtime()
         out = self.state / 'out.mp4'
         summary = runtime.run('https://music.apple.com/us/song/x/1234', 'alac', str(out),
-                              spck=SPCK, seed=SEED)
+                              )
         self.assertTrue(out.exists())
         data = out.read_bytes()
         self.assertTrue(data.startswith(strip_protection(runtime.world.init)))
@@ -169,18 +174,19 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn('key_uri', summary)
         self.assertFalse(any('/webPlayback' in req[0] for req in runtime.world.requests))
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_enhanced_hls_source_preserved(self) -> None:
         runtime = self._runtime()
         out = self.state / 'out-hls.mp4'
         summary = runtime.run('https://music.apple.com/us/song/x/1234', 'alac', str(out),
-                              spck=SPCK, seed=SEED, source='enhanced-hls')
+                              source='enhanced-hls')
         self.assertTrue(out.exists())
         self.assertEqual(summary['source'], 'enhanced-hls')
         self.assertTrue(any('/webPlayback' in req[0] for req in runtime.world.requests))
     def test_save_and_load_json(self) -> None:
         runtime = self._runtime()
         runtime.save_json('probe.json', {'value': 7})
-        self.assertEqual(runtime.load_json('probe.json'), {'value': 7})
+        self.assertEqual(json.loads((self.state / 'probe.json').read_text(encoding='utf-8')), {'value': 7})
 
     def test_imported_device_login_uses_the_store_device_id(self) -> None:
         from tests.test_aauth_state_import import DEVICE_ID, write_state_directory
@@ -250,49 +256,13 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(on_disk['email'], 'user@example.com')
         self.assertEqual(on_disk['adsid'], 'adsid-1')
         self.assertIsInstance(on_disk['session'], dict)
-        loaded = runtime.load_json('account.json')
-        self.assertIsInstance(loaded['session'], dict)
-        self.assertEqual(loaded['session'], {
+        self.assertEqual(on_disk['session'], {
             'DsPrsId': '42',
             'GsIdmsToken': 'tok-123',
             't': {'com.example.gs.idms.pet': {'token': 'pet-1'}},
             'nested': {'scope': 'store', 'flags': [1, True]},
             'raw': base64.b64encode(b'\x01\x02\x03').decode('ascii'),
         })
-
-    def test_load_account_json_parses_legacy_plist_strings(self) -> None:
-        runtime = self._runtime()
-        original = {
-            'GsIdmsToken': 'legacy-tok',
-            'nested': {'k': 'v', 'n': 7},
-            'raw': b'\xaa\xbb',
-        }
-        expected = {
-            'GsIdmsToken': 'legacy-tok',
-            'nested': {'k': 'v', 'n': 7},
-            'raw': base64.b64encode(b'\xaa\xbb').decode('ascii'),
-        }
-        xml_b64 = base64.b64encode(plistlib.dumps(original, fmt=plistlib.FMT_XML)).decode('ascii')
-        bin_b64 = base64.b64encode(plistlib.dumps(original, fmt=plistlib.FMT_BINARY)).decode('ascii')
-        raw_xml = plistlib.dumps(original, fmt=plistlib.FMT_XML).decode('utf-8')
-
-        for legacy_value in (xml_b64, bin_b64, raw_xml):
-            runtime.save_json('account.json', {
-                'email': 'legacy@example.com',
-                'adsid': 'adsid-legacy',
-                'session': legacy_value,
-            })
-            loaded = runtime.load_json('account.json')
-            self.assertIsInstance(loaded['session'], dict)
-            self.assertEqual(loaded['session'], expected)
-
-        runtime.save_json('account.json', {
-            'email': 'legacy@example.com',
-            'adsid': 'adsid-legacy',
-            'session': 'not-a-valid-plist',
-        })
-        fallback = runtime.load_json('account.json')
-        self.assertEqual(fallback['session'], 'not-a-valid-plist')
 
     def test_login_uses_the_second_state_directory(self) -> None:
         from hiro.auth.gsa import LoginResult
@@ -757,6 +727,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertIn(code, str(ctx.exception))
                 self.assertIn(expected, str(ctx.exception))
 
+    @with_fixed_spc(SPCK, SEED)
     def test_fps_cert_cache_hit_skips_network_fetch(self) -> None:
         from hiro.live import FPS_CERT_URL
 
@@ -764,12 +735,12 @@ class RuntimeTests(unittest.TestCase):
         out = self.state / 'out-cache.mp4'
         summary = runtime.run(
             'https://music.apple.com/us/song/x/1234', 'alac', str(out),
-            spck=SPCK, seed=SEED,
         )
         self.assertTrue(out.exists())
         self.assertEqual(summary['fps_cert'], {'source': 'cache', 'path': str(self.state / 'fps_cert.der')})
         self.assertFalse(any(req[0] == FPS_CERT_URL for req in runtime.world.requests))
 
+    @with_fixed_spc(SPCK, SEED)
     def test_fps_cert_missing_auto_fetches_and_caches_atomically(self) -> None:
         from hiro.live import FPS_CERT_URL
 
@@ -793,7 +764,6 @@ class RuntimeTests(unittest.TestCase):
         out1 = self.state / 'out-fetch1.mp4'
         summary1 = runtime.run(
             'https://music.apple.com/us/song/x/1234', 'alac', str(out1),
-            spck=SPCK, seed=SEED,
         )
         self.assertEqual(len(cert_fetches), 1)
         self.assertEqual(cert_fetches[0][0], 'GET')
@@ -809,7 +779,6 @@ class RuntimeTests(unittest.TestCase):
         out2 = self.state / 'out-fetch2.mp4'
         summary2 = runtime.run(
             'https://music.apple.com/us/song/x/1234', 'alac', str(out2),
-            spck=SPCK, seed=SEED,
         )
         self.assertEqual(len(cert_fetches), 1)
         self.assertEqual(summary2['fps_cert'], {'source': 'cache', 'path': str(cache_file)})
@@ -817,7 +786,7 @@ class RuntimeTests(unittest.TestCase):
     def test_fps_cert_auto_fetch_failures_report_manual_guidance(self) -> None:
         from hiro.errors import FpsError, NetError
         from hiro.live import FPS_CERT_URL
-        from hiro.runtime import _fps_certificate
+        from hiro.runtime import _resolve_fps_certificate
 
         cache_file = self.state / 'fps_cert.der'
         cases = (
@@ -836,7 +805,7 @@ class RuntimeTests(unittest.TestCase):
                     user_agent='ua', store_state=self.store_state,
                 )
                 with self.assertRaises(FpsError) as ctx:
-                    _fps_certificate(runtime)
+                    _resolve_fps_certificate(runtime)[0]
                 msg = str(ctx.exception)
                 self.assertIn('--cert', msg)
                 self.assertIn(str(cache_file), msg)
@@ -844,6 +813,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertFalse(cache_file.exists())
                 self.assertEqual(list(self.state.glob('*.part')), [])
 
+    @with_fixed_spc(SPCK, SEED)
     def test_fps_cert_explicit_path_takes_priority_and_missing_explicit_errors(self) -> None:
         from hiro.errors import ConfigError
         from hiro.live import FPS_CERT_URL
@@ -868,7 +838,7 @@ class RuntimeTests(unittest.TestCase):
         out = self.state / 'out-explicit.mp4'
         summary = runtime.run(
             'https://music.apple.com/us/song/x/1234', 'alac', str(out),
-            spck=SPCK, seed=SEED, cert_path=explicit,
+            cert_path=explicit,
         )
         self.assertEqual(summary['fps_cert'], {'source': 'explicit', 'path': str(explicit)})
         self.assertEqual(cache_file.read_bytes(), b'stale-cache-not-used')
@@ -877,7 +847,7 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ConfigError) as ctx:
             runtime.run(
                 'https://music.apple.com/us/song/x/1234', 'alac', str(out),
-                spck=SPCK, seed=SEED, cert_path=missing_explicit,
+                cert_path=missing_explicit,
             )
         self.assertIn('--cert', str(ctx.exception))
         self.assertEqual(cache_file.read_bytes(), b'stale-cache-not-used')
@@ -885,7 +855,7 @@ class RuntimeTests(unittest.TestCase):
     def test_fps_cert_auto_fetch_preserves_clock_offset_against_stale_cdn_date(self) -> None:
         from hiro.live import FPS_CERT_URL
         from hiro.net import Clock
-        from hiro.runtime import _fps_certificate
+        from hiro.runtime import _resolve_fps_certificate
 
         cache_file = self.state / 'fps_cert.der'
         cache_file.unlink()
@@ -902,6 +872,6 @@ class RuntimeTests(unittest.TestCase):
             self.state, http=FakeHttp(handler), clock=clock,
             user_agent='ua', store_state=self.store_state,
         )
-        got = _fps_certificate(runtime)
+        got = _resolve_fps_certificate(runtime)[0]
         self.assertEqual(got, self.cert_der)
         self.assertEqual(clock.offset, 0.0)

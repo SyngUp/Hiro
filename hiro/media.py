@@ -314,7 +314,6 @@ def _senc_ivs(moof: bytes, senc: Box, *, iv_size: int = 16) -> list:
 
 
 SAMPLE_ENTRY_ALIAS = {'enca': 'mp4a', 'encv': 'avc1', 'encs': 'mp4a', 'drms': 'mp4a', 'drmi': 'avc1'}
-CONTAINERS = CONTAINERS | {'stsd'}
 
 
 def strip_protection(init: bytes) -> bytes:
@@ -590,12 +589,6 @@ def list_top_level_boxes(source: bytes | bytearray | Path | str) -> list[tuple[s
     return boxes
 
 
-def is_faststart(source: bytes | bytearray | Path | str) -> bool:
-    """Return True if the MP4/M4A bytes or file places moov before all mdat/moof boxes."""
-    boxes = list_top_level_boxes(source)
-    return is_faststart_boxes([b[0].encode('latin-1') for b in boxes])
-
-
 def _translate_offset(old_offset: int, offset_map: list[tuple[int, int, int]]) -> int:
     for old_start, old_end, new_start in offset_map:
         if old_start <= old_offset < old_end:
@@ -723,140 +716,6 @@ def patch_mfra_offsets(mfra_bytes: bytes, offset_map: list[tuple[int, int, int]]
             data[off_pos:off_pos + field_width] = new_off.to_bytes(field_width, 'big')
             pos += field_width * 2 + tail_width
     return bytes(data)
-
-
-def remux_mp4_bytes(
-    data: bytes,
-    *,
-    metadata: TrackMetadata | None = None,
-    faststart: bool = True,
-) -> bytes:
-    """Inject MP4 metadata/artwork and/or move moov ahead of mdat/moof (faststart)."""
-    top = list(_iter_raw_boxes(data))
-    if not top:
-        return data
-    moov_indices = [idx for idx, entry in enumerate(top) if entry[0] == b'moov']
-    if not moov_indices:
-        return data
-    has_meta = metadata is not None and not metadata.is_empty()
-    already_faststart = is_faststart_boxes([entry[0] for entry in top])
-    if not has_meta and (not faststart or already_faststart):
-        return data
-
-    moov_idx = moov_indices[0]
-    _, moov_start, _, moov_end = top[moov_idx]
-    new_moov = data[moov_start:moov_end]
-    if has_meta and metadata is not None:
-        new_moov = upsert_moov_metadata(new_moov, metadata)
-
-    if faststart:
-        head = [i for i, e in enumerate(top) if e[0] in FASTSTART_HEAD_TYPES and i != moov_idx]
-        tail = [i for i in range(len(top)) if i != moov_idx and i not in head]
-        order = head + [moov_idx] + tail
-    else:
-        order = list(range(len(top)))
-
-    def _build_offset_map(moov_len: int) -> list[tuple[int, int, int]]:
-        cursor = 0
-        mapping: list[tuple[int, int, int]] = []
-        for idx in order:
-            _bt, b_start, _bp, b_end = top[idx]
-            b_len = moov_len if idx == moov_idx else (b_end - b_start)
-            mapping.append((b_start, b_end, cursor))
-            cursor += b_len
-        return mapping
-
-    offset_map = _build_offset_map(len(new_moov))
-    patched_moov, resized = _patch_moov_chunk_offsets(new_moov, offset_map)
-    if resized:
-        offset_map = _build_offset_map(len(patched_moov))
-        patched_moov, _ = _patch_moov_chunk_offsets(patched_moov, offset_map)
-
-    out = bytearray()
-    for idx in order:
-        if idx == moov_idx:
-            out += patched_moov
-            continue
-        b_type, b_start, _bp, b_end = top[idx]
-        chunk = data[b_start:b_end]
-        if b_type == b'moof':
-            chunk = patch_moof_base_offsets(chunk, offset_map)
-        elif b_type == b'mfra':
-            chunk = patch_mfra_offsets(chunk, offset_map)
-        out += chunk
-    return bytes(out)
-
-
-def read_mp4_metadata(source: bytes | bytearray | Path | str) -> dict:
-    """Read standard iTunes/MP4 ilst tags and cover artwork info from bytes or file."""
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        moov_data = None
-        for b_type, b_start, _bp, b_end in _iter_raw_boxes(source):
-            if b_type == b'moov':
-                moov_data = bytes(source[b_start:b_end])
-                break
-    else:
-        path = Path(source)
-        moov_data = None
-        for b_type, b_start, b_size in list_top_level_boxes(path):
-            if b_type == 'moov':
-                with path.open('rb') as handle:
-                    handle.seek(b_start)
-                    moov_data = handle.read(b_size)
-                break
-    if not moov_data:
-        return {}
-    top = list(_iter_raw_boxes(moov_data))
-    if not top:
-        return {}
-    _, _, moov_payload, moov_end = top[0]
-    ilst_slice = None
-    for c_type, _cs, c_payload, c_end in _iter_raw_boxes(moov_data, moov_payload, moov_end):
-        if c_type != b'udta':
-            continue
-        for u_type, _us, u_payload, u_end in _iter_raw_boxes(moov_data, c_payload, c_end):
-            if u_type != b'meta' or u_end - u_payload < 4:
-                continue
-            for m_type, _ms, m_payload, m_end in _iter_raw_boxes(moov_data, u_payload + 4, u_end):
-                if m_type == b'ilst':
-                    ilst_slice = (m_payload, m_end)
-                    break
-    if ilst_slice is None:
-        return {}
-    text_map = {
-        b'\xa9nam': 'title',
-        b'\xa9ART': 'artist',
-        b'\xa9alb': 'album',
-        b'aART': 'album_artist',
-        b'\xa9day': 'year',
-        b'\xa9gen': 'genre',
-        b'\xa9wrt': 'composer',
-        b'\xa9lyr': 'lyrics',
-    }
-    result: dict = {}
-    for item_type, _is, item_payload, item_end in _iter_raw_boxes(moov_data, ilst_slice[0], ilst_slice[1]):
-        for d_type, _ds, d_payload, d_end in _iter_raw_boxes(moov_data, item_payload, item_end):
-            if d_type != b'data' or d_end - d_payload < 8:
-                continue
-            indicator = int.from_bytes(moov_data[d_payload:d_payload + 4], 'big')
-            value = moov_data[d_payload + 8:d_end]
-            if item_type in text_map:
-                result[text_map[item_type]] = value.decode('utf-8', 'replace')
-            elif item_type == b'trkn' and len(value) >= 6:
-                _, trk, tot = struct.unpack('>HHH', value[:6])
-                result['track_number'] = trk
-                if tot:
-                    result['track_total'] = tot
-            elif item_type == b'disk' and len(value) >= 6:
-                _, dsk, tot = struct.unpack('>HHH', value[:6])
-                result['disc_number'] = dsk
-                if tot:
-                    result['disc_total'] = tot
-            elif item_type == b'covr':
-                result['artwork_bytes'] = len(value)
-                result['artwork_type'] = 'jpeg' if indicator == IMAGE_TYPE_JPEG else ('png' if indicator == IMAGE_TYPE_PNG else str(indicator))
-            break
-    return result
 
 CLASSIC_VIDEO_OFFSET = 16
 CLASSIC_VIDEO_STRIDE = 512

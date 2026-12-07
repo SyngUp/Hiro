@@ -1,0 +1,294 @@
+"""Offline historical sbsync regression constants and selftest harness moved out of hiro.sbsync (R1-027/028)."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+from collections import Counter
+
+from hiro.sbsync import (
+    FSI_EXPIRY_WINDOW_SECONDS,
+    PROV_BLOB_DEFAULT_LEN,
+    decrypt_sbsync,
+    generate_sbsync,
+)
+
+# === 离线历史样本回归常量（来自 dev/tmp/S4-rk42.json 与 S4-io-regs.json） ===
+# 仅供 run_selftest 与离线样本逐字节复现显式传参使用；产品路径禁止作为默认值隐式回落。
+DEFAULT_MACHINE_ID_18B = bytes.fromhex('3b28f739c3319708347dde1836c1ab6eb66a')
+DEFAULT_DSID = 0x3E843A243
+DEFAULT_IN60 = bytes.fromhex(
+    'dd61854cd4fb516f8730127ea7349bc41117d0ff5ef0b1619a99642e3444fddb'
+    '9605dad7b298b01a632298e58850b4ea8769dfd0df0e68a010d2cfa3'
+)
+DEFAULT_TLV9 = bytes.fromhex('0000000000000000000000006b14b636')
+DEFAULT_TLV10 = bytes.fromhex(
+    '0000000432d0d3a3d82c81e42e3a3b6ceef70ceae324099486c37d74dcf3e3c8'
+    'f612628bf43f4dcd472cd2db2c8ddc4b97a709b5a0dd1d86668d6f41861e33f8'
+    '676812a8118f612a533f4c9bb9605a7c4173c7b6cce775d14dde661b3fefa973'
+    '04e35a66290f46'
+)
+DEFAULT_TLV11 = bytes.fromhex('000000006b3c4334')
+
+
+def _chi2_z_p(chi2: float, df: int = 255) -> tuple[float, float]:
+    z = ((chi2 / df) ** (1.0 / 3.0) - (1.0 - 2.0 / (9.0 * df))) / math.sqrt(2.0 / (9.0 * df))
+    p = 0.5 * math.erfc(z / math.sqrt(2.0))
+    return z, p
+
+
+def _byte_stats(data: bytes) -> dict:
+    n = len(data)
+    cnt = Counter(data)
+    ent = -sum((c / n) * math.log2(c / n) for c in cnt.values())
+    exp = n / 256.0
+    chi2 = sum(((cnt.get(i, 0) - exp) ** 2) / exp for i in range(256))
+    z, p = _chi2_z_p(chi2, 255)
+    mean = sum(data) / n
+    bit1 = sum(bin(b).count('1') for b in data) / (n * 8.0)
+    xs = list(data)
+    num = sum((xs[i] - mean) * (xs[i + 1] - mean) for i in range(n - 1))
+    den = sum((x - mean) ** 2 for x in xs)
+    r1 = num / den if den > 0 else 0.0
+    return {
+        'n': n,
+        'uniq': len(cnt),
+        'entropy': ent,
+        'chi2': chi2,
+        'z': z,
+        'p': p,
+        'mean': mean,
+        'bit1': bit1,
+        'lag1_r': r1,
+    }
+
+
+def run_selftest(tmp_dir: str) -> int:
+    """Run offline sbsync packet replay and byte-distribution self-tests against *tmp_dir* fixtures."""
+    regs_path = os.path.join(tmp_dir, 'S4-io-regs.json')
+    regs_by_name = {}
+    if os.path.exists(regs_path):
+        with open(regs_path, encoding='utf-8') as f:
+            for item in json.load(f):
+                regs_by_name[f'S4-io-{item["round"]}-out.bin'] = item
+
+    print('=== [1] 历史 7 份样本精确重放自检 ===')
+    hist7_files = [
+        'S4-io-1-out.bin',
+        'S4-io-2-out.bin',
+        'S4-io-3-out.bin',
+        'S4-deep-1-out.bin',
+        'S4-deep-2-out.bin',
+        'S2b-out-1.bin',
+        'S2b-out-2.bin',
+    ]
+    hist_ok = 0
+    all_decrypted = {}
+    for fn in hist7_files:
+        with open(os.path.join(tmp_dir, fn), 'rb') as f:
+            pkt = f.read()
+        dec = decrypt_sbsync(pkt, dsid=DEFAULT_DSID, machine_id18=DEFAULT_MACHINE_ID_18B)
+        all_decrypted[fn] = dec
+        tlvs = dec['tlvs']
+        # 输入优先取记录的 regs/json；无单独 regs 记录的样本取其默认常量（sync_type=302, dsid=DEFAULT_DSID, in60=DEFAULT_IN60）
+        if fn in regs_by_name:
+            r = regs_by_name[fn]
+            dsid = int(r['v3lno_call_regs']['rsi'], 16)
+            sync_type = int(r['v3lno_call_regs']['rdx'], 16)
+            in60 = bytes.fromhex(r['in_60b_hex'])
+            ctx = bytes.fromhex(r['out_context'])
+            src = 'S4-io-regs.json'
+        else:
+            dsid = DEFAULT_DSID
+            sync_type = 302
+            in60 = DEFAULT_IN60
+            ctx = pkt[4:16]
+            src = 'default+hdr_ctx'
+
+        ts = int.from_bytes(tlvs[5]['val'], 'big')
+        nonce4 = tlvs[7]['val']
+        tlv8 = tlvs[8]['val']
+        pads = [t['pad'] for t in tlvs]
+        rebuilt = generate_sbsync(
+            dsid=dsid,
+            sync_type=sync_type,
+            in60=in60,
+            machine_id18=DEFAULT_MACHINE_ID_18B,
+            context=ctx,
+            tlv8=tlv8,
+            tlv10=DEFAULT_TLV10,
+            timestamp=ts,
+            nonce4=nonce4,
+            tlv9=DEFAULT_TLV9,
+            tlv11=DEFAULT_TLV11,
+            tlv_pads=pads,
+        )
+        exact = (rebuilt == pkt)
+        if exact:
+            hist_ok += 1
+        print(
+            f'[HIST7] {fn:18s} src={src:15s} sync={sync_type} ts={ts} '
+            f'ctx={ctx.hex()} rk={dec["raw_k16"].hex()} EXACT_708B_MATCH={exact}'
+        )
+    print(f'HIST7_SUMMARY: {hist_ok}/{len(hist7_files)} EXACT_708B_MATCH')
+
+    print('\n=== [2] 探针 3 份样本补充重放自检 ===')
+    probe3_files = ['S4-rk42.json', 'S4-blk42.json', 'S5-probe.json']
+    probe_ok = 0
+    for fn in probe3_files:
+        with open(os.path.join(tmp_dir, fn), encoding='utf-8') as f:
+            d = json.load(f)
+        pkt = bytes.fromhex(d['final_out'])
+        dec = decrypt_sbsync(pkt, dsid=DEFAULT_DSID, machine_id18=DEFAULT_MACHINE_ID_18B)
+        all_decrypted[fn] = dec
+        tlvs = dec['tlvs']
+        rebuilt = generate_sbsync(
+            dsid=DEFAULT_DSID,
+            sync_type=302,
+            in60=DEFAULT_IN60,
+            machine_id18=DEFAULT_MACHINE_ID_18B,
+            context=pkt[4:16],
+            tlv8=tlvs[8]['val'],
+            tlv10=DEFAULT_TLV10,
+            timestamp=int.from_bytes(tlvs[5]['val'], 'big'),
+            nonce4=tlvs[7]['val'],
+            tlv9=DEFAULT_TLV9,
+            tlv11=DEFAULT_TLV11,
+            tlv_pads=[t['pad'] for t in tlvs],
+        )
+        exact = (rebuilt == pkt)
+        if exact:
+            probe_ok += 1
+        print(f'[PROBE3] {fn:16s} ts={int.from_bytes(tlvs[5]["val"], "big")} EXACT_708B_MATCH={exact}')
+    print(f'PROBE3_SUMMARY: {probe_ok}/{len(probe3_files)} EXACT_708B_MATCH')
+
+    print('\n=== [3] 新样本 new1/new2 对照校验（S5-new-io.json vs S5-new{1,2}-out.bin） ===')
+    with open(os.path.join(tmp_dir, 'S5-new-io.json'), encoding='utf-8') as f:
+        new_io = json.load(f)
+    new_replay_ok = 0
+    for item, bin_fn in zip(new_io, ['S5-new1-out.bin', 'S5-new2-out.bin']):
+        with open(os.path.join(tmp_dir, bin_fn), 'rb') as f:
+            pkt = f.read()
+        bin_eq_json = (pkt == bytes.fromhex(item['out_hex']))
+        dec = decrypt_sbsync(pkt, dsid=int(item['dsid']), machine_id18=DEFAULT_MACHINE_ID_18B)
+        all_decrypted[bin_fn] = dec
+        tlvs = dec['tlvs']
+        ts = int.from_bytes(tlvs[5]['val'], 'big')
+
+        # 3a. 直接以 S5-new-io.json 输入 + 离线历史常量调用 generate_sbsync（不预先解密新样本）
+        direct_pkt = generate_sbsync(
+            dsid=int(item['dsid']),
+            sync_type=int(item['sync_type']),
+            in60=bytes.fromhex(item['in60_hex']),
+            machine_id18=DEFAULT_MACHINE_ID_18B,
+            context=pkt[4:16],
+            tlv8=None,
+            tlv10=DEFAULT_TLV10,
+            timestamp=ts,
+            tlv9=DEFAULT_TLV9,
+            tlv11=DEFAULT_TLV11,
+        )
+        # 列出明文层与默认模板逐 TLV 差异
+        direct_dec = decrypt_sbsync(direct_pkt, dsid=int(item['dsid']), machine_id18=DEFAULT_MACHINE_ID_18B)
+        diff_tlvs = []
+        for idx in range(14):
+            a, b = direct_dec['tlvs'][idx], tlvs[idx]
+            if a['vlen'] != b['vlen'] or a['val'] != b['val']:
+                diff_tlvs.append(f"#{idx}({a['name']}:gen_len={a['vlen']} vs real_len={b['vlen']})")
+
+        # 3b. 使用解密后实际观测到的变体字段 + tlv8 重放验证全 708B（含 688B body + 20B MAC）
+        replay_pkt = generate_sbsync(
+            dsid=int(item['dsid']),
+            sync_type=int(item['sync_type']),
+            in60=tlvs[6]['val'],
+            machine_id18=DEFAULT_MACHINE_ID_18B,
+            context=pkt[4:16],
+            tlv8=tlvs[8]['val'],
+            tlv10=tlvs[10]['val'],
+            timestamp=ts,
+            nonce4=tlvs[7]['val'],
+            tlv9=tlvs[9]['val'],
+            tlv11=tlvs[11]['val'],
+            tlv13=tlvs[13]['val'],
+            tlv_pads=[t['pad'] for t in tlvs],
+        )
+        exact_708 = (replay_pkt == pkt)
+        body688_eq = (replay_pkt[:688] == pkt[:688])
+        mac20_eq = (replay_pkt[688:] == pkt[688:])
+        if exact_708:
+            new_replay_ok += 1
+        print(
+            f'[NEW] {item["name"]} ({bin_fn}) bin==json:{bin_eq_json} sync_type={item["sync_type"]} '
+            f'mac_ok={dec["mac_ok"]} direct_exact={direct_pkt == pkt}'
+        )
+        print(f'      direct_vs_real_tlv_diffs={diff_tlvs}')
+        print(
+            f'      tlv8==tlv8_src.val48:{tlvs[8]["val"].hex() == item["tlv8_src"]["val48"]} '
+            f'replay_body688={body688_eq} replay_mac20={mac20_eq} EXACT_708B_MATCH={exact_708}'
+        )
+    print(f'NEW2_SUMMARY: {new_replay_ok}/2 EXACT_708B_MATCH (after aligning observed sync_type=303/304 fields & tlv8)')
+
+    print('\n=== [4] TLV #8 (48B) 与 TLV #10 (103B/106B) 12 样本统计分析 ===')
+    all_names = hist7_files + probe3_files + ['S5-new1-out.bin', 'S5-new2-out.bin']
+    t8_samples = [all_decrypted[fn]['tlvs'][8]['val'] for fn in all_names]
+    st8_12 = _byte_stats(b''.join(t8_samples))
+    st8_10 = _byte_stats(b''.join(t8_samples[:10]))
+    hds = [
+        sum(bin(x ^ y).count('1') for x, y in zip(t8_samples[i], t8_samples[j]))
+        for i in range(len(t8_samples)) for j in range(i + 1, len(t8_samples))
+    ]
+    fixed_pos = [pos for pos in range(48) if len({v[pos] for v in t8_samples}) == 1]
+    print(
+        f'[TLV#8-12] n={st8_12["n"]}B uniq={st8_12["uniq"]}/256 H={st8_12["entropy"]:.4f} bit/B '
+        f'chi2={st8_12["chi2"]:.2f} (df=255, z={st8_12["z"]:.3f}, p={st8_12["p"]:.4f}) '
+        f'mean={st8_12["mean"]:.2f} bit1={st8_12["bit1"]:.4f} lag1_r={st8_12["lag1_r"]:.4f}'
+    )
+    print(
+        f'[TLV#8-10] n={st8_10["n"]}B uniq={st8_10["uniq"]}/256 H={st8_10["entropy"]:.4f} bit/B '
+        f'chi2={st8_10["chi2"]:.2f} (df=255, p={st8_10["p"]:.4f})'
+    )
+    print(
+        f'[TLV#8-PAIR] pairs={len(hds)} mean_HD={sum(hds)/len(hds):.2f}/384 '
+        f'({sum(hds)/len(hds)/384*100:.2f}%) min={min(hds)} max={max(hds)} fixed_pos={fixed_pos}'
+    )
+
+    t10_hist10_eq = sum(1 for fn in all_names[:10] if all_decrypted[fn]['tlvs'][10]['val'] == DEFAULT_TLV10)
+    t10_all12_eq = sum(1 for fn in all_names if all_decrypted[fn]['tlvs'][10]['val'] == DEFAULT_TLV10)
+    t10_new2 = all_decrypted['S5-new2-out.bin']['tlvs'][10]['val']
+    lcp = 0
+    while lcp < min(len(DEFAULT_TLV10), len(t10_new2)) and DEFAULT_TLV10[lcp] == t10_new2[lcp]:
+        lcp += 1
+    print(
+        f'[TLV#10] hist10_const={t10_hist10_eq}/10 all12_const={t10_all12_eq}/12 '
+        f'new1_eq={all_decrypted["S5-new1-out.bin"]["tlvs"][10]["val"] == DEFAULT_TLV10} '
+        f'new2_len={len(t10_new2)} common_prefix_with_default={lcp}B'
+    )
+
+    pad_all = b''.join(t['pad'] for fn in all_names for t in all_decrypted[fn]['tlvs'])
+    st_pad = _byte_stats(pad_all)
+    print(
+        f'[TLV-PAD] n={st_pad["n"]}B uniq={st_pad["uniq"]}/256 H={st_pad["entropy"]:.4f} bit/B '
+        f'chi2={st_pad["chi2"]:.2f} (df=255, p={st_pad["p"]:.4f}) bit1={st_pad["bit1"]:.4f}'
+    )
+
+    print('\n=== [5] 动态参数端到端生成-解密闭环自检 ===')
+    fresh = generate_sbsync(DEFAULT_DSID, 302, DEFAULT_IN60, DEFAULT_MACHINE_ID_18B)
+    fresh_dec = decrypt_sbsync(fresh, dsid=DEFAULT_DSID, machine_id18=DEFAULT_MACHINE_ID_18B)
+    fresh_tlvs = fresh_dec['tlvs']
+    fresh_ts = int.from_bytes(fresh_tlvs[5]['val'], 'big')
+    rt_ok = (
+        len(fresh) == 708
+        and fresh_dec['header_ok']
+        and fresh_dec['mac_ok']
+        and all(t['tag_ok'] and t['plen_ok'] and t['vlen_default_ok'] for t in fresh_tlvs)
+        and int.from_bytes(fresh_tlvs[0]['val'], 'big') == 302
+        and int.from_bytes(fresh_tlvs[1]['val'], 'big') == DEFAULT_DSID
+        and fresh_tlvs[6]['val'] == DEFAULT_IN60
+        and fresh_tlvs[9]['val'] == struct.pack('>QQ', 0, fresh_ts)
+        and len(fresh_tlvs[10]['val']) == PROV_BLOB_DEFAULT_LEN
+        and fresh_tlvs[11]['val'] == struct.pack('>Q', fresh_ts + FSI_EXPIRY_WINDOW_SECONDS)
+    )
+    print(f'[ROUNDTRIP] len={len(fresh)} header_ok={fresh_dec["header_ok"]} mac_ok={fresh_dec["mac_ok"]} 14tlv_roundtrip_ok={rt_ok}')
+
+    return 0 if (hist_ok == len(hist7_files) and probe_ok == len(probe3_files) and new_replay_ok == 2 and rt_ok) else 1

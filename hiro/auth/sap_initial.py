@@ -66,25 +66,6 @@ def encode_initial_oaep(message: bytes, seed: bytes) -> bytes:
     return bytes(encoded)
 
 
-def decode_initial_oaep(encoded: bytes) -> bytes:
-    """Decode a 256-byte RSA-OAEP-SHA1 block back to its message bytes."""
-    # Local inverse used by the tests; the client only encodes.
-    if len(encoded) != 256:
-        raise ValueError('OAEP block must be 256 bytes')
-    masked_seed = encoded[1:21]
-    database = bytearray(encoded[21:])
-    seed = bytes(a ^ b for a, b in zip(masked_seed, mgf1_sha1(bytes(database), 20)))
-    db_mask = mgf1_sha1(seed, len(database))
-    for index in range(len(database)):
-        database[index] ^= db_mask[index]
-    if database[0:20] != hashlib.sha1(b'').digest():
-        raise ValueError('OAEP label hash mismatch')
-    marker = database.find(1, 20)
-    if marker < 0:
-        raise ValueError('OAEP separator missing')
-    return bytes(database[marker + 1:])
-
-
 def hmac_sha1(key: bytes, message: bytes) -> bytes:
     """Compute the 20-byte HMAC-SHA1 tag of ``message`` under ``key``."""
     return hmac.new(key, message, hashlib.sha1).digest()

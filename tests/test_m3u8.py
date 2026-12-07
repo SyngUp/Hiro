@@ -1,6 +1,7 @@
 import unittest
 
-from hiro.m3u8 import is_master, parse_master, parse_media
+from hiro.m3u8 import parse_master, parse_media
+from tests._fixtures_misc import is_master, is_skd_key
 from hiro.errors import PlaylistError
 
 MASTER = '\n'.join([
@@ -67,7 +68,7 @@ class MediaTests(unittest.TestCase):
         media = parse_media(MEDIA)
         self.assertEqual(media.segments, ('seg1.m4s', 'seg2.m4s'))
         self.assertIsNotNone(media.key)
-        self.assertTrue(media.key.is_skd)
+        self.assertTrue(is_skd_key(media.key))
         self.assertEqual(media.map_uri, 'init.mp4')
 
     def test_missing_key_yields_none(self) -> None:

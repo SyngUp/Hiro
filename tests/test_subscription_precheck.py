@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from tests._fixtures_ckc import with_fixed_spc
+
 import contextlib
 import hashlib
 import io
@@ -27,7 +29,7 @@ from hiro.live import (
     verify_chunk_hashes,
     verify_downloaded_artifact,
 )
-from hiro.media_pipeline import build_box
+from tests._fixtures_mp4 import build_box
 from hiro.net import Response
 from hiro.runtime import Runtime
 from hiro.session import (
@@ -283,6 +285,7 @@ class SubscriptionPrecheckTests(unittest.TestCase):
         self.assertTrue(res3.get("session_expired"))
         self.assertEqual(res3["state"], "session_expired")
 
+    @with_fixed_spc(SPCK, SEED)
     def test_runtime_run_blocks_inactive_subscription_before_dispatch_and_allows_skip_precheck(self) -> None:
         cert_der = _make_cert_der()
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,8 +328,6 @@ class SubscriptionPrecheckTests(unittest.TestCase):
                     "alac",
                     str(out),
                     session_path=sess_path,
-                    spck=SPCK,
-                    seed=SEED,
                 )
             self.assertIn("无有效订阅", str(ctx_err.exception))
             self.assertIn("3058", str(ctx_err.exception))
@@ -340,8 +341,6 @@ class SubscriptionPrecheckTests(unittest.TestCase):
                 "alac",
                 str(out),
                 session_path=sess_path,
-                spck=SPCK,
-                seed=SEED,
                 skip_precheck=True,
             )
             self.assertTrue(out.exists())
@@ -483,6 +482,7 @@ class ArtifactMetadataAndVerificationTests(unittest.TestCase):
             self.assertTrue(unsupported["ok"])
 
 
+    @with_fixed_spc(SPCK, SEED)
     def test_runtime_run_emits_verification_warning_without_deleting_output(self) -> None:
         cert_der = _make_cert_der()
         with tempfile.TemporaryDirectory() as tmp:
@@ -543,8 +543,6 @@ class ArtifactMetadataAndVerificationTests(unittest.TestCase):
                     "alac",
                     str(out),
                     session_path=sess_path,
-                    spck=SPCK,
-                    seed=SEED,
                 )
             self.assertTrue(out.exists())
             self.assertEqual(summary["precheck"]["state"], "active")

@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from hiro import chain, cli, doctor
+from hiro import cli, doctor, runtime
 from hiro.auth.adi_state import PROFILE_STORE
 from hiro.backends.port import STORE_BAG_URL, DeviceProfile
 from hiro.identity import build_identity
@@ -51,14 +51,13 @@ class DoctorTruthTests(unittest.TestCase):
         )
 
     def test_playback_sources_unified_with_legacy_alias(self) -> None:
-        self.assertEqual(chain.SUBPLAYBACK.name, 'subplayback')
-        self.assertIn('subplayback', chain.PLAYBACK_SOURCES)
-        self.assertIn('enhanced-hls', chain.PLAYBACK_SOURCES)
-        self.assertEqual(chain.PLAYBACK_SOURCE_ALIASES.get('subplayback-dispatch'), 'subplayback')
+        self.assertEqual(doctor.SUBPLAYBACK.name, 'subplayback')
+        self.assertIn('subplayback', doctor.PLAYBACK_SOURCES)
+        self.assertIn('enhanced-hls', doctor.PLAYBACK_SOURCES)
+        self.assertEqual(doctor.PLAYBACK_SOURCE_ALIASES.get('subplayback-dispatch'), 'subplayback')
 
-        url = 'https://music.apple.com/us/song/1234'
-        self.assertEqual(chain.plan_chain(url, source='subplayback')['source'], 'subplayback')
-        self.assertEqual(chain.plan_chain(url, source='subplayback-dispatch')['source'], 'subplayback-dispatch')
+        self.assertEqual(runtime._normalize_run_source('subplayback'), 'subplayback')
+        self.assertEqual(runtime._normalize_run_source('subplayback-dispatch'), 'subplayback')
 
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()

@@ -6,7 +6,8 @@ import tempfile
 from pathlib import Path
 
 from hiro import spc as spc_mod
-from hiro.ckc import build_ckc_for_test
+from tests._fixtures_ckc import build_ckc_for_test, fixed_spc_rng, with_fixed_spc
+from tests._fixtures_misc import is_skd_key
 from hiro.auth.store import CookieJar, StoreClient, StoreSession
 from hiro.live import (
     download_and_decrypt,
@@ -17,7 +18,7 @@ from hiro.live import (
     select_variant,
 )
 from hiro.media import strip_protection
-from hiro.media_pipeline import build_init, build_segment
+from tests._fixtures_mp4 import build_init, build_segment
 
 SPCK = bytes(range(1, 17))
 SEED = 7
@@ -132,9 +133,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(variant_url.endswith('hires.m3u8'))
         media = fetch_media_playlist(self.world, variant_url)
         self.assertIsNotNone(media.key)
-        self.assertTrue(media.key.is_skd)
-        material = request_ckc(client, session, media.key.uri, '1234', self.cert_der, 'guid-1',
-                               spck=SPCK, seed=SEED)
+        self.assertTrue(is_skd_key(media.key))
+        with fixed_spc_rng(SPCK, SEED):
+            material = request_ckc(client, session, media.key.uri, '1234', self.cert_der, 'guid-1')
         self.assertEqual(material.key, CONTENT_KEY)
         self.assertEqual(material.iv, CONTENT_IV)
         with tempfile.TemporaryDirectory() as folder:
@@ -147,8 +148,8 @@ class EndToEndTests(unittest.TestCase):
 
     def test_fps_request_is_signed_and_uses_json(self) -> None:
         client, session = self._session()
-        request_ckc(client, session, 'skd://amp-api.example/p1/c1', '1234', self.cert_der, 'guid-1',
-                    spck=SPCK, seed=SEED)
+        with fixed_spc_rng(SPCK, SEED):
+            request_ckc(client, session, 'skd://amp-api.example/p1/c1', '1234', self.cert_der, 'guid-1')
         url, body, headers, method = self.world.requests[-1]
         self.assertTrue(url.endswith('/fps'))
         self.assertEqual(method, 'POST')
@@ -171,10 +172,11 @@ class EndToEndTests(unittest.TestCase):
             content_iv=CONTENT_IV,
         )
         before = len(self.world.requests)
-        km = request_ckc(
-            client, session, 'skd://amp-api.example/p1/c1', '1234', self.cert_der, 'guid-1',
-            ckc=blob, materials=materials,
-        )
+        with fixed_spc_rng(SPCK, SEED):
+            km = request_ckc(
+                client, session, 'skd://amp-api.example/p1/c1', '1234', self.cert_der, 'guid-1',
+                ckc=blob,
+            )
         self.assertEqual(len(self.world.requests), before)
         self.assertEqual(km.key, CONTENT_KEY)
         self.assertEqual(km.iv, CONTENT_IV)
@@ -192,17 +194,18 @@ class EndToEndTests(unittest.TestCase):
             content_iv=CONTENT_IV,
         )
         before = len(self.world.requests)
-        km = request_ckc(
-            client, session, 'skd://amp-api.example/p1/c1', '1234', self.cert_der, 'guid-1',
-            spck=SPCK, seed=SEED, ckc=base64.b64encode(blob).decode('ascii'),
-        )
+        with fixed_spc_rng(SPCK, SEED):
+            km = request_ckc(
+                client, session, 'skd://amp-api.example/p1/c1', '1234', self.cert_der, 'guid-1',
+                ckc=base64.b64encode(blob).decode('ascii'),
+            )
         self.assertEqual(len(self.world.requests), before)
         self.assertEqual(km.key, CONTENT_KEY)
         self.assertEqual(km.iv, CONTENT_IV)
 
     def test_download_and_decrypt_byterange_and_multi_key(self) -> None:
         from hiro.m3u8 import parse_media
-        from hiro.media_pipeline import build_segment
+        from tests._fixtures_mp4 import build_segment
         key_a = bytes(range(16))
         key_b = bytes(range(16, 32))
         iv_a = bytes([1]) * 16

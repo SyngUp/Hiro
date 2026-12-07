@@ -48,13 +48,11 @@ from hiro.auth.provisioning_session import (
     parse_start_parameters,
     verify_challenge,
 )
+from tests._fixtures_auth import encode_bound_state_file, native_state_binding, serialize_state_body
 from hiro.auth.state_file import (
     decode_bound_state_file,
-    encode_bound_state_file,
-    native_state_binding,
     parse_state_body,
     parse_state_file,
-    serialize_state_body,
     state_file_profile_hash,
 )
 from hiro.auth.state_import import load_state_directory

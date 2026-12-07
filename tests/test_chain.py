@@ -2,6 +2,7 @@ import unittest
 
 from hiro import ckc as ckc_mod
 from hiro import spc as spc_mod
+from tests._fixtures_ckc import build_ckc_for_test
 from tests.helpers import fixture
 
 
@@ -19,7 +20,7 @@ class SpcToCkcIntegrationTests(unittest.TestCase):
         )
         content_key = bytes(range(16))
         content_iv = bytes(range(16, 32))
-        blob = ckc_mod.build_ckc_for_test(
+        blob = build_ckc_for_test(
             r1=materials.r1,
             anti_replay_seed=materials.anti_replay_seed,
             sk=materials.sk,
@@ -45,7 +46,7 @@ class SpcToCkcIntegrationTests(unittest.TestCase):
         materials = spc_mod._parse_with_materials(
             spc_path.read_bytes(), bytes.fromhex(spck_path.read_text().strip())
         )
-        foreign = ckc_mod.build_ckc_for_test(
+        foreign = build_ckc_for_test(
             r1=bytes(44),
             anti_replay_seed=bytes(16),
             sk=bytes(16),

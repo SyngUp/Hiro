@@ -7,6 +7,7 @@ import io
 import json
 import socket
 import ssl
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -25,6 +26,20 @@ from .urls import STORE_HOST
 GSA_LOOKUP = 'https://gsa.apple.com/grandslam/GsService2/lookup'
 AMP_WEB = f'https://{STORE_HOST}'
 
+
+@dataclass(frozen=True)
+class PlaybackSource:
+    """Descriptor for a named playback dispatch source and its availability."""
+
+    name: str
+    available: bool
+    missing: tuple[str, ...] = ()
+
+
+ENHANCED_HLS = PlaybackSource(name='enhanced-hls', available=True)
+SUBPLAYBACK = PlaybackSource(name='subplayback', available=True)
+PLAYBACK_SOURCES = {source.name: source for source in (ENHANCED_HLS, SUBPLAYBACK)}
+PLAYBACK_SOURCE_ALIASES = {'subplayback-dispatch': 'subplayback'}
 
 def tls_report(host: str, timeout: float = 10.0) -> dict:
     """Perform a TLS handshake against *host* on port 443 and return verification status."""
@@ -365,7 +380,6 @@ def build_doctor_report(
 ) -> dict:
     """Build the complete local capability and state-readiness report for `hiro doctor`."""
     from .backends import available_backends
-    from .chain import PLAYBACK_SOURCES, PLAYBACK_SOURCE_ALIASES
 
     sources: dict[str, dict] = {}
     for name, source in PLAYBACK_SOURCES.items():

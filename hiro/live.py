@@ -615,22 +615,15 @@ def fetch_fps_certificate(http, headers: dict | None = None) -> bytes:
 
 
 def request_ckc(store_client, session, key_uri: str, adam_id: str, cert_der: bytes, guid: str,
-                *, config: str | None = None, spck: bytes | None = None, seed: int | None = None,
-                now: int | None = None, ckc: bytes | str | None = None,
-                materials: spc_mod.SpcMaterials | None = None) -> KeyMaterial:
+                *, ckc: bytes | str | None = None) -> KeyMaterial:
     """Acquire and unwrap the FairPlay content key for ``key_uri`` and ``adam_id``."""
     # External CKC bypass: when ckc is already supplied (e.g. from subPlaybackDispatch),
-    # skip the /fps round trip and unwrap directly with the provided or derived SPC materials.
+    # skip the /fps round trip and unwrap directly with the derived SPC materials.
+    artifact = spc_mod.build_spc(cert_der, key_uri, int(adam_id))
+    materials = artifact.materials
     if ckc is not None:
-        if materials is None:
-            artifact = spc_mod.build_spc(cert_der, key_uri, int(adam_id), config=config, spck=spck,
-                                         seed=seed, now=now)
-            materials = artifact.materials
         blob = base64.b64decode(ckc) if isinstance(ckc, str) else bytes(ckc)
     else:
-        artifact = spc_mod.build_spc(cert_der, key_uri, int(adam_id), config=config, spck=spck,
-                                     seed=seed, now=now)
-        materials = artifact.materials
         payload = {
             'guid': guid,
             'offline': 'true',

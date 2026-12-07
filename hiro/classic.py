@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import hashlib
 import json
 import lzma
-import os
 from pathlib import Path
 import struct
 import sys
@@ -24,7 +23,6 @@ __all__ = [
     "VIDEO_QUALITIES",
     "VIDEO_QUALITY_ALIASES",
     "ClassicAsset",
-    "ClassicDecryptStats",
     "TrackKeyMaterial",
     "is_classic_vm_available",
     "normalize_video_quality",
@@ -128,21 +126,6 @@ _SBOX = (
 )
 _RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
 
-# Video VM algebraic key-schedule constants (d98 -> E_file -> RK88 -> K0).
-_VID_ROUND_GROUPS = (
-    (9, 4), (15, 13), (6, 14), (3, 21), (18, 17), (20, 16),
-    (7, 0), (8, 11), (12, 1), (19, 2), (10, 5),
-)
-_VID_M_ROUND = (
-    0x059E3F69, 0x1290169E, 0xD0CE3065, 0x85B0EC93,
-    0xA8E46F29, 0x3BFB2B2B, 0xF94EC1EE, 0xB9578F88,
-    0xF9E12F77, 0x1144DE06, 0xC9E21518,
-)
-_VID_PAIR_XOR = (
-    0x9EE581DC, 0xFD94FBCF, 0x7D720884, 0xDCBB23E0,
-    0xFAD60AC7, 0xD9089871, 0xDDE1442D, 0x9E1F244E,
-    0x0472D773, 0x4AAA569F, 0x817B3681,
-)
 _VID_M_INV = {
     24: (0xFF, 0x9C, 0x5C, 0xCB, 0x6E, 0xF5, 0x7A, 0xC3),
     16: (0xA6, 0xAC, 0xE6, 0x29, 0x59, 0x68, 0x27, 0x76),
@@ -298,50 +281,13 @@ class ClassicAsset:
         flavor = self.flavor.lower()
         return ext == "m4v" or "video" in kind or flavor in _VIDEO_FLAVOR_META
 
-    @property
-    def track_ids(self) -> tuple[int, ...]:
-        """Return the sorted track IDs present in this asset sinf2 list."""
-        return tuple(sorted(tid for tid, _ in self.sinfs))
-
-
-@dataclass(frozen=True)
-class ClassicDecryptStats:
-    """Per-track sample decryption and container box-patch counters."""
-
-    tracks_decrypted: dict[str, int]
-    boxes_patched: dict[str, int]
-    total_bytes: int
-
-    def to_dict(self) -> dict:
-        """Return a JSON-serializable copy of the decryption counters."""
-        return {
-            "tracks_decrypted": dict(self.tracks_decrypted),
-            "boxes_patched": dict(self.boxes_patched),
-            "total_bytes": int(self.total_bytes),
-        }
-
 
 def _default_bundle_path() -> Path:
     return Path(__file__).resolve().parent / "data" / "classic_vm.xz"
 
 
 def is_classic_vm_available() -> bool:
-    """Return True when the Classic sinf2 VM static data bundle or override directory is available."""
-    override = os.environ.get("HIRO_CLASSIC_DATA_DIR", "").strip()
-    if override:
-        base = Path(override)
-        required = (
-            "r54_vm_insns.bin",
-            "r54_vm_vreginit.bin",
-            "r54_vm_ro_14a630.bin",
-            "r54_vm_ro_277890.bin",
-            "r2_audio_vm_vreginit.bin",
-            "r5_dataimg.bin",
-            "r5_dataimg.json",
-            "r2_vm_gen.py",
-        )
-        if all((base / name).is_file() for name in required):
-            return True
+    """Return True when the Classic sinf2 VM static data bundle is available."""
     return _default_bundle_path().is_file()
 
 
@@ -349,22 +295,6 @@ def _load_bundle() -> dict[str, bytes]:
     global _BUNDLE_CACHE
     if _BUNDLE_CACHE is not None:
         return _BUNDLE_CACHE
-    override = os.environ.get("HIRO_CLASSIC_DATA_DIR", "").strip()
-    if override:
-        base = Path(override)
-        names = (
-            "r54_vm_insns.bin",
-            "r54_vm_vreginit.bin",
-            "r54_vm_ro_14a630.bin",
-            "r54_vm_ro_277890.bin",
-            "r2_audio_vm_vreginit.bin",
-            "r5_dataimg.bin",
-            "r5_dataimg.json",
-            "r2_vm_gen.py",
-        )
-        if all((base / name).is_file() for name in names):
-            _BUNDLE_CACHE = {name: (base / name).read_bytes() for name in names}
-            return _BUNDLE_CACHE
     bundle_path = _default_bundle_path()
     if not bundle_path.is_file():
         raise MediaError(

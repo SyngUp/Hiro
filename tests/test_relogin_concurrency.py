@@ -15,10 +15,9 @@ from hiro import cli
 from hiro.errors import ConfigError, FpsError, NetError, PlaylistError
 from hiro.identity import build_identity
 from hiro.m3u8 import KeyInfo, MediaPart, MediaPlaylist
+from tests._fixtures_mp4 import build_init, build_segment
 from hiro.media_pipeline import (
     DEFAULT_CONCURRENCY,
-    build_init,
-    build_segment,
     download_and_decrypt_segments,
     part_path_for,
     validate_concurrency,

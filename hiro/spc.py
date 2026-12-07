@@ -94,8 +94,6 @@ def build_spc(
     # material from the finished message so nothing has to be assumed.
     try:
         from kotone import SpcRequest, generate
-        from kotone import tllv as kotone_tllv
-        from kotone import session_key as kotone_session_key
     except ImportError as error:
         raise _kotone_missing_error('build an SPC') from error
 

@@ -20,7 +20,7 @@ from hiro import cli
 from hiro import spc as spc_mod
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.profile import DeviceProfile
-from hiro.ckc import build_ckc_for_test
+from tests._fixtures_ckc import build_ckc_for_test, with_fixed_spc
 from hiro.errors import ConfigError, LinkError, PlaylistError
 from hiro.identity import build_identity
 from hiro.live import (
@@ -29,7 +29,7 @@ from hiro.live import (
     resolve_catalog_tracks,
     storefront_country_code,
 )
-from hiro.media_pipeline import build_init, build_segment
+from tests._fixtures_mp4 import build_init, build_segment
 from hiro.net import DEFAULT_RETRIES
 from hiro.runtime import Runtime
 from hiro.urls import parse_track_selection, read_batch_file, select_tracks
@@ -360,6 +360,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
         (state / 'store.json').write_text(json.dumps(_make_store_session_dict(profile)), encoding='utf-8')
         return Runtime.create(state, http=FakeHttp(world), clock=lambda: 1700000000.0, user_agent='HiroTest/1.0', store_state=state)
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_album_downloads_all_tracks_into_output_dir(self) -> None:
         world = BatchMockWorld()
         with tempfile.TemporaryDirectory() as tmp:
@@ -368,7 +369,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             out_dir = root / 'album_out'
             summary = rt.run(
                 'https://music.apple.com/jp/album/demo/9000',
-                'alac', str(out_dir), spck=SPCK, seed=SEED,
+                'alac', str(out_dir),
             )
             self.assertEqual(summary['mode'], 'batch')
             self.assertEqual(summary['collection']['catalog_source'], 'amp-catalog')
@@ -382,6 +383,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(world.dev_token_fetches, 1)
             self.assertEqual(world.cert_fetches, 1)
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_album_with_tracks_subset(self) -> None:
         world = BatchMockWorld()
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,7 +392,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             out_dir = root / 'subset'
             summary = rt.run(
                 'https://music.apple.com/jp/album/demo/9000',
-                'alac', str(out_dir), spck=SPCK, seed=SEED, tracks='1,3',
+                'alac', str(out_dir), tracks='1,3',
             )
             self.assertEqual(summary['total'], 2)
             self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['1001', '1003'])
@@ -398,6 +400,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertFalse((out_dir / 'Track Two.m4a').exists())
             self.assertTrue((out_dir / 'Track Three.m4a').is_file())
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_album_with_track_query_keeps_single_track_mode(self) -> None:
         world = BatchMockWorld()
         with tempfile.TemporaryDirectory() as tmp:
@@ -406,13 +409,14 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             out_file = root / 'single.m4a'
             summary = rt.run(
                 'https://music.apple.com/jp/album/demo/9000?i=1002',
-                'alac', str(out_file), spck=SPCK, seed=SEED,
+                'alac', str(out_file),
             )
             self.assertNotIn('mode', summary)
             self.assertEqual(summary['output'], str(out_file))
             self.assertTrue(out_file.is_file())
             self.assertFalse(any('/albums/' in u for u in world.requests))
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_playlist_paginates_and_downloads_all(self) -> None:
         world = BatchMockWorld()
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,7 +425,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             out_dir = root / 'pl_out'
             summary = rt.run(
                 'https://music.apple.com/jp/playlist/demo/pl.demo1',
-                'alac', str(out_dir), spck=SPCK, seed=SEED,
+                'alac', str(out_dir),
             )
             self.assertEqual(summary['succeeded_count'], 3)
             self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['2001', '2002', '2003'])
@@ -433,6 +437,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             with self.assertRaises(LinkError):
                 rt.run('https://music.apple.com/jp/artist/demo/5555')
 
+    @with_fixed_spc(SPCK, SEED)
     def test_batch_failure_does_not_abort_remaining_tracks_and_respects_overwrite(self) -> None:
         world = BatchMockWorld(fail_adam_ids={'1002'})
         with tempfile.TemporaryDirectory() as tmp:
@@ -444,7 +449,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             (out_dir / 'Track One.m4a').write_bytes(sentinel)
             summary = rt.run(
                 'https://music.apple.com/jp/album/demo/9000',
-                'alac', str(out_dir), spck=SPCK, seed=SEED,
+                'alac', str(out_dir),
             )
             self.assertEqual(summary['total'], 3)
             self.assertEqual(summary['succeeded_count'], 1)
@@ -455,12 +460,13 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
 
             summary2 = rt.run(
                 'https://music.apple.com/jp/album/demo/9000',
-                'alac', str(out_dir), spck=SPCK, seed=SEED, overwrite=True,
+                'alac', str(out_dir), overwrite=True,
             )
             self.assertEqual(summary2['succeeded_count'], 2)
             self.assertEqual(summary2['failed_count'], 1)
             self.assertNotEqual((out_dir / 'Track One.m4a').read_bytes(), sentinel)
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_batch_mixed_urls_and_invalid_entry_continues(self) -> None:
         world = BatchMockWorld()
         with tempfile.TemporaryDirectory() as tmp:
@@ -473,7 +479,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
                     'not-a-valid-url',
                     'https://music.apple.com/jp/album/demo/9000',
                 ],
-                'alac', str(out_dir), spck=SPCK, seed=SEED, tracks='2',
+                'alac', str(out_dir), tracks='2',
             )
             self.assertEqual(summary['mode'], 'batch')
             self.assertEqual(summary['total'], 3)

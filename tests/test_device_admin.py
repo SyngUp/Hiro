@@ -12,9 +12,8 @@ from unittest.mock import patch
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.file_key import derive_file_key_digest
 from hiro.auth.profile import DeviceProfile, hardware_hash as profile_hardware_hash
+from tests._fixtures_auth import encode_bound_state_file, serialize_state_body
 from hiro.auth.state_file import (
-    encode_bound_state_file,
-    serialize_state_body,
     state_file_profile_hash,
 )
 from hiro.device_admin import (
@@ -25,7 +24,7 @@ from hiro.device_admin import (
     show_device,
     verify_device,
 )
-from hiro.device_cli import main as device_cli_main
+from hiro.cli import main as device_cli_main
 from hiro.errors import ConfigError
 from hiro.identity import (
     DeviceIdentity,

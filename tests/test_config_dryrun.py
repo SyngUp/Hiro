@@ -201,7 +201,7 @@ def _make_fake_runtime(state_dir: Path, world: _InspectWorld, *, subscription_ac
         def _require_store_profile(self, store_state=None):
             return profile
 
-        def store_session(self, client=None):
+        def store_session(self):
             return session
 
         def open_sap(self, client, platform: str = "android"):
@@ -617,7 +617,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
         wrapped = io.TextIOWrapper(raw, encoding="gbk", errors="strict")
         payload = {"title": "You Move Me", "artist": "リック・アストリー"}
         with contextlib.redirect_stdout(wrapped):
-            cli._print_json(payload)
+            cli.print_json(payload)
             wrapped.flush()
         decoded = raw.getvalue().decode("gbk")
         parsed = json.loads(decoded)

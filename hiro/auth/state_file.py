@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import struct
 from dataclasses import dataclass
 
 from .adi_core import aes_block_encrypt, aes_block_decrypt
@@ -85,45 +84,6 @@ def parse_state_file(data: bytes) -> StateFileView:
     )
 
 
-def _append_record(out: bytearray, tag: int, value: bytes) -> None:
-    out += tag.to_bytes(4, 'big')
-    out += len(value).to_bytes(4, 'big')
-    out += value
-
-
-def serialize_state_body(state, padding: bytes, parameters: StateParameters | None = None) -> bytes:
-    """Serialize and mask a ``StateBody`` record block with explicit ``padding``."""
-    parameters = parameters or state_parameters()
-    secondary_size = len(state.secondary)
-    store = state.profile == 0xFFFFFFFFFFFFFFFF and secondary_size == 272
-    gsa = state.profile == 0xFFFFFFFFFFFFFFFE and secondary_size in (208, 384, 400)
-    if not (store or gsa):
-        raise ValueError('unsupported ADI profile or secondary size')
-    area_size = 8 + 60 + secondary_size + 32 + 8 + 5 * 8 + (12 if state.option is not None else 0)
-    unpadded = 12 + area_size
-    if len(padding) != (16 - unpadded % 16) % 16:
-        raise ValueError('incorrect ADI body padding length')
-    out = bytearray()
-    out += (1).to_bytes(4, 'big')
-    out += parameters.outer_tag.to_bytes(4, 'big')
-    out += area_size.to_bytes(4, 'big')
-    out += parameters.record_tags[0].to_bytes(4, 'big')
-    out += (8).to_bytes(4, 'big')
-    out += state.profile.to_bytes(8, 'big')
-    _append_record(out, parameters.record_tags[1], state.profile_data)
-    _append_record(out, parameters.record_tags[2], state.secondary)
-    _append_record(out, parameters.record_tags[3], state.encrypted_seed)
-    if state.option is not None:
-        out += parameters.record_tags[4].to_bytes(4, 'big')
-        out += (4).to_bytes(4, 'big')
-        out += int(state.option).to_bytes(4, 'big')
-    _append_record(out, parameters.record_tags[5], state.extra_data)
-    out += padding
-    for index in range(len(out)):
-        out[index] ^= parameters.field_mask[index % 16]
-    return bytes(out)
-
-
 def parse_state_body(encoded: bytes, parameters: StateParameters | None = None):
     """Unmask and parse a serialized ADI state body into a ``StateBody`` instance."""
     from .adi_state import StateBody
@@ -166,19 +126,6 @@ def parse_state_body(encoded: bytes, parameters: StateParameters | None = None):
         raise ValueError('missing or unsupported ADI body record')
     return StateBody(profile=profile, profile_data=profile_data, secondary=secondary,
                      encrypted_seed=encrypted_seed, extra_data=extra, option=option)
-
-def encode_state_file_body(body: bytes, key: bytes, iv: bytes) -> bytes:
-    """Encrypt a block-aligned state body under ``key`` and ``iv``."""
-    if not body or len(body) % 16:
-        raise ValueError('state-file body must contain complete AES blocks')
-    previous = bytes(iv)
-    out = bytearray(len(body))
-    for offset in range(0, len(body), 16):
-        block = bytes(body[offset + index] ^ STATE_BODY_OUTPUT_MASK[index] ^ previous[index]
-                      for index in range(16))
-        previous = aes_block_encrypt(key, block)
-        out[offset:offset + 16] = previous
-    return bytes(out)
 
 
 def decode_state_file_body(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
@@ -229,26 +176,6 @@ def derive_state_file_body_key(digest: bytes, parameters: StateParameters | None
     return bytes(key[index] ^ parameters.output_whitening[index] for index in range(16))
 
 
-def encode_bound_state_file(digest: bytes, body: bytes, version: int, prefix: bytes, iv: bytes,
-                            parameters: StateParameters | None = None) -> bytes:
-    """Encrypt, frame, and authenticate a complete bound ADI state file."""
-    parameters = parameters or state_parameters()
-    if version not in (1, 3):
-        raise ValueError('unsupported ADI state file version')
-    body_key = derive_state_file_body_key(digest, parameters)
-    ciphertext = encode_state_file_body(body, body_key, iv)
-    out = bytearray()
-    out += version.to_bytes(4, 'big')
-    out += len(prefix).to_bytes(4, 'big')
-    out += prefix
-    out += iv
-    out += ciphertext
-    out += bytes(20)
-    tag = compute_state_file_tag(bytes(out), derive_state_file_tag_key(digest))
-    out[-20:] = tag
-    return bytes(out)
-
-
 def decode_bound_state_file(digest: bytes, data: bytes, parameters: StateParameters | None = None) -> bytes:
     """Authenticate and decrypt a bound ADI state file using ``digest``."""
     parameters = parameters or state_parameters()
@@ -266,8 +193,3 @@ def state_file_profile_hash(name: str) -> int | None:
     if len(name) != 15 or not name.startswith('adi-') or not name.endswith('.pb'):
         raise ValueError('invalid ADI state-file name')
     return int(name[4:12], 16)
-
-
-def native_state_binding(profile_hash: int) -> int:
-    """Compute the 32-bit native binding identifier for ``profile_hash``."""
-    return (profile_hash + 0x6D50370C) & 0xFFFFFFFF

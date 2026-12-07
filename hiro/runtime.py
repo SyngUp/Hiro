@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
-import datetime
 import json
 import os
-import plistlib
 import tempfile
 import threading
 import time
@@ -30,7 +26,6 @@ from .backends.port import (
 )
 from .auth_types import SessionProfile
 from .errors import ConfigError, FpsError, LinkError, PlaylistError, service_error_hint
-from .identity import DeviceIdentity, identity_from_username
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media import TrackMetadata
 from .media_pipeline import (
@@ -288,34 +283,6 @@ class Runtime:
         target.write_text(json.dumps(data, indent=2), encoding='utf-8')
         return target
 
-    def load_json(self, name: str) -> dict:
-        """Load a JSON state file from ``state_dir``, raising ``ConfigError`` if absent."""
-        target = self._path(name)
-        if not target.exists():
-            raise ConfigError('missing state file: ' + name)
-        data = json.loads(target.read_text(encoding='utf-8'))
-        if Path(name).name == 'account.json' and isinstance(data, dict):
-            session = data.get('session')
-            if isinstance(session, str):
-                data['session'] = _parse_legacy_session(session)
-        return data
-
-    # ---- device ----
-    def identity(self) -> DeviceIdentity:
-        """Return the ``DeviceIdentity`` from ``identity.json`` or ``store-identity.json``."""
-        # Devices provisioned here keep a username; devices imported from a
-        # reference state directory keep only the store identity.
-        legacy = self._path('identity.json')
-        if legacy.exists():
-            data = self.load_json('identity.json')
-            # A reference-client identity.json carries device material but no
-            # account name; only Hiro's own file can name the account.
-            if isinstance(data, dict) and 'username' in data:
-                return identity_from_username(data['username'])
-        data = self.load_json('store-identity.json')
-        return DeviceIdentity(android_id=data.get('android_id', ''), guid=data['guid'],
-                              device_id=data.get('device_id', ''), origin='store')
-
     def device(self) -> DeviceProfile | None:
         """Load ``device.json`` as a ``DeviceProfile``, or return ``None`` if not provisioned."""
         target = self._path('device.json')
@@ -513,7 +480,7 @@ class Runtime:
                 'storefront': session.storefront,
                 'session': str(session_file)}
 
-    def store_session(self, client=None):
+    def store_session(self):
         """Load the persisted store session from ``state_dir / store.json``."""
         return load_store_session(self._path('store.json'))
 
@@ -605,7 +572,7 @@ class Runtime:
             session = (
                 load_store_session(Path(session_path).expanduser())
                 if session_path is not None
-                else self.store_session(client)
+                else self.store_session()
             )
         except ConfigError as exc:
             if not relogin:
@@ -851,7 +818,7 @@ class Runtime:
         new_session = (
             load_store_session(Path(ctx['session_path']).expanduser())
             if ctx.get('session_path') is not None
-            else self.store_session(ctx['client'])
+            else self.store_session()
         )
         store_profile = ctx['store_profile']
         if not new_session.guid and getattr(store_profile, 'guid', None):
@@ -1227,8 +1194,6 @@ class Runtime:
         adam_id: str,
         quality: str,
         target: Path,
-        spck: bytes | None = None,
-        seed: int | None = None,
         overwrite: bool = False,
         track_meta: CatalogTrack | None = None,
         embed_metadata: bool = True,
@@ -1336,7 +1301,6 @@ class Runtime:
                     try:
                         keys_by_uri[uri] = request_ckc(
                             client, session, uri, adam_id, certificate, effective_guid,
-                            spck=spck, seed=seed,
                             ckc=disp_ckc if (disp_ckc and len(unique_uris) == 1) else None,
                         )
                     except FpsError as exc:
@@ -1460,7 +1424,6 @@ class Runtime:
             try:
                 material = request_ckc(
                     client, session, media.key.uri, adam_id, certificate, store_profile.store_id,
-                    spck=spck, seed=seed,
                 )
             except FpsError as exc:
                 failure_info = classify_session_failure(error=exc)
@@ -1534,7 +1497,6 @@ class Runtime:
             }
 
     def run(self, url: str, quality: str = 'alac', out: str | None = None, *,
-            spck: bytes | None = None, seed: int | None = None,
             store_state=None, source: str = 'subplayback',
             session_path=None, cert_path=None,
             tracks: str | None = None, overwrite: bool = False,
@@ -1631,7 +1593,7 @@ class Runtime:
                     try:
                         result = self._execute_single_track(
                             ctx, link=track_link, adam_id=track.adam_id,
-                            quality=quality, target=target, spck=spck, seed=seed,
+                            quality=quality, target=target,
                             overwrite=overwrite, track_meta=track,
                             embed_metadata=embed_metadata, embed_artwork=embed_artwork,
                             artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
@@ -1726,7 +1688,7 @@ class Runtime:
             self._start_lease(ctx)
             result = self._execute_single_track(
                 ctx, link=link, adam_id=adam_id, quality=quality,
-                target=target, spck=spck, seed=seed, overwrite=overwrite,
+                target=target, overwrite=overwrite,
                 track_meta=single_meta,
                 embed_metadata=embed_metadata, embed_artwork=embed_artwork,
                 artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
@@ -1741,8 +1703,7 @@ class Runtime:
         return result
 
     def run_batch(self, urls: list[str] | tuple[str, ...], quality: str = 'alac',
-                  out: str | None = None, *, spck: bytes | None = None,
-                  seed: int | None = None, store_state=None,
+                  out: str | None = None, *, store_state=None,
                   source: str = 'subplayback', session_path=None,
                   cert_path=None, tracks: str | None = None,
                   overwrite: bool = False, name_template: str | None = None,
@@ -1879,7 +1840,7 @@ class Runtime:
                 try:
                     result = self._execute_single_track(
                         ctx, link=track_link, adam_id=adam_id,
-                        quality=quality, target=target, spck=spck, seed=seed,
+                        quality=quality, target=target,
                         overwrite=overwrite, track_meta=track_meta,
                         embed_metadata=embed_metadata, embed_artwork=embed_artwork,
                         artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
@@ -2050,45 +2011,6 @@ def _resolve_batch_output_dir(out: str | None) -> Path:
     target.mkdir(parents=True, exist_ok=True)
     return target
 
-def _json_safe(value):
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (bytes, bytearray)):
-        return base64.b64encode(bytes(value)).decode('ascii')
-    if isinstance(value, (datetime.datetime, datetime.date)):
-        return value.isoformat()
-    return value
-
-
-def _parse_legacy_session(value: str):
-    stripped = value.lstrip('\ufeff').strip()
-    if not stripped:
-        return value
-    candidates: list[bytes] = []
-    if stripped.startswith('<?xml') or stripped.startswith('<plist'):
-        candidates.append(stripped.encode('utf-8'))
-    if value.startswith('bplist'):
-        try:
-            candidates.append(value.encode('latin-1'))
-        except UnicodeEncodeError:
-            pass
-    compact = ''.join(stripped.split())
-    try:
-        decoded = base64.b64decode(compact, validate=True)
-        if decoded:
-            candidates.append(decoded)
-    except (ValueError, binascii.Error):
-        pass
-    for raw in candidates:
-        try:
-            parsed = plistlib.loads(raw)
-        except Exception:
-            continue
-        return _json_safe(parsed)
-    return value
-
 
 def _normalize_run_source(source: str) -> str:
     if source in ('subplayback', 'subplayback-dispatch'):
@@ -2197,7 +2119,3 @@ def _resolve_fps_certificate(
     _write_bytes_atomic(cache_path, fetched)
     return fetched, {'source': 'fetched', 'path': str(cache_path)}
 
-
-def _fps_certificate(runtime: 'Runtime', cert_path=None, *, http=None) -> bytes:
-    data, _meta = _resolve_fps_certificate(runtime, cert_path=cert_path, http=http)
-    return data

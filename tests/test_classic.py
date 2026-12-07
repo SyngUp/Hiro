@@ -15,13 +15,11 @@ from hiro.errors import ConfigError, MediaError, PlaylistError
 from hiro.media import (
     TrackMetadata,
     decrypt_classic_mp4,
-    is_faststart,
     list_classic_track_handlers,
     list_classic_track_samples,
-    read_mp4_metadata,
 )
+from tests._fixtures_mp4 import build_classic_mp4, is_faststart, read_mp4_metadata
 from hiro.media_pipeline import (
-    build_classic_mp4,
     download_and_decrypt_classic,
     part_path_for,
 )

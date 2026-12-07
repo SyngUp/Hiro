@@ -4,15 +4,11 @@ from __future__ import annotations
 import argparse
 import getpass
 from pathlib import Path
-import sys
 
-from . import __version__
 from .device_admin import (
-    DEFAULT_STOREFRONT,
     DEVICE_FILE,
     _mask_identifier,
     classify_guid_shape,
-    detect_directory_layout,
     export_device,
     import_device_dir,
     list_devices,
@@ -22,18 +18,16 @@ from .device_admin import (
     show_device,
     verify_device,
 )
-from .errors import ConfigError, HiroError
-from .log import emit_action_output, get_logger, print_json, setup_logging
+from .errors import ConfigError
+from .log import emit_action_output, get_logger, print_json
 from .runtime import Runtime
 
 DEFAULT_STATE = Path("state")
 _log = get_logger("device")
 
-
 def _resolve_target(args) -> str:
     explicit = getattr(args, "directory", None)
     return explicit if explicit else args.state
-
 
 def _device_new(args) -> int:
     runtime = Runtime.create(
@@ -58,7 +52,6 @@ def _device_new(args) -> int:
         f"device new: state={runtime.state_dir} | storefront={profile.storefront} | android_id={profile.android_id} | guid={guid_shape} ({guid_preview})",
     )
     return 0
-
 
 def _device_import(args) -> int:
     src = Path(args.directory).expanduser()
@@ -102,25 +95,21 @@ def _device_import(args) -> int:
     )
     return 0
 
-
 def _device_list(args) -> int:
     root = _resolve_target(args)
     devices = list_devices(root)
     print_json({"state_root": str(root), "count": len(devices), "devices": devices})
     return 0
 
-
 def _device_show(args) -> int:
     summary = show_device(_resolve_target(args))
     print_json(summary)
     return 0
 
-
 def _device_verify(args) -> int:
     result = verify_device(_resolve_target(args), adi_name=getattr(args, "name", None))
     print_json(result)
     return 0 if result["ok"] else 1
-
 
 def _device_export(args) -> int:
     result = export_device(
@@ -132,7 +121,6 @@ def _device_export(args) -> int:
     print_json(result)
     return 0
 
-
 def _device_remove(args) -> int:
     result = remove_device(_resolve_target(args), yes=getattr(args, "yes", False))
     emit_action_output(
@@ -141,7 +129,6 @@ def _device_remove(args) -> int:
         f"device remove: removed={result.get('removed')} | backup={result.get('backup')} | files={result.get('files_backed_up')}",
     )
     return 0
-
 
 def register_device_commands(
     subparsers,
@@ -265,7 +252,6 @@ def register_device_commands(
 
     return device
 
-
 def _read_password_argument(email: str | None, password_file: str | None) -> str | None:
     if not email:
         if password_file:
@@ -280,7 +266,6 @@ def _read_password_argument(email: str | None, password_file: str | None) -> str
             raise ConfigError(f"password file is empty: {password_file}")
         return text
     return getpass.getpass("Password: ")
-
 
 def _make_two_factor_callback(spec: str | None):
     if spec is None:
@@ -297,7 +282,6 @@ def _make_two_factor_callback(spec: str | None):
         return lambda: clean
     return lambda: input("Two-factor code: ").strip()
 
-
 def _add_remote_slot_arguments(parser: argparse.ArgumentParser, *, state_default: str) -> None:
     parser.add_argument("--state", default=state_default, help="Device state directory (default: state).")
     parser.add_argument("--store-state", default=None, help="Optional store device directory (device.json for AMD/SAP).")
@@ -313,7 +297,6 @@ def _add_remote_slot_arguments(parser: argparse.ArgumentParser, *, state_default
     parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     parser.add_argument("--timeout", type=float, default=25.0, help="HTTP timeout in seconds (default: 25).")
     parser.add_argument("--retries", type=int, default=1, help="HTTP retry count (default: 1).")
-
 
 def _device_slots(args) -> int:
     password = _read_password_argument(args.email, args.password_file)
@@ -337,7 +320,6 @@ def _device_slots(args) -> int:
     )
     print_json(result)
     return 0
-
 
 def _device_unbind(args) -> int:
     password = _read_password_argument(args.email, args.password_file)
@@ -377,78 +359,3 @@ def _device_unbind(args) -> int:
             f"device unbind: target={target_str} | pod={result.get('pod')} | method={result.get('method')} | status={result.get('http_status')}",
         )
     return 0
-
-
-def _add_logging_arguments(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
-    default = argparse.SUPPRESS if suppress_default else False
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        default=default,
-        help="Enable verbose DEBUG logging on stderr (includes sanitized HTTP requests).",
-    )
-    parser.add_argument(
-        "-q",
-        "--quiet",
-        action="store_true",
-        default=default,
-        help="Suppress progress logs on stderr (errors only).",
-    )
-
-
-def _add_json_argument(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
-    if "--json" in getattr(parser, "_option_string_actions", {}):
-        return
-    default = argparse.SUPPRESS if suppress_default else False
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        default=default,
-        help="Output full result as JSON on stdout instead of a concise summary.",
-    )
-
-
-def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            for subparser in action.choices.values():
-                _add_logging_arguments(subparser, suppress_default=True)
-                _add_json_argument(subparser, suppress_default=True)
-                _attach_logging_to_subparsers(subparser)
-
-
-def build_device_parser() -> argparse.ArgumentParser:
-    """Build the standalone CLI parser for `hiro device` identity commands."""
-    parser = argparse.ArgumentParser(prog="hiro", description="Hiro device identity management.")
-    parser.add_argument("--version", action="version", version=f"hiro {__version__}")
-    _add_logging_arguments(parser, suppress_default=False)
-    _add_json_argument(parser, suppress_default=False)
-    sub = parser.add_subparsers(dest="command", required=True)
-    register_device_commands(sub)
-    _attach_logging_to_subparsers(parser)
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Entry point for the standalone `hiro.device_cli` command runner."""
-    parser = build_device_parser()
-    args = parser.parse_args(argv)
-    setup_logging(
-        verbose=bool(getattr(args, 'verbose', False)),
-        quiet=bool(getattr(args, 'quiet', False)),
-    )
-    try:
-        return args.func(args)
-    except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 1
-    except HiroError as error:
-        _log.error("%s", error)
-        return 2
-    except Exception as exc:  # boundary: report and fail cleanly
-        _log.error("%s", exc)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

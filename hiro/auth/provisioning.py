@@ -168,21 +168,6 @@ def derive_end_payload_key(spim_ciphertext: bytes, trust_key: bytes, parameters:
     return aes_block_encrypt(parameters.key_derivation_key, intermediate)
 
 
-def decrypt_end_payload(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
-    """Decrypt a 256-byte PTM payload ciphertext with AES-CBC under ``key`` and ``iv``."""
-    if len(ciphertext) != 256:
-        raise ValueError('expected a 256-byte PTM payload')
-    previous = bytes(iv)
-    out = bytearray(256)
-    for offset in range(0, 256, 16):
-        block = ciphertext[offset:offset + 16]
-        plaintext = aes_block_decrypt(key, block)
-        for index in range(16):
-            out[offset + index] = plaintext[index] ^ previous[index]
-        previous = block
-    return bytes(out)
-
-
 def read_end_word(data: bytes, offset: int = 0) -> int:
     """Read an unsigned big-endian 32-bit word from ``data`` at ``offset``."""
     return int.from_bytes(data[offset:offset + 4], 'big')

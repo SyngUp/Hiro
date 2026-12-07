@@ -2,9 +2,9 @@ import unittest
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from tests._fixtures_auth import encrypt_block
 from hiro.auth.backend import (
     AES_SBOX,
-    encrypt_block,
     expand_aes128_key,
     recover_aes128_key,
 )

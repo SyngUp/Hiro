@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-from typing import Iterable
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -60,41 +59,9 @@ def cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     return dec.update(data) + dec.finalize()
 
 
-def cbc_encrypt_blockwise(key: bytes, iv: bytes, blocks: Iterable[bytes]) -> bytes:
-    """Encrypt 16-byte blocks independently with AES-CBC restarting from ``iv`` per block."""
-    # SAMPLE-AES (cbcs): each 16-byte block restarts the chain under the same IV.
-    key = require_key(key)
-    if len(iv) != BLOCK:
-        raise ValueError('IV must be 16 bytes')
-    out = bytearray()
-    for block in blocks:
-        if len(block) != BLOCK:
-            raise ValueError('blockwise CBC requires 16-byte blocks')
-        out += cbc_encrypt(key, iv, block)
-    return bytes(out)
-
-
-def cbc_decrypt_blockwise(key: bytes, iv: bytes, blocks: Iterable[bytes]) -> bytes:
-    """Decrypt 16-byte blocks independently with AES-CBC restarting from ``iv`` per block."""
-    key = require_key(key)
-    if len(iv) != BLOCK:
-        raise ValueError('IV must be 16 bytes')
-    out = bytearray()
-    for block in blocks:
-        if len(block) != BLOCK:
-            raise ValueError('blockwise CBC requires 16-byte blocks')
-        out += cbc_decrypt(key, iv, block)
-    return bytes(out)
-
-
 def sha1(data: bytes) -> bytes:
     """Return the raw SHA-1 digest of ``data``."""
     return hashlib.sha1(data).digest()
-
-
-def sha1_hex(data: bytes) -> str:
-    """Return the lowercase hexadecimal SHA-1 digest of ``data``."""
-    return hashlib.sha1(data).hexdigest()
 
 
 def sha256(data: bytes) -> bytes:

@@ -9,9 +9,8 @@ from pathlib import Path
 
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.file_key import derive_file_key_digest
+from tests._fixtures_auth import encode_bound_state_file, serialize_state_body
 from hiro.auth.state_file import (
-    encode_bound_state_file,
-    serialize_state_body,
     state_file_profile_hash,
 )
 from hiro.auth.state_probe import LAYOUT_MISMATCH_ERROR, probe

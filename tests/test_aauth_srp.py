@@ -1,6 +1,7 @@
 import unittest
 
-from hiro.auth.srp import GROUP_PRIME, SrpClient, SrpServer, encode_number, password_key
+from hiro.auth.srp import GROUP_PRIME, SrpClient, encode_number, password_key
+from tests._fixtures_auth import SrpServer
 
 
 class NumberTests(unittest.TestCase):

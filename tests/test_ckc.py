@@ -2,6 +2,7 @@ import unittest
 
 from hiro import ckc as ckc_mod
 from hiro.errors import CkcError
+from tests._fixtures_ckc import build_ckc_for_test
 from tests.helpers import fixture
 
 
@@ -14,7 +15,7 @@ class CkcRoundTripTests(unittest.TestCase):
         self.content_iv = bytes(range(48, 64))
 
     def test_round_trip_recovers_key_and_iv(self) -> None:
-        blob = ckc_mod.build_ckc_for_test(
+        blob = build_ckc_for_test(
             r1=self.r1, anti_replay_seed=self.seed, sk=self.sk,
             content_key=self.content_key, content_iv=self.content_iv,
         )
@@ -25,7 +26,7 @@ class CkcRoundTripTests(unittest.TestCase):
         self.assertEqual(result.iv, self.content_iv)
 
     def test_wrong_session_key_yields_garbage_not_exception(self) -> None:
-        blob = ckc_mod.build_ckc_for_test(
+        blob = build_ckc_for_test(
             r1=self.r1, anti_replay_seed=self.seed, sk=self.sk,
             content_key=self.content_key, content_iv=self.content_iv,
         )
@@ -35,7 +36,7 @@ class CkcRoundTripTests(unittest.TestCase):
         self.assertEqual(wrong.iv, self.content_iv)
 
     def test_wrong_r1_is_detected(self) -> None:
-        blob = ckc_mod.build_ckc_for_test(
+        blob = build_ckc_for_test(
             r1=self.r1, anti_replay_seed=self.seed, sk=self.sk,
             content_key=self.content_key, content_iv=self.content_iv,
         )
@@ -44,7 +45,7 @@ class CkcRoundTripTests(unittest.TestCase):
             ckc_mod.unwrap_ckc(message, r1=bytes(44), anti_replay_seed=self.seed, sk=self.sk)
 
     def test_truncated_container_rejected(self) -> None:
-        blob = ckc_mod.build_ckc_for_test(
+        blob = build_ckc_for_test(
             r1=self.r1, anti_replay_seed=self.seed, sk=self.sk,
             content_key=self.content_key, content_iv=self.content_iv,
         )

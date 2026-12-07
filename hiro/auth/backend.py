@@ -82,26 +82,11 @@ def _sub_bytes(state):
     return [AES_SBOX[byte] for byte in state]
 
 
-def _inv_sub_bytes(state):
-    inverse = [0] * 256
-    for index, value in enumerate(AES_SBOX):
-        inverse[value] = index
-    return [inverse[byte] for byte in state]
-
-
 def _shift_rows(state):
     out = list(state)
     for row in range(4):
         for column in range(4):
             out[row + 4 * column] = state[row + 4 * ((column + row) % 4)]
-    return out
-
-
-def _inv_shift_rows(state):
-    out = list(state)
-    for row in range(4):
-        for column in range(4):
-            out[row + 4 * column] = state[row + 4 * ((column - row) % 4)]
     return out
 
 
@@ -115,20 +100,6 @@ def _mix_columns(state):
         out[base + 2] = a[0] ^ a[1] ^ aes_multiply(a[2], 2) ^ aes_multiply(a[3], 3)
         out[base + 3] = aes_multiply(a[0], 3) ^ a[1] ^ a[2] ^ aes_multiply(a[3], 2)
     return out
-
-
-def encrypt_block(schedule, block: bytes) -> bytes:
-    """Encrypt a single 16-byte block using a pre-expanded AES-128 key schedule."""
-    state = add_round_key(list(block), schedule[0])
-    for round_index in range(1, 10):
-        state = _sub_bytes(state)
-        state = _shift_rows(state)
-        state = _mix_columns(state)
-        state = add_round_key(state, schedule[round_index])
-    state = _sub_bytes(state)
-    state = _shift_rows(state)
-    state = add_round_key(state, schedule[10])
-    return bytes(state)
 
 
 def recover_aes128_key(current: bytes) -> bytes:

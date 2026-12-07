@@ -18,7 +18,7 @@ from hiro.auth.gsa import (
     two_factor_state,
     VerificationOptions,
 )
-from hiro.auth.srp import SrpServer
+from tests._fixtures_auth import SrpServer
 
 ANISETTE = {
     'X-Apple-I-MD': 'md',

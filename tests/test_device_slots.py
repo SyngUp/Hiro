@@ -21,7 +21,7 @@ from hiro.device_admin import (
     resolve_device_slot_urls,
     resolve_store_pod,
 )
-from hiro.device_cli import main as device_cli_main
+from hiro.cli import main as device_cli_main
 from hiro.errors import ConfigError, NetError
 from hiro.net import Response
 

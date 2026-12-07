@@ -69,10 +69,6 @@ DEFAULT_STATE = Path('state')
 _log = get_logger('cli')
 
 
-def _print_json(payload: object) -> None:
-    """Print JSON payload to stdout, falling back cleanly on strict legacy encodings."""
-    print_json(payload)
-
 
 def _format_login_summary(result: dict[str, Any]) -> str:
     storefront = str(result.get("storefront") or "")
@@ -168,12 +164,12 @@ def _identity(args) -> int:
         if args.username
         else build_identity(args.android_id)
     )
-    _print_json(identity.to_dict())
+    print_json(identity.to_dict())
     return 0
 
 
 def _link(args) -> int:
-    _print_json(parse_link(args.url).to_dict())
+    print_json(parse_link(args.url).to_dict())
     return 0
 
 
@@ -747,7 +743,7 @@ def _run_inspect(
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
         }
-    _print_json(summary)
+    print_json(summary)
     return 1 if failed else 0
 
 
@@ -860,7 +856,7 @@ def _doctor(args) -> int:
         from .net import HttpClient
         http = HttpClient(timeout=timeout, proxy=args.proxy, cafile=args.cacert,
                           insecure=args.insecure, retries=retries)
-        _print_json(probe_endpoints(http))
+        print_json(probe_endpoints(http))
         return 0
     from .doctor import build_doctor_report
     report = build_doctor_report(
@@ -868,7 +864,7 @@ def _doctor(args) -> int:
         cert_path=getattr(args, 'cert', None),
         selftest=bool(getattr(args, 'selftest', False)),
     )
-    _print_json(report)
+    print_json(report)
     return 0
 
 
@@ -879,7 +875,7 @@ def _session_show(args) -> int:
         state=getattr(args, "state", str(DEFAULT_STATE)),
     )
     summary = summarize_session_file(target)
-    _print_json(summary)
+    print_json(summary)
     return 0
 
 
@@ -900,7 +896,7 @@ def _session_check(args) -> int:
         timeout=timeout,
         retries=retries,
     )
-    _print_json(result)
+    print_json(result)
     if not result.get("valid", False):
         _log.error(
             "session check failed (%s): %s",

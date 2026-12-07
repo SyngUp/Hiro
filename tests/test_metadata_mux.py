@@ -19,7 +19,7 @@ from cryptography.x509.oid import NameOID
 from hiro import spc as spc_mod
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.profile import DeviceProfile
-from hiro.ckc import build_ckc_for_test
+from tests._fixtures_ckc import build_ckc_for_test, with_fixed_spc
 from hiro.errors import ConfigError, FpsError
 from hiro.identity import build_identity
 from hiro.live import (
@@ -40,12 +40,10 @@ from hiro.media import (
     TrackMetadata,
     _pack_box,
     detect_image_type,
-    is_faststart,
     list_top_level_boxes,
-    read_mp4_metadata,
-    remux_mp4_bytes,
 )
-from hiro.media_pipeline import build_box, build_init, build_segment, finalize_m4a_file
+from hiro.media_pipeline import finalize_m4a_file
+from tests._fixtures_mp4 import build_box, build_init, build_segment, is_faststart, read_mp4_metadata, remux_mp4_bytes
 from hiro.runtime import Runtime
 from hiro.urls import (
     DEFAULT_NAME_TEMPLATE,
@@ -431,6 +429,7 @@ class RuntimeMetadataMuxIntegrationTests(unittest.TestCase):
         (state / 'fps_cert.der').write_bytes(TEST_CERT)
         return _TestRuntime.create(state, http=_FakeHttp(handler), clock=lambda: 1700000000.0, user_agent='HiroTest/1.0', store_state=state)
 
+    @with_fixed_spc(SPCK, SEED)
     def test_album_downloads_embed_tags_cached_artwork_name_template_and_lyrics_fallback(self) -> None:
         init_bytes = build_init()
         samples = [bytes((i * 3) & 0xFF for i in range(48))]
@@ -479,7 +478,7 @@ class RuntimeMetadataMuxIntegrationTests(unittest.TestCase):
             out_dir = root / 'album'
             summary = rt.run(
                 'https://music.apple.com/jp/album/demo/9001',
-                'alac', str(out_dir), spck=SPCK, seed=SEED,
+                'alac', str(out_dir),
             )
             self.assertEqual(summary['succeeded_count'], 2)
             # Artwork cached once across both tracks in the album
@@ -504,7 +503,7 @@ class RuntimeMetadataMuxIntegrationTests(unittest.TestCase):
             out_dir2 = root / 'album_lyrics'
             summary2 = rt.run(
                 'https://music.apple.com/jp/album/demo/9001',
-                'alac', str(out_dir2), spck=SPCK, seed=SEED, tracks='1',
+                'alac', str(out_dir2), tracks='1',
                 name_template='{track:02d} - {artist} - {title}',
                 media_user_token='valid-mut',
             )

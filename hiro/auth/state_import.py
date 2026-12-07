@@ -102,21 +102,3 @@ def profile_from(identity: StoreIdentity, state: StateBody, storefront: str) -> 
                          local_user_hash=identity.local_user_hash,
                          routing_info=identity.routing_info,
                          platform_name=platform_name)
-
-
-def import_store_profile(directory, name: str = STATE_NAME, *,
-                         storefront: str = "143441-1,29") -> DeviceProfile:
-    """Build a device profile from a reference store state directory."""
-    identity, state = load_state_directory(directory, name, require_store=True)
-    return profile_from(identity, state, storefront)
-
-
-def import_device_profile(directory, name: str = STATE_NAME, *,
-                          storefront: str = "143441-1,29") -> DeviceProfile:
-    """Build a device profile from any reference state directory.
-
-    GrandSlam (macOS/Android) directories carry the anisette inputs the login
-    path needs, so they are accepted alongside store profiles.
-    """
-    identity, state = load_state_directory(directory, name)
-    return profile_from(identity, state, storefront)

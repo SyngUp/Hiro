@@ -8,10 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hiro import cli, device_cli
+from hiro import cli
 from hiro.auth.adi_state import PROFILE_STORE
 from hiro.backends.port import DeviceProfile
-from hiro.media_pipeline import build_classic_mp4
+from tests._fixtures_mp4 import build_classic_mp4
 from hiro.identity import build_identity
 from hiro.log import REDACTED, print_stdout, setup_logging
 from hiro.runtime import Runtime
@@ -248,20 +248,20 @@ class OutputPolicyTests(unittest.TestCase):
 
             out_imp = io.StringIO()
             with contextlib.redirect_stdout(out_imp):
-                rc_imp = device_cli.main(["device", "import", str(src_hiro), "--state", str(dst_hiro)])
+                rc_imp = cli.main(["device", "import", str(src_hiro), "--state", str(dst_hiro)])
             self.assertEqual(rc_imp, 0)
             self.assertIn("device import:", out_imp.getvalue())
             self.assertNotIn("{", out_imp.getvalue())
 
             out_list = io.StringIO()
             with contextlib.redirect_stdout(out_list):
-                rc_list = device_cli.main(["device", "list", str(root)])
+                rc_list = cli.main(["device", "list", str(root)])
             self.assertEqual(rc_list, 0)
             self.assertGreaterEqual(json.loads(out_list.getvalue())["count"], 1)
 
             out_rm = io.StringIO()
             with contextlib.redirect_stdout(out_rm):
-                rc_rm = device_cli.main(["device", "remove", "--state", str(dst_hiro), "--yes"])
+                rc_rm = cli.main(["device", "remove", "--state", str(dst_hiro), "--yes"])
             self.assertEqual(rc_rm, 0)
             self.assertIn("device remove:", out_rm.getvalue())
             self.assertNotIn("{", out_rm.getvalue())
@@ -299,7 +299,7 @@ class OutputPolicyTests(unittest.TestCase):
         with patch("hiro.device_cli.Runtime.create", return_value=_FakeRuntime()):
             out_new = io.StringIO()
             with contextlib.redirect_stdout(out_new):
-                rc_new = device_cli.main(["device", "new", "--username", "bob"])
+                rc_new = cli.main(["device", "new", "--username", "bob"])
             self.assertEqual(rc_new, 0)
             self.assertIn("device new:", out_new.getvalue())
             self.assertNotIn("{", out_new.getvalue())

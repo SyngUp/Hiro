@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .. import login_flow
 from .. import session as session_mod
-from ..auth.gsa import AUTOMATIC, SMS, TRUSTED_DEVICE, GrandSlamClient, VerificationOptions  # re-exported
+from ..auth.gsa import SMS, GrandSlamClient, VerificationOptions  # re-exported
 from ..auth.profile import DeviceProfile, provision_store
 from ..auth.sap_driver import open_sap_session
 from ..auth.store import (  # noqa: F401 - re-exported for the app layer

@@ -21,10 +21,12 @@ from hiro import sbsync as sbsync_mod
 from hiro import spc as spc_mod
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.profile import DeviceProfile
-from hiro.ckc import build_ckc_for_test
+from tests._fixtures_ckc import build_ckc_for_test, with_fixed_spc
+from tests._fixtures_misc import lease_is_expired
 from hiro.errors import PlaylistError
 from hiro.identity import build_identity
-from hiro.media_pipeline import build_init, build_segment
+from tests._fixtures_mp4 import build_init, build_segment
+from tests._fixtures_sbsync import DEFAULT_TLV10
 from hiro.runtime import Runtime
 from hiro.subplayback import (
     LEASE_ACTION_RENEW,
@@ -221,7 +223,7 @@ class LeaseLifecycleApiTests(unittest.TestCase):
         self.assertTrue(dec1['mac_ok'])
         self.assertEqual(int.from_bytes(dec1['tlvs'][0]['val'], 'big'), SYNC_TYPE_LEASE)
         self.assertEqual(dec1['tlvs'][6]['val'], TEST_IN60)
-        self.assertNotEqual(dec1['tlvs'][10]['val'], sbsync_mod.DEFAULT_TLV10)
+        self.assertNotEqual(dec1['tlvs'][10]['val'], DEFAULT_TLV10)
 
         # 2) lease_renew without adam_id
         renewed = lease_renew(store, session, profile, state, now=1850.0)
@@ -252,7 +254,7 @@ class LeaseLifecycleApiTests(unittest.TestCase):
         self.assertIsNone(state.sub_key_bag)
         self.assertIsNone(state.last_document)
         self.assertFalse(state.needs_renew(now=2700.0))
-        self.assertTrue(state.is_expired(now=2700.0))
+        self.assertTrue(lease_is_expired(state, now=2700.0))
 
         # Repeat stop preserves original stopped_at
         lease_stop(state, now=2800.0)
@@ -427,6 +429,7 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
         )
         return rt, store_dir, sess_path, cert_path
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_batch_with_lease_start_renew_and_stop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -451,8 +454,6 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
                     ],
                     'alac',
                     str(tmp / 'out'),
-                    spck=SPCK,
-                    seed=SEED,
                     store_state=store_dir,
                     session_path=sess_path,
                     cert_path=cert_path,
@@ -478,6 +479,7 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
             self.assertEqual(lease_info['renew_count'], 1)
             self.assertTrue(lease_info['has_sub_key_bag'])
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_batch_default_lease_false_sends_no_lease_requests(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -490,8 +492,6 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
                 ['https://music.apple.com/jp/song/first/1001'],
                 'alac',
                 str(tmp / 'out'),
-                spck=SPCK,
-                seed=SEED,
                 store_state=store_dir,
                 session_path=sess_path,
                 cert_path=cert_path,
@@ -503,6 +503,7 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
             self.assertEqual(events, [('track', '1001')])
             self.assertIsNone(summary['lease'])
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_batch_finally_stops_lease_on_fatal_exception(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -527,8 +528,6 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
                         ['https://music.apple.com/jp/song/first/1001'],
                         'alac',
                         str(tmp / 'out'),
-                        spck=SPCK,
-                        seed=SEED,
                         store_state=store_dir,
                         session_path=sess_path,
                         cert_path=cert_path,
@@ -545,6 +544,7 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
             self.assertEqual(stopped_states[0].stop_mode, 'local')
             self.assertIsNone(stopped_states[0].sub_key_bag)
 
+    @with_fixed_spc(SPCK, SEED)
     def test_single_run_with_lease_and_partial_batch_failure_still_stops(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -557,8 +557,6 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
                 'https://music.apple.com/jp/song/solo/1001',
                 'alac',
                 str(tmp / 'solo.m4a'),
-                spck=SPCK,
-                seed=SEED,
                 store_state=store_dir,
                 session_path=sess_path,
                 cert_path=cert_path,
@@ -580,8 +578,6 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
                 ],
                 'alac',
                 str(tmp / 'out_partial'),
-                spck=SPCK,
-                seed=SEED,
                 store_state=store_dir,
                 session_path=sess_path,
                 cert_path=cert_path,
@@ -616,6 +612,7 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
             self.assertFalse(summary['active'])
             self.assertEqual(events, [])
 
+    @with_fixed_spc(SPCK, SEED)
     def test_run_collection_album_with_lease_start_renew_stop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -636,8 +633,6 @@ class RuntimeLeaseIntegrationTests(unittest.TestCase):
                     'https://music.apple.com/jp/album/lease-album/9000',
                     'alac',
                     str(tmp / 'album_out'),
-                    spck=SPCK,
-                    seed=SEED,
                     store_state=store_dir,
                     session_path=sess_path,
                     cert_path=cert_path,

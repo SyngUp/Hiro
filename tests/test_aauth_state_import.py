@@ -5,10 +5,10 @@ import unittest
 from pathlib import Path
 
 from hiro.auth.file_key import derive_file_key_digest
-from hiro.auth.state_file import encode_bound_state_file, parse_state_body, serialize_state_body
+from hiro.auth.state_file import parse_state_body
+from tests._fixtures_auth import encode_bound_state_file, import_store_profile, serialize_state_body
 from hiro.auth.state_import import (
     StoreIdentity,
-    import_store_profile,
     load_state_directory,
     parse_store_identity,
 )
@@ -118,8 +118,9 @@ class StateDirectoryTest(unittest.TestCase):
     def test_non_store_profile_rejected(self) -> None:
         import dataclasses
         from hiro.auth.file_key import derive_file_key_digest as derive
-        from hiro.auth.state_file import encode_bound_state_file as encode
-        from hiro.auth.state_file import parse_state_body, serialize_state_body
+        from tests._fixtures_auth import encode_bound_state_file as encode
+        from hiro.auth.state_file import parse_state_body
+        from tests._fixtures_auth import serialize_state_body
         # The vector body is a store profile; switch to a GSA profile so
         # serialize_state_body can frame it, then require the loader to refuse it.
         body = dataclasses.replace(

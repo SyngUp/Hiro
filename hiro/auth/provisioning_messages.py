@@ -110,9 +110,3 @@ def encrypt_response_body(plaintext: bytes, key: bytes, nonce: bytes) -> bytes:
         previous = aes_block_encrypt(key, block)
         out[offset:offset + 16] = previous
     return bytes(out)
-
-
-def encrypt_response(plaintext: bytes, key: bytes, nonce: bytes, parameter: bytes,
-                     suffix: bytes) -> bytes:
-    """Encrypt ``plaintext`` and append its SHA-256 payload digest."""
-    return make_payload(encrypt_response_body(plaintext, key, nonce), parameter, suffix)

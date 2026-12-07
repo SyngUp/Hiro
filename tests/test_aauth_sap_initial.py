@@ -3,9 +3,9 @@ import unittest
 import hashlib
 import hmac as hmac_module
 
+from tests._fixtures_auth import decode_initial_oaep
 from hiro.auth.sap_initial import (
     assemble_initial_request,
-    decode_initial_oaep,
     encode_initial_oaep,
     encrypt_initial_payload,
     hmac_sha1,

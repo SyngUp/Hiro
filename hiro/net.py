@@ -13,7 +13,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
-from .errors import ClockError, NetError, ssl_error_hint
+from .errors import NetError, ssl_error_hint
 from .log import get_logger, sanitize_url
 
 DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -187,10 +187,9 @@ class Response:
 
 class Clock:
     """Thread-safe wall clock synchronized against HTTP ``Date`` response headers."""
-    def __init__(self, offset: float = 0.0, tolerance: float = 25.0) -> None:
+    def __init__(self, offset: float = 0.0) -> None:
         self._lock = threading.Lock()
         self.offset = float(offset)
-        self.tolerance = float(tolerance)
 
     def now(self) -> float:
         """Return the current estimated server Unix timestamp in seconds."""
@@ -216,15 +215,6 @@ class Clock:
         with self._lock:
             self.offset = offset
             return self.offset
-
-    def require(self) -> float:
-        """Return synchronized server time or raise :class:`ClockError` if skew exceeds tolerance."""
-        with self._lock:
-            offset = self.offset
-            if abs(offset) > self.tolerance:
-                raise ClockError('local clock is too far from the server clock',
-                                 offset=round(offset, 1))
-            return time.time() + offset
 
 
 class HttpClient:

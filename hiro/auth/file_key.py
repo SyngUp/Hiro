@@ -24,7 +24,6 @@ FILE_KEY_REDUCTION_TO_HASH_MASK = _table('file_key_reduction_to_hash_mask')
 
 STATE_SIZE = 319
 TABLE_SIZE = 128
-PREPARED_SIZE = 255
 
 
 def _byte(value: int) -> int:
@@ -129,14 +128,6 @@ def mix_file_key_input(data: bytearray, steps: int = 256) -> None:
         second = _rotl8(data[_wrapped(step, 37, size)], 6)
         third = _rotl8(data[_wrapped(step, 177, size)], 5)
         data[slot] ^= first ^ second ^ third
-
-
-def reduce_file_key_state(data: bytearray, state, tables) -> None:
-    """Fold ``tables`` and ``state`` into ``data`` and mix the reduced buffer."""
-    fold_file_key_bytes(data, tables[:64])
-    fold_file_key_bytes(data, tables[64:])
-    fold_file_key_bytes(data, state)
-    mix_file_key_input(data)
 
 
 def _reduction_input(bias) -> bytearray:

@@ -12,21 +12,17 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 from . import m3u8 as playlist_mod
-from .crypto import BLOCK, cbc_encrypt
 from .errors import ConfigError, MediaError, NetError, PlaylistError
 from .log import format_bytes, get_logger, sanitize_url
 from .media import (
-    Box,
     FASTSTART_HEAD_TYPES,
     TrackMetadata,
     _patch_moov_chunk_offsets,
     decrypt_classic_mp4,
     decrypt_fragment,
-    find_path,
     is_faststart_boxes,
     iter_boxes,
     list_top_level_boxes,
-    parse_tenc,
     parse_tenc_entries,
     patch_mfra_offsets,
     patch_moof_base_offsets,
@@ -81,15 +77,6 @@ def _require_tenc_entries(init: bytes) -> dict:
     if not any(entry.get('is_protected') for entry in entries.values()):
         raise MediaError('init segment does not declare protected samples')
     return entries
-
-
-def decrypt_media(init: bytes, segments, key: bytes, iv: bytes | None = None, *, strip: bool = True) -> bytes:
-    """Decrypt an init segment and sequence of fMP4 segments into an in-memory byte buffer."""
-    tencs = _require_tenc_entries(init)
-    out = bytearray(strip_protection(init) if strip else init)
-    for segment in segments:
-        out += decrypt_segment(segment, key, tencs, iv)
-    return bytes(out)
 
 
 def part_path_for(path) -> Path:
@@ -231,40 +218,6 @@ def finalize_m4a_file(
         os.replace(tmp, target)
     except BaseException:
         _cleanup_part(tmp)
-        raise
-    return target
-
-
-def write_plaintext(
-    path,
-    init: bytes,
-    segments,
-    key: bytes,
-    iv: bytes | None = None,
-    *,
-    strip: bool = True,
-    overwrite: bool = False,
-    keep_part_on_error: bool = False,
-    metadata: TrackMetadata | None = None,
-    faststart: bool = False,
-) -> Path:
-    """Decrypt media in memory and atomically write the output file with optional M4A metadata."""
-    target = Path(path)
-    _check_output_target(target, overwrite=overwrite)
-    data = decrypt_media(init, segments, key, iv, strip=strip)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    part = part_path_for(target)
-    try:
-        with part.open('wb') as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if faststart or (metadata is not None and not metadata.is_empty()):
-            finalize_m4a_file(part, metadata=metadata, faststart=faststart)
-        _commit_part(part, target, overwrite=overwrite)
-    except BaseException:
-        if not keep_part_on_error:
-            _cleanup_part(part)
         raise
     return target
 
@@ -716,156 +669,3 @@ def download_and_decrypt_classic(
         'metadata_applied': bool(apply_meta),
     }
     return target, info
-
-
-def build_classic_mp4(
-    *,
-    audio_samples: list[bytes] | None = None,
-    audio_key: bytes | None = None,
-    audio_iv: bytes | None = None,
-    video_samples: list[bytes] | None = None,
-    video_key: bytes | None = None,
-    video_iv: bytes | None = None,
-    subtitle_samples: list[bytes] | None = None,
-    subtitle_key: bytes | None = None,
-    subtitle_iv: bytes | None = None,
-    use_co64: bool = False,
-) -> bytes:
-    """Build a synthetic encrypted non-fragmented Classic MP4/M4V container for offline tests."""
-    from .media import CLASSIC_VIDEO_CHUNK, CLASSIC_VIDEO_OFFSET, CLASSIC_VIDEO_STRIDE
-
-    def _enc_full(sample: bytes, k: bytes, iv: bytes) -> bytes:
-        nblk = (len(sample) // BLOCK) * BLOCK
-        return (cbc_encrypt(k, iv, sample[:nblk]) if nblk else b'') + sample[nblk:]
-
-    def _enc_video(sample: bytes, k: bytes, iv: bytes) -> bytes:
-        buf = bytearray(sample)
-        chunks: list[tuple[int, int]] = []
-        pos = CLASSIC_VIDEO_OFFSET
-        while pos < len(buf):
-            nblk = (min(CLASSIC_VIDEO_CHUNK, len(buf) - pos) // BLOCK) * BLOCK
-            if nblk > 0:
-                chunks.append((pos, nblk))
-            pos += CLASSIC_VIDEO_STRIDE
-        if chunks:
-            cat = b''.join(bytes(buf[p : p + n]) for p, n in chunks)
-            ct = cbc_encrypt(k, iv, cat)
-            cur = 0
-            for p, n in chunks:
-                buf[p : p + n] = ct[cur : cur + n]
-                cur += n
-        return bytes(buf)
-
-    tracks_spec: list[tuple[bytes, str, list[bytes]]] = []
-    if video_samples is not None and video_key is not None and video_iv is not None:
-        tracks_spec.append((b'vide', 'drmi', [_enc_video(s, video_key, video_iv) for s in video_samples]))
-    if audio_samples is not None and audio_key is not None and audio_iv is not None:
-        tracks_spec.append((b'soun', 'drms', [_enc_full(s, audio_key, audio_iv) for s in audio_samples]))
-    if subtitle_samples is not None and subtitle_key is not None and subtitle_iv is not None:
-        tracks_spec.append((b'clcp', 'c608', [_enc_full(s, subtitle_key, subtitle_iv) for s in subtitle_samples]))
-    if not tracks_spec:
-        raise ValueError('build_classic_mp4 requires at least one track')
-
-    ftyp = build_box('ftyp', b'M4V ' + (0).to_bytes(4, 'big') + b'M4V mp42isom')
-
-    def _build_moov(chunk_offsets: list[int]) -> bytes:
-        traks = bytearray()
-        for idx, (handler, entry_4cc, enc_samples) in enumerate(tracks_spec):
-            hdlr_payload = (0).to_bytes(4, 'big') + (0).to_bytes(4, 'big') + handler + bytes(12)
-            hdlr = build_box('hdlr', hdlr_payload)
-            sinf = build_box('sinf', build_box('frma', (b'avc1' if entry_4cc == 'drmi' else b'mp4a')))
-            sample_entry = build_box(entry_4cc, bytes(8) + sinf)
-            stsd = build_box('stsd', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + sample_entry)
-            stsz_payload = (0).to_bytes(4, 'big') + (0).to_bytes(4, 'big') + len(enc_samples).to_bytes(4, 'big')
-            for s in enc_samples:
-                stsz_payload += len(s).to_bytes(4, 'big')
-            stsz = build_box('stsz', stsz_payload)
-            stsc_payload = (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + len(enc_samples).to_bytes(4, 'big') + (1).to_bytes(4, 'big')
-            stsc = build_box('stsc', stsc_payload)
-            if use_co64:
-                co_box = build_box('co64', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + chunk_offsets[idx].to_bytes(8, 'big'))
-            else:
-                co_box = build_box('stco', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + chunk_offsets[idx].to_bytes(4, 'big'))
-            stbl = build_box('stbl', stsd + stsz + stsc + co_box)
-            minf = build_box('minf', stbl)
-            mdia = build_box('mdia', hdlr + minf)
-            traks += build_box('trak', mdia)
-        return build_box('moov', bytes(traks))
-
-    dummy_moov = _build_moov([0] * len(tracks_spec))
-    mdat_data_start = len(ftyp) + len(dummy_moov) + 8
-    offsets: list[int] = []
-    mdat_payload = bytearray()
-    for _h, _e, enc_samples in tracks_spec:
-        offsets.append(mdat_data_start + len(mdat_payload))
-        for s in enc_samples:
-            mdat_payload += s
-    moov = _build_moov(offsets)
-    assert len(moov) == len(dummy_moov)
-    mdat = build_box('mdat', bytes(mdat_payload))
-    return ftyp + moov + mdat
-
-
-def build_box(box_type: str, payload: bytes) -> bytes:
-    """Build a standard 8-byte-header ISO BMFF box from its 4CC type and payload."""
-    return (8 + len(payload)).to_bytes(4, 'big') + box_type.encode('ascii') + payload
-
-
-def build_tenc(crypt_blocks: int = 0, skip_blocks: int = 0, iv_size: int = 16) -> bytes:
-    """Build a synthetic ``tenc`` box for test fixtures."""
-    payload = bytearray(24)
-    payload[0] = 0          # version 0
-    payload[6] = 1          # default_isProtected
-    payload[7] = iv_size    # default_Per_Sample_IV_Size
-    payload[8:24] = bytes(range(16))
-    return build_box('tenc', bytes(payload))
-
-
-def build_init(video: bool = False) -> bytes:
-    """Build a minimal protected fMP4 initialization segment for tests."""
-    # ftyp + moov/trak/mdia/minf/stbl/stsd/<entry>/sinf/schi/tenc
-    entry_type = 'encv' if video else 'enca'
-    sinf = build_box('sinf', build_box('schi', build_tenc()))
-    sample_entry = build_box(entry_type, bytes(8) + sinf)
-    stsd = build_box('stsd', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + sample_entry)
-    stbl = build_box('stbl', stsd)
-    minf = build_box('minf', stbl)
-    mdia = build_box('mdia', minf)
-    trak = build_box('trak', mdia)
-    moov = build_box('moov', trak)
-    ftyp = build_box('ftyp', b'iso6' + (0).to_bytes(4, 'big') + b'iso6mp41')
-    return ftyp + moov
-
-
-def build_segment(samples, key: bytes, iv: bytes = bytes(16)) -> bytes:
-    """Build a minimal encrypted fMP4 media segment (``moof`` + ``mdat``) for tests."""
-    # One trun with per-sample sizes plus a senc with per-sample IVs.
-    encrypted = bytearray()
-    sizes = []
-    for sample in samples:
-        aligned = len(sample) // BLOCK * BLOCK
-        cipher = (cbc_encrypt(key, iv, sample[:aligned]) if aligned else b'') + sample[aligned:]
-        encrypted += cipher
-        sizes.append(len(cipher))
-    trun_payload = bytearray()
-    trun_payload += bytes([0, 0x00, 0x02, 0x01])  # version 0, flags: data-offset + sample-size
-    trun_payload += len(sizes).to_bytes(4, 'big')
-    data_offset = 0  # patched below once the moof size is known
-    trun_payload += data_offset.to_bytes(4, 'big', signed=True)
-    for size in sizes:
-        trun_payload += size.to_bytes(4, 'big')
-    senc_payload = bytearray()
-    senc_payload += bytes([0, 0, 0, 0])
-    senc_payload += len(sizes).to_bytes(4, 'big')
-    for _ in sizes:
-        senc_payload += iv
-    traf = build_box('traf', build_box('trun', bytes(trun_payload)) + build_box('senc', bytes(senc_payload)))
-    moof = build_box('moof', traf)
-    # data offset is relative to the start of the moof
-    data_offset = len(moof) + 8
-    patched = bytearray(trun_payload)
-    patched[8:12] = data_offset.to_bytes(4, 'big', signed=True)
-    traf = build_box('traf', build_box('trun', bytes(patched)) + build_box('senc', bytes(senc_payload)))
-    moof = build_box('moof', traf)
-    mdat = build_box('mdat', bytes(encrypted))
-    return moof + mdat

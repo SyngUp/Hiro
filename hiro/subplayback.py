@@ -19,7 +19,6 @@ SYNC_TYPE_LEASE = 308
 
 LEASE_ACTION_START = 'lease-start'
 LEASE_ACTION_RENEW = 'lease-renew'
-LEASE_ACTION_DOWNLOAD = 'lease-download'
 DEFAULT_LEASE_RENEW_BUFFER_SECONDS = 60.0
 
 
@@ -41,12 +40,6 @@ class LeaseState:
     sub_key_bag_bytes: int = 0
     last_document: dict | None = field(default=None, repr=False)
 
-    def is_expired(self, now: float | None = None) -> bool:
-        """Return True when the lease is inactive or past its expiration timestamp."""
-        if not self.active or self.expires_at <= 0.0:
-            return True
-        current = time.time() if now is None else float(now)
-        return current >= self.expires_at
 
     def needs_renew(
         self,
@@ -82,36 +75,16 @@ def build_sbsync(
     profile,
     dsid,
     sync_type: int = SYNC_TYPE_TRACK,
-    *,
-    machine_id18: bytes | None = None,
-    context: bytes | None = None,
-    timestamp: int | None = None,
-    nonce4: bytes | None = None,
-    tlv8: bytes | None = None,
-    tlv9: bytes | None = None,
-    tlv10: bytes | None = None,
-    tlv11: bytes | None = None,
 ) -> bytes:
     """Return a 708-byte sbsync packet bound to this profile and dsid."""
     if dsid is None or str(dsid).strip() == '':
         raise ValueError('dsid is required for sbsync generation')
-    effective_mid18 = (
-        bytes(machine_id18)
-        if machine_id18 is not None
-        else sbsync_mod.machine_id18_from_guid(getattr(profile, 'guid', ''))
-    )
+    effective_mid18 = sbsync_mod.machine_id18_from_guid(getattr(profile, 'guid', ''))
     return sbsync_mod.generate_sbsync(
         dsid=int(dsid),
         sync_type=int(sync_type),
         in60=bytes(profile.state.profile_data),
         machine_id18=effective_mid18,
-        context=context,
-        timestamp=timestamp,
-        nonce4=nonce4,
-        tlv8=tlv8,
-        tlv9=tlv9,
-        tlv10=tlv10,
-        tlv11=tlv11,
     )
 
 

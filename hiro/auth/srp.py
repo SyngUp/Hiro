@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import os
 
 GROUP_PRIME_HEX = (
@@ -94,43 +93,4 @@ class SrpClient:
         username_hash = sha256(username.encode('utf-8'))
         client_proof = sha256(mixed, username_hash, salt, encoded_client, encoded_server, session_key)
         server_proof = sha256(encoded_client, client_proof, session_key)
-        return client_proof, server_proof, session_key
-
-
-class SrpServer:
-    """In-memory SRP-6a test-double server used to verify client exchanges offline."""
-
-    # Test double mirroring the same formulas, used to check the client end to end.
-
-    def __init__(self, username: str, password: str, salt: bytes, iterations: int, secret: bytes | None = None) -> None:
-        self.username = username
-        self.salt = salt
-        self.iterations = iterations
-        self.derived = password_key(password, salt, iterations)
-        exponent = int.from_bytes(sha256(salt, sha256(b':', self.derived)), 'big')
-        self.verifier = pow(GENERATOR, exponent, GROUP_PRIME)
-        self.b = int.from_bytes(secret or os.urandom(32), 'big')
-        encoded_modulus = encode_number(GROUP_PRIME)
-        padded_generator = bytearray(len(encoded_modulus))
-        padded_generator[-1] = GENERATOR
-        self.multiplier = int.from_bytes(sha256(encoded_modulus, bytes(padded_generator)), 'big')
-        self.public = (self.multiplier * self.verifier + pow(GENERATOR, self.b, GROUP_PRIME)) % GROUP_PRIME
-
-    def public_bytes(self) -> bytes:
-        """Return the big-endian encoded server ephemeral public key ``B``."""
-        return encode_number(self.public)
-
-    def finish(self, client_public: bytes) -> tuple:
-        """Compute ``(M1, M2, session_key)`` given the client public value ``A``."""
-        client = int.from_bytes(client_public, 'big')
-        scrambling = int.from_bytes(sha256(encode_number(client), encode_number(self.public)), 'big')
-        premaster = pow(client * pow(self.verifier, scrambling, GROUP_PRIME) % GROUP_PRIME, self.b, GROUP_PRIME)
-        session_key = sha256(encode_number(premaster))
-        encoded_modulus = encode_number(GROUP_PRIME)
-        padded_generator = bytearray(len(encoded_modulus))
-        padded_generator[-1] = GENERATOR
-        mixed = bytes(a ^ b for a, b in zip(sha256(encoded_modulus), sha256(bytes(padded_generator))))
-        username_hash = sha256(self.username.encode('utf-8'))
-        client_proof = sha256(mixed, username_hash, self.salt, client_public, self.public_bytes(), session_key)
-        server_proof = sha256(client_public, client_proof, session_key)
         return client_proof, server_proof, session_key

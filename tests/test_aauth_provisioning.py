@@ -4,6 +4,7 @@ import hashlib
 
 from hiro.auth.adi_core import aes_block_encrypt
 from hiro.auth.backend import expand_aes128_key
+from tests._fixtures_auth import decrypt_end_payload
 from hiro.auth.provisioning import (
     MatrixCodec,
     MatrixColumn,
@@ -11,7 +12,6 @@ from hiro.auth.provisioning import (
     SpimParameters,
     compute_end_packet_tag,
     decode_spim_material,
-    decrypt_end_payload,
     derive_end_payload_key,
     has_end_packet_format,
     invert_provisioning_byte_map,
