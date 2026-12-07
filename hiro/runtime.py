@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -89,6 +90,8 @@ from .subplayback import (
     LeaseState,
     content_key as dispatch_content_key,
     dispatch_document,
+    format_dispatch_failure,
+    is_amd_clock_retryable,
     lease_renew,
     lease_start,
     lease_stop,
@@ -110,6 +113,51 @@ from .urls import (
 
 
 _DEFAULT_FETCH_MEDIA_PLAYLIST = fetch_media_playlist
+
+_CLOCK_AUTH_HOSTS = frozenset({
+    'play.itunes.apple.com',
+    'buy.itunes.apple.com',
+    'init.itunes.apple.com',
+    'auth.itunes.apple.com',
+    'gsa.apple.com',
+    'idmsa.apple.com',
+    'setup.icloud.com',
+})
+_CLOCK_AUTH_HOST_RE = re.compile(
+    r'^p\d+-(?:buy|play|auth)\.itunes\.apple\.com$',
+    re.IGNORECASE,
+)
+
+
+def _iter_response_headers(response: object):
+    raw = getattr(response, 'raw_headers', None)
+    if raw:
+        return raw
+    headers = getattr(response, 'headers', None)
+    if isinstance(headers, dict):
+        return headers.items()
+    return ()
+
+
+def _is_clock_authoritative_response(req_url: str, response: object) -> bool:
+    """Return True only when ``req_url``/``response`` is a non-cached store/auth endpoint safe for OTP clock sync."""
+    host = (urlparse(str(req_url)).hostname or '').lower()
+    if not host:
+        return False
+    if host not in _CLOCK_AUTH_HOSTS and not _CLOCK_AUTH_HOST_RE.match(host):
+        return False
+    for raw_key, raw_val in _iter_response_headers(response):
+        key = str(raw_key).lower()
+        if key == 'age':
+            try:
+                if float(str(raw_val).strip()) > 0:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        elif key in ('x-cache', 'x-cache-lookup'):
+            if 'hit' in str(raw_val).lower():
+                return False
+    return True
 
 
 def _fetch_media_with_info(http, variant_url: str, headers: dict | None = None):
@@ -473,14 +521,31 @@ class Runtime:
         stats = {'media_request_count': 0}
         trace_lock = threading.Lock()
         base_http = self._http_callable()
+        clock = getattr(self, 'clock', None)
+        track_clock = clock is not None and hasattr(clock, 'offset')
+        auth_clock_offset = [float(getattr(clock, 'offset', 0.0))] if track_clock else []
 
         def traced_http(req_url, body, headers, method='POST'):
-            response = base_http(req_url, body, headers, method)
+            try:
+                response = base_http(req_url, body, headers, method)
+            except Exception:
+                if track_clock:
+                    with trace_lock:
+                        clock.offset = auth_clock_offset[0]
+                raise
             parsed = urlparse(str(req_url))
             req_headers = headers or {}
             has_range = any(k.lower() == 'range' for k in req_headers)
             is_media = has_range or parsed.path.lower().endswith(('.m4s', '.mp4', '.m4a', '.ts'))
             with trace_lock:
+                if track_clock:
+                    if _is_clock_authoritative_response(req_url, response):
+                        resp_headers = getattr(response, 'headers', None)
+                        if isinstance(resp_headers, dict) and hasattr(clock, 'update_from_headers'):
+                            clock.update_from_headers(resp_headers)
+                        auth_clock_offset[0] = float(clock.offset)
+                    else:
+                        clock.offset = auth_clock_offset[0]
                 if is_media:
                     stats['media_request_count'] += 1
                 else:
@@ -983,12 +1048,17 @@ class Runtime:
             if existing_mut:
                 dev_tok = ctx.get('api_token') or ctx.get('developer_token')
                 if not dev_tok:
+                    clock = getattr(self, 'clock', None)
+                    saved_offset = getattr(clock, 'offset', None)
                     try:
                         dev_tok = scrape_developer_token(cast(HttpClient, _LoggingHttpProxy(self.http)))
                         if dev_tok:
                             ctx['developer_token'] = dev_tok
                     except Exception:  # noqa: BLE001
                         dev_tok = None
+                    finally:
+                        if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
+                            clock.offset = saved_offset
                 return dev_tok, existing_mut, None
             if ctx.get('amp_token_attempted'):
                 reason = ctx.get('amp_token_error') or 'unavailable'
@@ -1177,6 +1247,7 @@ class Runtime:
         client = ctx['client']
         target.parent.mkdir(parents=True, exist_ok=True)
 
+        amd_retried = False
         while True:
             session = ctx['session']
             if normalized_source == 'subplayback':
@@ -1188,6 +1259,14 @@ class Runtime:
 
                 try:
                     doc = dispatch_document(client, session, store_profile, adam_id)
+                    if not amd_retried and is_amd_clock_retryable(doc):
+                        amd_retried = True
+                        _log.warning(
+                            'dispatch: AMD-Action refusal ({}) for id={}; retrying once with synced clock',
+                            doc.get('customerMessage') or 'AMD-Action',
+                            adam_id,
+                        )
+                        doc = dispatch_document(client, session, store_profile, adam_id)
                 except (PlaylistError, FpsError) as exc:
                     failure_info = classify_session_failure(error=exc)
                     if failure_info is not None:
@@ -1224,9 +1303,11 @@ class Runtime:
                     if failure_info is not None:
                         if self._handle_session_expired(ctx, failure_info, source_error=error):
                             continue
-                    hint = service_error_hint(doc.get('errorCode'), doc.get('failureType'), doc.get('status'))
-                    if hint:
-                        raise PlaylistError(f'{error.args[0]} — {hint}', **error.detail) from error
+                    default_msg = str(error.args[0]) if error.args else 'subPlaybackDispatch returned no playlist URL'
+                    msg, detail = format_dispatch_failure(doc, default_message=default_msg)
+                    if msg != default_msg or detail:
+                        merged_detail = {**error.detail, **detail}
+                        raise PlaylistError(msg, **merged_detail) from error
                     raise
                 disp_ckc = dispatch_content_key(doc)
                 track_title = _extract_track_title(doc)
@@ -1356,9 +1437,15 @@ class Runtime:
 
             certificate, cert_info = self._ensure_run_certificate(ctx)
             try:
-                developer_token = ctx.get('developer_token') or request_developer_token(
-                    client, session, _LoggingHttpProxy(self.http),
-                )
+                clock = getattr(self, 'clock', None)
+                saved_offset = getattr(clock, 'offset', None)
+                try:
+                    developer_token = ctx.get('developer_token') or request_developer_token(
+                        client, session, _LoggingHttpProxy(self.http),
+                    )
+                finally:
+                    if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
+                        clock.offset = saved_offset
                 ctx['developer_token'] = developer_token
                 media_token = request_media_user_token(client, session, developer_token, self.clock.now())
                 ctx['media_user_token'] = media_token

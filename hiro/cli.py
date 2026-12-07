@@ -45,7 +45,12 @@ from .runtime import (
 )
 from .session import check_session_online, classify_session_failure, resolve_session_target, summarize_session_file
 from .live import dispatch_classic_assets, dispatch_hls_playlist_url
-from .subplayback import dispatch_document, playlist_url as dispatch_playlist_url
+from .subplayback import (
+    dispatch_document,
+    format_dispatch_failure,
+    is_amd_clock_retryable,
+    playlist_url as dispatch_playlist_url,
+)
 from .urls import (
     DEFAULT_NAME_TEMPLATE,
     SUPPORTED_QUALITIES,
@@ -302,6 +307,7 @@ def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tupl
     traced_http = ctx['traced_http']
     client = ctx['client']
 
+    amd_retried = False
     while True:
         session = ctx['session']
         if normalized_source == 'subplayback':
@@ -312,6 +318,14 @@ def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tupl
                 cdn_headers['Cookie'] = cookie_hdr
             try:
                 doc = dispatch_document(client, session, store_profile, adam_id)
+                if not amd_retried and is_amd_clock_retryable(doc):
+                    amd_retried = True
+                    _log.warning(
+                        'dispatch: AMD-Action refusal ({}) for id={}; retrying once with synced clock',
+                        doc.get('customerMessage') or 'AMD-Action',
+                        adam_id,
+                    )
+                    doc = dispatch_document(client, session, store_profile, adam_id)
             except (PlaylistError, FpsError) as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None and runtime._handle_session_expired(ctx, failure_info, source_error=exc):
@@ -328,17 +342,25 @@ def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tupl
                 failure_info = classify_session_failure(doc=doc)
                 if failure_info is not None and runtime._handle_session_expired(ctx, failure_info, source_error=error):
                     continue
-                hint = service_error_hint(doc.get('errorCode'), doc.get('failureType'), doc.get('status'))
-                if hint:
-                    raise PlaylistError(f'{error.args[0]} — {hint}', **error.detail) from error
+                default_msg = str(error.args[0]) if error.args else 'subPlaybackDispatch returned no playlist URL'
+                msg, detail = format_dispatch_failure(doc, default_message=default_msg)
+                if msg != default_msg or detail:
+                    merged_detail = {**error.detail, **detail}
+                    raise PlaylistError(msg, **merged_detail) from error
                 raise
             dispatch_meta = extract_dispatch_metadata(doc, adam_id)
         else:
             cdn_headers = {}
             try:
-                developer_token = ctx.get('developer_token') or request_developer_token(
-                    client, session, _LoggingHttpProxy(runtime.http),
-                )
+                clock = getattr(runtime, 'clock', None)
+                saved_offset = getattr(clock, 'offset', None)
+                try:
+                    developer_token = ctx.get('developer_token') or request_developer_token(
+                        client, session, _LoggingHttpProxy(runtime.http),
+                    )
+                finally:
+                    if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
+                        clock.offset = saved_offset
                 ctx['developer_token'] = developer_token
                 media_token = request_media_user_token(client, session, developer_token, runtime.clock.now())
                 ctx['media_user_token'] = media_token

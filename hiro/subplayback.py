@@ -302,3 +302,112 @@ def key_bag(document: dict) -> bytes | None:
                 if decoded:
                     return decoded
     return None
+
+
+def _clean_doc_str(value: object) -> str:
+    if value is None or isinstance(value, bool):
+        return ''
+    return str(value).strip()
+
+
+def _extract_dialog_message(document: dict) -> str:
+    dialog = document.get('dialog')
+    if not isinstance(dialog, dict):
+        return ''
+    parts: list[str] = []
+    for key in ('message', 'explanation'):
+        val = _clean_doc_str(dialog.get(key))
+        if val and val not in parts:
+            parts.append(val)
+    return ' — '.join(parts)
+
+
+def is_amd_clock_retryable(document: dict | None) -> bool:
+    """Return True when subPlaybackDispatch returned a transient AMD-Action:subPlaybackDispatch* refusal."""
+    if not isinstance(document, dict):
+        return False
+    if document.get('songList'):
+        return False
+    if document.get('m-allowed') is not False:
+        return False
+    failure_type = _clean_doc_str(document.get('failureType'))
+    if failure_type:
+        return False
+    customer_msg = _clean_doc_str(document.get('customerMessage'))
+    return customer_msg.startswith('AMD-Action:subPlaybackDispatch')
+
+
+def diagnose_dispatch_document(document: dict | None) -> dict[str, object] | None:
+    """Extract structured server refusal fields and recovery guidance from a dispatch response."""
+    if not isinstance(document, dict):
+        return None
+    failure_type = _clean_doc_str(document.get('failureType'))
+    error_code = _clean_doc_str(document.get('errorCode'))
+    raw_status = document.get('status')
+    status_str = _clean_doc_str(raw_status)
+    has_nonzero_err = bool(error_code and error_code != '0')
+    has_nonzero_status = bool(status_str and status_str != '0')
+    m_allowed = document.get('m-allowed')
+    customer_msg = _clean_doc_str(document.get('customerMessage'))
+    dialog_msg = _extract_dialog_message(document)
+    hint = service_error_hint(
+        document.get('errorCode'),
+        document.get('failureType'),
+        document.get('status'),
+        customer_msg or None,
+    )
+    if not (
+        failure_type
+        or has_nonzero_err
+        or has_nonzero_status
+        or m_allowed is False
+        or customer_msg
+        or dialog_msg
+        or hint
+    ):
+        return None
+    return {
+        'failure_type': failure_type or None,
+        'error_code': error_code if has_nonzero_err else None,
+        'status': status_str if has_nonzero_status else None,
+        'm_allowed': False if m_allowed is False else None,
+        'customer_message': customer_msg or None,
+        'dialog_message': dialog_msg or None,
+        'hint': hint or None,
+    }
+
+
+def format_dispatch_failure(
+    document: dict | None,
+    *,
+    default_message: str = 'subPlaybackDispatch returned no playlist URL',
+) -> tuple[str, dict[str, object]]:
+    """Format a user-facing error message and structured detail dict for a failed dispatch document."""
+    diag = diagnose_dispatch_document(document)
+    if diag is None:
+        return default_message, {}
+    parts: list[str] = []
+    detail: dict[str, object] = {}
+    if diag.get('failure_type'):
+        parts.append(f"failureType={diag['failure_type']}")
+        detail['failure_type'] = diag['failure_type']
+    if diag.get('error_code'):
+        parts.append(f"errorCode={diag['error_code']}")
+        detail['error_code'] = diag['error_code']
+    if diag.get('status'):
+        parts.append(f"status={diag['status']}")
+        detail['status'] = diag['status']
+    if diag.get('m_allowed') is False:
+        parts.append('m-allowed=false')
+        detail['m_allowed'] = False
+    if diag.get('customer_message'):
+        parts.append(f"customerMessage={diag['customer_message']}")
+        detail['customer_message'] = diag['customer_message']
+    if diag.get('dialog_message'):
+        parts.append(f"dialog={diag['dialog_message']}")
+        detail['dialog'] = diag['dialog_message']
+    base = f"subPlaybackDispatch rejected ({', '.join(parts)})" if parts else default_message
+    hint = diag.get('hint')
+    if isinstance(hint, str) and hint:
+        return f'{base} — {hint}', detail
+    return base, detail

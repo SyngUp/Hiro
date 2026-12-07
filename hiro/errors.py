@@ -87,6 +87,26 @@ SERVICE_ERROR_HINTS: dict[str, tuple[str, str]] = {
         'Authorized device slot limit reached',
         'Remove an unused device via `hiro device slots` / `hiro device unbind` to free a slot, or retry with an already-enrolled store profile.',
     ),
+    'AMD-Action:subPlaybackDispatch:SM': (
+        'AMD device/OTP verification rejected on subPlaybackDispatch',
+        'Check system clock synchronization (or stale CDN clock skew), run `hiro device verify` to inspect the store profile, or re-run `hiro login`.',
+    ),
+    '5113': (
+        'Subscription playback authorization refused',
+        'Verify that the account has an active subscription matching the target storefront, or re-run `hiro login` to refresh the session.',
+    ),
+    '3077': (
+        'Playback asset unavailable for this account or storefront',
+        'Verify storefront availability for this track, or retry with `--source enhanced-hls`.',
+    ),
+    '3046': (
+        'Item playback not permitted in the current storefront or region',
+        'Verify that your account storefront matches the track region.',
+    ),
+    '3006': (
+        'Account authorization refused for playback',
+        'Re-run `hiro login` to refresh account credentials and verify subscription eligibility.',
+    ),
 }
 
 
