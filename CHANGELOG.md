@@ -6,6 +6,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Added live-radio decryption and recording over the Android native session path (`hiro/radio.py`, `Runtime.run_radio`, `hiro radio <station> --duration <sec>`, and `hiro run <station-url>` support including `--list-variants` and `--dry-run`): station discovery, CMAF asset/certificate resolution with licence server allowlist validation, `skd://linear/` FPS SPC/CKC unwrapping via `kotone`, multi-DRM `#EXT-X-KEY` filtering, automatic key-rotation handling, and fMP4 `tfdt`/`sidx` timestamp rebasing.
+
 ### Deprecated
 - Deprecated and archived the GrandSlam (GSA) SRP and PET store login stack (`hiro/auth/gsa.py`,
   `hiro/auth/srp.py`, `hiro/login_flow.py`, and PET-only helpers extracted from `hiro/auth/store.py`,

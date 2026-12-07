@@ -33,7 +33,9 @@ from .media_pipeline import (
     segment_progress_context,
     validate_concurrency,
 )
+from . import m3u8 as playlist_mod
 from .live import (
+    BUNDLE_VERSION,
     CatalogTrack,
     acquire_amp_tokens,
     is_api_token_fresh,
@@ -49,6 +51,7 @@ from .live import (
     fetch_fps_certificate,
     fetch_media_playlist,
     fetch_media_playlist_with_info,
+    inspect_mp4_artifact,
     verify_downloaded_artifact,
     request_ckc,
     request_developer_token,
@@ -58,6 +61,16 @@ from .live import (
     resolve_song_metadata,
     select_variant,
     storefront_country_code,
+)
+from .radio import (
+    DEFAULT_RADIO_DURATION,
+    RADIO_DEFAULT_EVENT,
+    fetch_radio_certificate,
+    fetch_radio_play_asset,
+    fetch_station_info,
+    normalize_station_id,
+    record_radio_stream,
+    validate_radio_duration,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
 from .session import (
@@ -88,6 +101,7 @@ from .urls import (
     format_track_filename,
     parse_link,
     parse_track_selection,
+    sanitize_filename,
     select_tracks,
     validate_name_template,
     validate_quality,
@@ -1464,8 +1478,33 @@ class Runtime:
             two_factor=None,
             skip_precheck: bool = False,
             lease: bool = False,
-            video_quality: str = 'best') -> dict:
-        """Resolve, download, decrypt, and tag a single track or collection URL."""
+            video_quality: str = 'best',
+            duration: float = DEFAULT_RADIO_DURATION) -> dict:
+        """Resolve, download, decrypt, and tag a single track, collection, or live-radio station URL."""
+        link = parse_link(url)
+        if link.kind == 'station':
+            return self.run_radio(
+                url,
+                quality=quality,
+                out=out,
+                duration=duration,
+                storefront=link.storefront,
+                store_state=store_state,
+                session_path=session_path,
+                cert_path=cert_path,
+                overwrite=overwrite,
+                embed_metadata=embed_metadata,
+                embed_artwork=embed_artwork,
+                artwork_size=artwork_size,
+                media_user_token=media_user_token,
+                faststart=faststart,
+                relogin=relogin,
+                email=email,
+                password_file=password_file,
+                password_provider=password_provider,
+                two_factor=two_factor,
+                skip_precheck=skip_precheck,
+            )
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
@@ -1652,6 +1691,247 @@ class Runtime:
         if isinstance(result, dict):
             result['lease'] = lease_summary
         return result
+
+    def run_radio(
+        self,
+        station: str,
+        quality: str = 'auto',
+        out: str | None = None,
+        *,
+        duration: float = DEFAULT_RADIO_DURATION,
+        storefront: str | None = None,
+        store_state=None,
+        session_path=None,
+        cert_path=None,
+        overwrite: bool = False,
+        embed_metadata: bool = True,
+        embed_artwork: bool = True,
+        artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        media_user_token: str | None = None,
+        faststart: bool = True,
+        relogin: bool = False,
+        email: str | None = None,
+        password_file=None,
+        password_provider=None,
+        two_factor=None,
+        skip_precheck: bool = False,
+        list_variants: bool = False,
+        dry_run: bool = False,
+        event: str = RADIO_DEFAULT_EVENT,
+    ) -> dict:
+        """Resolve a live-radio station over the Android native path, acquire FPS CKC keys, and record."""
+        station_id, url_storefront = normalize_station_id(station)
+        quality = validate_quality(quality)
+        duration_val = validate_radio_duration(duration)
+        ctx = self._prepare_run_context(
+            store_state=store_state,
+            source='subplayback',
+            session_path=session_path,
+            cert_path=cert_path,
+            relogin=relogin,
+            email=email,
+            password_file=password_file,
+            password_provider=password_provider,
+            two_factor=two_factor,
+            skip_precheck=skip_precheck,
+        )
+        self._run_subscription_precheck(ctx)
+        if media_user_token:
+            ctx['media_user_token'] = media_user_token
+            ctx['media_user_token_source'] = 'explicit'
+
+        api_token, mut, token_err = self._ensure_amp_lyrics_tokens(ctx)
+        if not api_token or not mut:
+            api_token, mut, token_err = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
+        if not api_token or not mut:
+            raise FpsError(
+                'failed to acquire Android AMP tokens for live radio; run `hiro login` to refresh session',
+                detail=token_err or 'unavailable',
+            )
+
+        session = ctx['session']
+        client = ctx['client']
+        http = ctx['traced_http']
+        ua = str(getattr(session, 'user_agent', '') or getattr(client, 'user_agent', '') or BUNDLE_VERSION)
+        sf = storefront or url_storefront or storefront_country_code(getattr(session, 'storefront', '') or '143441')
+
+        try:
+            station_info = fetch_station_info(
+                http, station_id, sf, api_token, mut, user_agent=ua, artwork_size=artwork_size
+            )
+        except PlaylistError as exc:
+            if exc.detail.get('status') == 401:
+                api_token, mut, token_err = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
+                if not api_token or not mut:
+                    raise FpsError(
+                        'failed to refresh Android AMP tokens after 401 on station lookup',
+                        detail=token_err or 'unavailable',
+                    ) from exc
+                station_info = fetch_station_info(
+                    http, station_id, sf, api_token, mut, user_agent=ua, artwork_size=artwork_size
+                )
+            else:
+                raise
+
+        _log.info(
+            'radio: station={} ({}) storefront={} is_live={} (android native)',
+            station_info.station_id,
+            station_info.name or 'untitled',
+            station_info.storefront,
+            station_info.is_live,
+        )
+        asset = fetch_radio_play_asset(
+            http, station_info.play_params, api_token, mut, user_agent=ua
+        )
+
+        master_resp = http(asset.hls_url, b'', {'User-Agent': ua, 'Accept': '*/*'}, 'GET')
+        if master_resp.status != 200:
+            raise PlaylistError('radio master playlist HTTP %d' % master_resp.status, status=master_resp.status)
+        master = playlist_mod.parse_master(master_resp.body.decode('utf-8', errors='replace'))
+        chosen = master.by_quality(quality)
+        if chosen is None:
+            chosen = master.by_quality('auto') or max(master.variants, key=lambda v: v.bandwidth)
+            _log.info(
+                'radio: requested quality {} unavailable on station; selected {} ({} kbps)',
+                quality,
+                chosen.audio or chosen.codecs,
+                int(chosen.bandwidth // 1000),
+            )
+        else:
+            _log.info(
+                'radio: master selected {} ({}, {} kbps)',
+                quality,
+                chosen.audio or chosen.codecs,
+                int(chosen.bandwidth // 1000),
+            )
+
+        from urllib.parse import urljoin as _urljoin
+        media_url = _urljoin(asset.hls_url, chosen.uri)
+        default_name = sanitize_filename(station_info.name or station_info.station_id) + '.m4a'
+        if out is None:
+            target = Path(default_name)
+        elif _is_directory_output(out):
+            target = Path(out) / default_name
+        else:
+            target = Path(out)
+
+        if list_variants or dry_run:
+            serialized_variants = [
+                {
+                    'bandwidth': v.bandwidth,
+                    'codecs': v.codecs,
+                    'audio': v.audio,
+                    'resolution': v.resolution,
+                    'describe': v.describe(),
+                    'uri': _urljoin(asset.hls_url, v.uri),
+                }
+                for v in master.variants
+            ]
+            return {
+                'mode': 'list-variants' if list_variants else 'dry-run',
+                'kind': 'station',
+                'dry_run': bool(dry_run),
+                'auth_path': 'android_native',
+                'station': station_info.to_dict(),
+                'key_server_url': asset.key_server_url,
+                'cert_url': asset.cert_url,
+                'hls_url': asset.hls_url,
+                'requested_quality': quality,
+                'duration_requested': duration_val,
+                'planned_output': str(target),
+                'selected_variant': {
+                    'bandwidth': chosen.bandwidth,
+                    'codecs': chosen.codecs,
+                    'audio': chosen.audio,
+                    'describe': chosen.describe(),
+                    'uri': media_url,
+                },
+                'variants': serialized_variants,
+                'precheck': ctx.get('precheck'),
+                'control_requests': ctx['control_requests'],
+                'media_request_count': ctx['stats']['media_request_count'],
+            }
+
+        if cert_path is not None or asset.cert_url == FPS_CERT_URL:
+            cert_der, cert_info = self._ensure_run_certificate(ctx)
+        else:
+            safe_id = sanitize_filename(station_info.station_id)
+            cached_radio_cert = self._path(f'radio_cert_{safe_id}.der')
+            if cached_radio_cert.is_file():
+                cert_der = cached_radio_cert.read_bytes()
+                cert_info = {'source': 'cache', 'path': str(cached_radio_cert)}
+            else:
+                cert_der = fetch_radio_certificate(http, asset.cert_url, user_agent=ua)
+                _write_bytes_atomic(cached_radio_cert, cert_der)
+                cert_info = {'source': 'fetched', 'path': str(cached_radio_cert)}
+
+        track_meta: TrackMetadata | None = None
+        artwork_embedded = False
+        if embed_metadata:
+            art_bytes = None
+            art_mime = ''
+            if embed_artwork and station_info.artwork_url:
+                try:
+                    art_res = fetch_artwork(http, station_info.artwork_url)
+                    if art_res is not None:
+                        art_bytes, art_mime = art_res
+                        artwork_embedded = bool(art_bytes)
+                except Exception as exc:  # noqa: BLE001
+                    _log.debug('radio artwork fetch skipped: {}', exc)
+            track_meta = station_info.to_track_metadata(artwork=art_bytes, artwork_mime=art_mime)
+
+        rec = record_radio_stream(
+            http,
+            client,
+            session,
+            media_url,
+            cert_der,
+            target,
+            duration=duration_val,
+            key_server_url=asset.key_server_url,
+            event=event,
+            headers={'User-Agent': ua},
+            overwrite=overwrite,
+            metadata=track_meta,
+            faststart=faststart,
+        )
+        actual_info = inspect_mp4_artifact(target)
+        _log.info(
+            'radio: wrote {} ({}, {:.1f}s, {} segs, {} key(s))',
+            rec['output'],
+            format_bytes(int(rec['bytes'])),
+            float(rec['duration_recorded']),
+            int(rec['segments_recorded']),
+            len(rec['key_uris']),
+        )
+        return {
+            'mode': 'radio',
+            'kind': 'station',
+            'auth_path': 'android_native',
+            'station_id': station_info.station_id,
+            'station_name': station_info.name,
+            'storefront': station_info.storefront,
+            'is_live': station_info.is_live,
+            'key_server_url': asset.key_server_url,
+            'output': rec['output'],
+            'bytes': rec['bytes'],
+            'quality': quality,
+            'variant': chosen.describe(),
+            'duration_requested': rec['duration_requested'],
+            'duration_recorded': rec['duration_recorded'],
+            'segments_recorded': rec['segments_recorded'],
+            'key_uris': rec['key_uris'],
+            'key_rotations': rec['key_rotations'],
+            'polls': rec['polls'],
+            'metadata_applied': bool(embed_metadata),
+            'artwork_embedded': artwork_embedded,
+            'faststart': bool(faststart),
+            'verification': {'actual': actual_info, 'warnings': []},
+            'precheck': ctx.get('precheck'),
+            'control_requests': ctx['control_requests'],
+            'media_request_count': ctx['stats']['media_request_count'],
+            'fps_cert': cert_info,
+        }
 
     def run_batch(self, urls: list[str] | tuple[str, ...], quality: str = 'alac',
                   out: str | None = None, *, store_state=None,

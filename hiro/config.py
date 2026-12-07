@@ -16,7 +16,7 @@ from .urls import parse_track_selection, validate_name_template, validate_qualit
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
 _GLOBAL_SECTIONS = frozenset({"defaults", "global", "network"})
-_FLAT_COMMANDS = frozenset({"run", "login", "doctor"})
+_FLAT_COMMANDS = frozenset({"run", "radio", "login", "doctor"})
 _NESTED_COMMANDS: dict[str, frozenset[str]] = {
     "session": frozenset({"show", "check"}),
     "device": frozenset({"new", "import", "list", "show", "verify", "export", "remove", "slots", "unbind"}),

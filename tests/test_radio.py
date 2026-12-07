@@ -1,0 +1,523 @@
+"""Unit tests for Android-native live-radio discovery, FPS/CKC unwrap, and CMAF recording."""
+
+from __future__ import annotations
+
+import base64
+import json
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from hiro import cli, m3u8, radio, spc as spc_mod, urls
+from hiro.crypto import cbc_encrypt
+from hiro.errors import ConfigError, FpsError, LinkError
+from hiro.media import find_path, iter_boxes, parse_tenc_entries
+from hiro.net import Response
+
+
+def _resp(status: int, headers: dict, body: bytes) -> Response:
+    return Response(status, headers, body, "https://test.example")
+from hiro.runtime import Runtime
+from tests._fixtures_ckc import build_ckc_for_test
+
+
+def _make_test_cert() -> tuple[bytes, object]:
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "hiro-radio-test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.DER), key
+
+
+def _box(box_type: str, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), box_type.encode("ascii")) + payload
+
+
+def _fullbox(box_type: str, version: int, flags: int, payload: bytes) -> bytes:
+    header = bytes([version]) + flags.to_bytes(3, "big")
+    return _box(box_type, header + payload)
+
+
+def _build_cmaf_init(kid: bytes, constant_iv: bytes) -> bytes:
+    ftyp = _box("ftyp", b"cmfc" + (0).to_bytes(4, "big") + b"iso6cmfc")
+    frma = _box("frma", b"mp4a")
+    schm = _fullbox("schm", 0, 0, b"cbcs" + (0x00010000).to_bytes(4, "big"))
+    tenc_body = bytes([0, 0, 1, 0]) + kid + bytes([len(constant_iv)]) + constant_iv
+    tenc = _fullbox("tenc", 1, 0, tenc_body)
+    schi = _box("schi", tenc)
+    sinf = _box("sinf", frma + schm + schi)
+    entry_hdr = (
+        bytes(6) + (1).to_bytes(2, "big") + bytes(8)
+        + (2).to_bytes(2, "big") + (16).to_bytes(2, "big")
+        + bytes(4) + (48000 << 16).to_bytes(4, "big")
+    )
+    enca = _box("enca", entry_hdr + sinf)
+    stsd = _fullbox("stsd", 0, 0, (1).to_bytes(4, "big") + enca)
+    stbl = _box("stbl", stsd)
+    minf = _box("minf", stbl)
+    mdhd = _fullbox("mdhd", 0, 0, (0).to_bytes(4, "big") + (0).to_bytes(4, "big") + (48000).to_bytes(4, "big") + (0).to_bytes(4, "big") + bytes(4))
+    mdia = _box("mdia", mdhd + minf)
+    trak = _box("trak", mdia)
+    mvhd = _fullbox("mvhd", 0, 0, bytes(8) + (48000).to_bytes(4, "big") + (0).to_bytes(4, "big") + bytes(80))
+    moov = _box("moov", mvhd + trak)
+    return ftyp + moov
+
+
+def _build_encrypted_cmaf_segment(samples: list[bytes], key: bytes, iv: bytes, decode_time: int) -> bytes:
+    enc_samples = []
+    for sample in samples:
+        nblk = (len(sample) // 16) * 16
+        enc_samples.append((cbc_encrypt(key, iv, sample[:nblk]) if nblk else b"") + sample[nblk:])
+    mdat_payload = b"".join(enc_samples)
+    tfhd = _fullbox("tfhd", 0, 0, (1).to_bytes(4, "big"))
+    tfdt = _fullbox("tfdt", 1, 0, decode_time.to_bytes(8, "big"))
+    mfhd = _fullbox("mfhd", 0, 0, (1).to_bytes(4, "big"))
+
+    def _make_moof(data_offset: int) -> bytes:
+        trun_items = bytearray()
+        for s in enc_samples:
+            trun_items += (1024).to_bytes(4, "big") + len(s).to_bytes(4, "big")
+        trun = _fullbox("trun", 0, 0x000301, len(enc_samples).to_bytes(4, "big") + data_offset.to_bytes(4, "big", signed=True) + bytes(trun_items))
+        traf = _box("traf", tfhd + tfdt + trun)
+        return _box("moof", mfhd + traf)
+
+    dummy_moof = _make_moof(0)
+    moof = _make_moof(len(dummy_moof) + 8)
+    assert len(moof) == len(dummy_moof)
+    sidx = _fullbox("sidx", 1, 0, (1).to_bytes(4, "big") + (48000).to_bytes(4, "big") + decode_time.to_bytes(8, "big") + (0).to_bytes(8, "big") + (0).to_bytes(4, "big"))
+    mdat = _box("mdat", mdat_payload)
+    return sidx + moof + mdat
+
+
+class RadioProtocolTests(unittest.TestCase):
+    def test_parse_station_link_and_normalize_id(self) -> None:
+        url = "https://music.apple.com/jp/station/apple-music-1/ra.978194965"
+        link = urls.parse_link(url)
+        self.assertEqual(link.kind, "station")
+        self.assertEqual(link.resource_id, "ra.978194965")
+        self.assertEqual(link.storefront, "jp")
+
+        num_link = urls.parse_link("https://music.apple.com/us/station/978194965")
+        self.assertEqual(num_link.resource_id, "ra.978194965")
+
+        self.assertEqual(radio.normalize_station_id("ra.978194965"), ("ra.978194965", None))
+        self.assertEqual(radio.normalize_station_id("978194965"), ("ra.978194965", None))
+        self.assertEqual(radio.normalize_station_id(url), ("ra.978194965", "jp"))
+
+        with self.assertRaises(LinkError):
+            radio.normalize_station_id("bad-station-id")
+        with self.assertRaises(ConfigError):
+            radio.validate_radio_duration(0)
+        with self.assertRaises(ConfigError):
+            radio.validate_radio_duration(-5)
+
+    def test_android_headers_exclude_browser_origin(self) -> None:
+        hdrs = radio.build_android_amp_headers("dev_tok_123", "mut_tok_456")
+        self.assertEqual(hdrs["Authorization"], "Bearer dev_tok_123")
+        self.assertEqual(hdrs["Media-User-Token"], "mut_tok_456")
+        self.assertIn("Android", hdrs["User-Agent"])
+        lowered = {k.lower() for k in hdrs}
+        self.assertNotIn("origin", lowered)
+        self.assertNotIn("referer", lowered)
+
+    def test_station_three_hop_discovery_and_key_server_whitelist(self) -> None:
+        calls: list[tuple[str, dict[str, str]]] = []
+        cert_der, _ = _make_test_cert()
+
+        def fake_http(url, body, headers, method="GET"):
+            calls.append((url, dict(headers)))
+            if "/v1/catalog/jp/stations/ra.978194965" in url:
+                doc = {
+                    "data": [{
+                        "id": "ra.978194965",
+                        "attributes": {
+                            "name": "Live Radio 1",
+                            "isLive": True,
+                            "kind": "streaming",
+                            "stationProviderName": "Radio Net",
+                            "supportedDrms": ["fairplay", "widevine"],
+                            "playParams": {
+                                "format": "stream",
+                                "hasDrm": True,
+                                "id": "ra.978194965",
+                                "kind": "radioStation",
+                                "mediaType": 0,
+                                "stationHash": "HASH123",
+                            },
+                        },
+                    }]
+                }
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if "/v1/play/assets?" in url:
+                self.assertIn("hasDrm=true", url)
+                self.assertIn("keyFormat=web", url)
+                doc = {
+                    "results": {
+                        "assets": [{
+                            "url": "https://itsliveradio.apple.com/gl/978194965/index-cmaf.m3u8",
+                            "keyServerUrl": radio.RADIO_FPS_URL,
+                            "fairPlayKeyCertificateUrl": "https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+                        }]
+                    }
+                }
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if url.endswith("certbundle.bin"):
+                return _resp(200, {}, cert_der)
+            return _resp(404, {}, b"")
+
+        info = radio.fetch_station_info(fake_http, "ra.978194965", "143462-1,31", "api_tok", "mut_tok")
+        self.assertEqual(info.name, "Live Radio 1")
+        self.assertTrue(info.is_live)
+        self.assertEqual(info.storefront, "jp")
+
+        asset = radio.fetch_radio_play_asset(fake_http, info.play_params, "api_tok", "mut_tok")
+        self.assertEqual(asset.key_server_url, radio.RADIO_FPS_URL)
+        self.assertTrue(asset.hls_url.endswith("index-cmaf.m3u8"))
+
+        fetched_cert = radio.fetch_radio_certificate(fake_http, asset.cert_url)
+        self.assertEqual(fetched_cert, cert_der)
+        for _, hdrs in calls[:2]:
+            self.assertNotIn("Origin", hdrs)
+            self.assertIn("Android", hdrs["User-Agent"])
+
+        def evil_http(url, body, headers, method="GET"):
+            doc = {
+                "results": {
+                    "assets": [{
+                        "url": "https://itsliveradio.apple.com/gl/978194965/index-cmaf.m3u8",
+                        "keyServerUrl": "https://evil.example/v1/radio/streaming-key-delivery",
+                        "fairPlayKeyCertificateUrl": "https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+                    }]
+                }
+            }
+            return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+
+        with self.assertRaises(FpsError):
+            radio.fetch_radio_play_asset(evil_http, info.play_params, "api_tok", "mut_tok")
+
+    def test_request_radio_ckc_android_native_and_dialect(self) -> None:
+        cert_der, _ = _make_test_cert()
+        key_uri = "skd://linear/414B2E5FF38737D1BD9D87E18DCA2F35?mt=UNKNOWN&vendorId=awsBeats1&e=radioEvent&v=v1"
+        expected_key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        expected_iv = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+        seed = 424242
+        preview = spc_mod.build_spc(cert_der, key_uri, 0, seed=seed)
+        ckc_blob = build_ckc_for_test(
+            r1=preview.materials.r1,
+            anti_replay_seed=preview.materials.anti_replay_seed,
+            sk=preview.materials.sk,
+            content_key=expected_key,
+            content_iv=expected_iv,
+        )
+        seen: dict[str, object] = {}
+
+        class FakeStoreClient:
+            def request(self, session, url, body=b"", method="GET", headers=None, *, sign_data=None, sign=True):
+                seen["url"] = url
+                seen["method"] = method
+                seen["headers"] = dict(headers or {})
+                seen["sign"] = sign
+                seen["payload"] = json.loads(body.decode("utf-8"))
+                reply = {"status": 0, "errorCode": 0, "license": base64.b64encode(ckc_blob).decode("ascii")}
+                return _resp(200, {}, json.dumps(reply).encode("utf-8"))
+
+        mat = radio.request_radio_ckc(
+            FakeStoreClient(),
+            object(),
+            key_uri,
+            cert_der,
+            spc_seed=seed,
+        )
+        self.assertEqual(mat.key, expected_key)
+        self.assertEqual(mat.iv, expected_iv)
+        self.assertEqual(seen["url"], radio.RADIO_FPS_URL)
+        self.assertEqual(seen["sign"], False)
+        payload = seen["payload"]
+        assert isinstance(payload, dict)
+        self.assertEqual(payload["uri"], key_uri)
+        self.assertEqual(payload["key-system"], "com.apple.fps")
+        self.assertEqual(payload["event"], "beats1")
+        self.assertIn("challenge", payload)
+        self.assertNotIn("guid", payload)
+        self.assertNotIn("adamId", payload)
+
+        with self.assertRaises(FpsError):
+            radio.request_radio_ckc(FakeStoreClient(), object(), "skd://itunes.apple.com/123", cert_der)
+
+        class BoolStatusClient:
+            def request(self, session, url, body=b"", method="GET", headers=None, *, sign_data=None, sign=True):
+                return _resp(200, {}, json.dumps({"status": True, "license": "AAAA"}).encode("utf-8"))
+
+        with self.assertRaises(FpsError):
+            radio.request_radio_ckc(BoolStatusClient(), object(), key_uri, cert_der, spc_seed=seed)
+
+    def test_multi_drm_m3u8_prefers_fps_key_and_supports_rotation(self) -> None:
+        playlist_text = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-VERSION:6",
+            "#EXT-X-TARGETDURATION:16",
+            "#EXT-X-MEDIA-SEQUENCE:100",
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/KEY1?e=radioEvent",IV=0x11111111111111111111111111111111,KEYFORMAT="com.apple.streamingkeydelivery"',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA",KEYFORMAT="com.microsoft.playready"',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,BBBB",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"',
+            '#EXT-X-MAP:URI="init_1.mp4"',
+            "#EXTINF:16.0,",
+            "seg_100.mp4",
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,CCCC",KEYFORMAT="com.microsoft.playready"',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/KEY2?e=radioEvent",IV=0x22222222222222222222222222222222,KEYFORMAT="com.apple.streamingkeydelivery"',
+            "#EXTINF:16.0,",
+            "seg_101.mp4",
+            "#EXT-X-ENDLIST",
+        ])
+        parsed_radio = radio.parse_radio_media_playlist(playlist_text, "https://cdn.example/cmaf/index.m3u8")
+        self.assertEqual(len(parsed_radio.segments), 2)
+        self.assertTrue(parsed_radio.endlist)
+        assert parsed_radio.segments[0].key is not None
+        assert parsed_radio.segments[1].key is not None
+        self.assertEqual(parsed_radio.segments[0].key.uri, "skd://linear/KEY1?e=radioEvent")
+        self.assertEqual(parsed_radio.segments[1].key.uri, "skd://linear/KEY2?e=radioEvent")
+        self.assertEqual(parsed_radio.segments[0].map_uri, "https://cdn.example/cmaf/init_1.mp4")
+
+        parsed_core = m3u8.parse_media(playlist_text)
+        self.assertEqual(parsed_core.parts[0].key.uri, "skd://linear/KEY1?e=radioEvent")
+        self.assertEqual(parsed_core.parts[1].key.uri, "skd://linear/KEY2?e=radioEvent")
+
+    def test_rebase_fragment_timestamps_zeros_first_segment(self) -> None:
+        key = bytes.fromhex("0123456789abcdef0123456789abcdef")
+        iv = bytes.fromhex("abcdef0123456789abcdef0123456789")
+        t0 = 48975811 * 48000
+        delta = 16 * 48000
+        seg1 = _build_encrypted_cmaf_segment([b"A" * 32], key, iv, t0)
+        seg2 = _build_encrypted_cmaf_segment([b"B" * 32], key, iv, t0 + delta)
+        r1, base = radio.rebase_fragment_timestamps(seg1, None)
+        r2, base2 = radio.rebase_fragment_timestamps(seg2, base)
+        self.assertEqual(base, t0)
+        self.assertEqual(base2, t0)
+
+        def _read_tfdt(seg: bytes) -> int:
+            for top in iter_boxes(seg):
+                if top.type == "moof":
+                    ms = seg[top.start:top.end]
+                    for s, _e in find_path(ms, ["moof", "traf", "tfdt"]):
+                        return int.from_bytes(ms[s + 4:s + 12], "big")
+            raise AssertionError("tfdt missing")
+
+        self.assertEqual(_read_tfdt(r1), 0)
+        self.assertEqual(_read_tfdt(r2), delta)
+
+    def test_record_radio_stream_with_key_rotation_and_decryption(self) -> None:
+        cert_der, _ = _make_test_cert()
+        kid1 = bytes.fromhex("11111111111111111111111111111111")
+        kid2 = bytes.fromhex("22222222222222222222222222222222")
+        key1 = bytes.fromhex("00112233445566778899aabbccddeeff")
+        iv1 = bytes.fromhex("101112131415161718191a1b1c1d1e1f")
+        key2 = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+        iv2 = bytes.fromhex("202122232425262728292a2b2c2d2e2f")
+        plain1 = b"RADIO_AUDIO_BLOCK_ONE_0123456789"
+        plain2 = b"RADIO_AUDIO_BLOCK_TWO_9876543210"
+
+        init1 = _build_cmaf_init(kid1, iv1)
+        init2 = _build_cmaf_init(kid2, iv2)
+        t0 = 10000000
+        seg1 = _build_encrypted_cmaf_segment([plain1], key1, iv1, t0)
+        seg2 = _build_encrypted_cmaf_segment([plain2], key2, iv2, t0 + 48000 * 12)
+
+        key_uri1 = "skd://linear/11111111111111111111111111111111?e=radioEvent"
+        key_uri2 = "skd://linear/22222222222222222222222222222222?e=radioEvent"
+        key_line1 = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="' + key_uri1 + '",IV=0x' + iv1.hex() + ',KEYFORMAT="com.apple.streamingkeydelivery"'
+        key_line2 = '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="' + key_uri2 + '",IV=0x' + iv2.hex() + ',KEYFORMAT="com.apple.streamingkeydelivery"'
+
+        m3u8_poll1 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-VERSION:6",
+            "#EXT-X-TARGETDURATION:12",
+            "#EXT-X-MEDIA-SEQUENCE:10",
+            key_line1,
+            '#EXT-X-MAP:URI="init1.mp4"',
+            "#EXTINF:12.0,",
+            "seg10.mp4",
+        ])
+        m3u8_poll2 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-VERSION:6",
+            "#EXT-X-TARGETDURATION:12",
+            "#EXT-X-MEDIA-SEQUENCE:10",
+            key_line1,
+            '#EXT-X-MAP:URI="init1.mp4"',
+            "#EXTINF:12.0,",
+            "seg10.mp4",
+            key_line2,
+            '#EXT-X-MAP:URI="init2.mp4"',
+            "#EXTINF:12.0,",
+            "seg11.mp4",
+        ])
+
+        poll_num = 0
+
+        def fake_http(url, body, headers, method="GET"):
+            nonlocal poll_num
+            if url.endswith("index.m3u8"):
+                poll_num += 1
+                txt = m3u8_poll1 if poll_num == 1 else m3u8_poll2
+                return _resp(200, {}, txt.encode("utf-8"))
+            if url.endswith("init1.mp4"):
+                return _resp(200, {}, init1)
+            if url.endswith("init2.mp4"):
+                return _resp(200, {}, init2)
+            if url.endswith("seg10.mp4"):
+                return _resp(200, {}, seg1)
+            if url.endswith("seg11.mp4"):
+                return _resp(200, {}, seg2)
+            return _resp(404, {}, b"")
+
+        real_build_spc = spc_mod.build_spc
+        last_materials: dict[str, spc_mod.SpcMaterials] = {}
+
+        def tracked_build_spc(cd, ku, aid, **kw):
+            art = real_build_spc(cd, ku, aid, **kw)
+            last_materials[ku] = art.materials
+            return art
+
+        class RotatingStoreClient:
+            def request(self, session, url, body=b"", method="GET", headers=None, *, sign_data=None, sign=True):
+                req = json.loads(body.decode("utf-8"))
+                ku = req["uri"]
+                mats = last_materials[ku]
+                k, v = (key1, iv1) if ku == key_uri1 else (key2, iv2)
+                blob = build_ckc_for_test(
+                    r1=mats.r1,
+                    anti_replay_seed=mats.anti_replay_seed,
+                    sk=mats.sk,
+                    content_key=k,
+                    content_iv=v,
+                )
+                return _resp(200, {}, json.dumps({"status": 0, "license": base64.b64encode(blob).decode("ascii")}).encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "live.m4a"
+            with patch.object(spc_mod, "build_spc", side_effect=tracked_build_spc):
+                res = radio.record_radio_stream(
+                    fake_http,
+                    RotatingStoreClient(),
+                    object(),
+                    "https://cdn.example/cmaf/index.m3u8",
+                    cert_der,
+                    out_file,
+                    duration=20.0,
+                    faststart=False,
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertEqual(res["segments_recorded"], 2)
+            self.assertEqual(res["key_rotations"], 1)
+            self.assertEqual(res["key_uris"], [key_uri1, key_uri2])
+            raw_out = out_file.read_bytes()
+            self.assertIn(plain1, raw_out)
+            self.assertIn(plain2, raw_out)
+            self.assertEqual(parse_tenc_entries(raw_out), {})
+
+    def test_cli_radio_parser_and_summary_formatting(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["radio", "ra.978194965", "--duration", "25", "--list-variants"])
+        self.assertEqual(args.command, "radio")
+        self.assertEqual(args.station, "ra.978194965")
+        self.assertEqual(args.duration, 25.0)
+        self.assertTrue(args.list_variants)
+
+        run_args = parser.parse_args([
+            "run",
+            "https://music.apple.com/jp/station/ra.978194965",
+            "--duration", "22",
+        ])
+        self.assertEqual(run_args.duration, 22.0)
+
+        line = cli._format_run_summary({
+            "mode": "radio",
+            "output": "live.m4a",
+            "bytes": 102400,
+            "station_name": "Radio One",
+            "station_id": "ra.978194965",
+            "duration_recorded": 32.0,
+            "segments_recorded": 2,
+            "key_uris": ["skd://linear/AAA"],
+            "variant": "audio_0 | 281600",
+        })
+        self.assertIn("radio: live.m4a", line)
+        self.assertIn("Radio One (ra.978194965)", line)
+        self.assertIn("recorded=32.0s (2 segs, 1 key(s))", line)
+
+    def test_runtime_run_dispatches_station_url_to_run_radio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            station_url = "https://music.apple.com/jp/station/ra.978194965"
+            with patch.object(rt, "run_radio", return_value={"mode": "radio", "station_id": "ra.978194965"}) as mock_radio:
+                res = rt.run(station_url, quality="aac", out="out.m4a", duration=20.0)
+            self.assertEqual(res["mode"], "radio")
+            mock_radio.assert_called_once()
+            call_kwargs = mock_radio.call_args.kwargs
+            self.assertEqual(call_kwargs["duration"], 20.0)
+            self.assertEqual(call_kwargs["storefront"], "jp")
+
+    def test_runtime_run_radio_list_variants_and_android_path(self) -> None:
+        master_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-VERSION:6",
+            '#EXT-X-STREAM-INF:CODECS="mp4a.40.2",BANDWIDTH=281600,AUDIO="audio_0"',
+            "https://cdn.example/cmaf/index_1.m3u8",
+            '#EXT-X-STREAM-INF:CODECS="mp4a.40.5",BANDWIDTH=70400,AUDIO="audio_1"',
+            "https://cdn.example/cmaf/index_2.m3u8",
+        ])
+
+        def fake_http(url, body, headers, method="GET"):
+            if "/v1/catalog/jp/stations/ra.978194965" in url:
+                doc = {"data": [{"id": "ra.978194965", "attributes": {"name": "Radio One", "isLive": True, "kind": "streaming", "playParams": {"id": "ra.978194965", "kind": "radioStation", "hasDrm": True}}}]}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if "/v1/play/assets?" in url:
+                doc = {"results": {"assets": [{"url": "https://cdn.example/index-cmaf.m3u8", "keyServerUrl": radio.RADIO_FPS_URL, "fairPlayKeyCertificateUrl": "https://s.mzstatic.com/skdtool_2021_certbundle.bin"}]}}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if url.endswith("index-cmaf.m3u8"):
+                return _resp(200, {}, master_m3u8.encode("utf-8"))
+            return _resp(404, {}, b"")
+
+        class FakeSession:
+            storefront = "143462-1,31"
+            user_agent = "Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)"
+
+        fake_ctx = {
+            "traced_http": fake_http,
+            "client": object(),
+            "session": FakeSession(),
+            "api_token": "dev_tok",
+            "media_user_token": "mut_tok",
+            "precheck": {"status": "ok"},
+            "control_requests": 0,
+            "stats": {"media_request_count": 0},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_run_subscription_precheck", return_value={"status": "ok"}):
+                res = rt.run_radio("ra.978194965", quality="alac", list_variants=True)
+            self.assertEqual(res["mode"], "list-variants")
+            self.assertEqual(res["auth_path"], "android_native")
+            self.assertEqual(len(res["variants"]), 2)
+            self.assertEqual(res["selected_variant"]["bandwidth"], 281600)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -66,6 +66,7 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/media.py",
     "hiro/media_pipeline.py",
     "hiro/net.py",
+    "hiro/radio.py",
     "hiro/runtime.py",
     "hiro/sbsync.py",
     "hiro/session.py",

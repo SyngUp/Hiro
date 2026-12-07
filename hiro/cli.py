@@ -1,8 +1,9 @@
-"""Command line interface: python -m hiro {run,login,device,session,doctor}.
+"""Command line interface: python -m hiro {run,radio,login,device,session,doctor}.
 
 Subcommands
 -----------
 run       Resolve a media link, acquire the key, and decrypt.
+radio     Record and decrypt a live-radio station over the Android native path.
 login     Sign in to the account and store.
 device    Manage device identities and ADI state directories.
 session   Inspect or verify saved store session files.
@@ -32,6 +33,7 @@ from .live import (
 from .log import emit_action_output, format_bytes, get_logger, print_json, redact_text, sanitize_url, setup_logging
 from .media_pipeline import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY, validate_concurrency
 from .net import DEFAULT_RETRIES
+from .radio import DEFAULT_RADIO_DURATION, validate_radio_duration
 from .runtime import (
     Runtime,
     _LoggingHttpProxy,
@@ -114,6 +116,32 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
         if len(failed_items) > 5:
             lines.append(f"  ... and {len(failed_items) - 5} more failed")
         return "\n".join(lines)
+
+    if summary.get("mode") == "radio":
+        parts = []
+        output = summary.get("output")
+        if output:
+            parts.append(str(output))
+        num_bytes = summary.get("bytes")
+        if num_bytes is not None:
+            parts.append(format_bytes(int(num_bytes)))
+        station_name = str(summary.get("station_name") or "")
+        station_id = str(summary.get("station_id") or "")
+        if station_name and station_id:
+            parts.append(f"{station_name} ({station_id})")
+        elif station_id:
+            parts.append(station_id)
+        rec_dur = summary.get("duration_recorded")
+        segs = summary.get("segments_recorded")
+        raw_keys = summary.get("key_uris")
+        keys: list[Any] = raw_keys if isinstance(raw_keys, list) else []
+        if rec_dur is not None:
+            seg_txt = f"{segs} segs, " if segs is not None else ""
+            parts.append(f"recorded={float(rec_dur):.1f}s ({seg_txt}{len(keys)} key(s))")
+        variant = str(summary.get("variant") or "")
+        if variant:
+            parts.append(variant)
+        return f"radio: {' | '.join(parts)}" if parts else "radio: ok"
 
     parts = []
     output = summary.get("output")
@@ -377,6 +405,27 @@ def _run_inspect(
 
     if not batch_mode:
         link = parse_link(url_list[0])
+        if link.kind == 'station':
+            radio_summary = runtime.run_radio(
+                link.url,
+                quality=quality,
+                out=args.out,
+                duration=float(kwargs.get('duration', DEFAULT_RADIO_DURATION)),
+                storefront=link.storefront,
+                store_state=store_state,
+                session_path=kwargs.get('session_path'),
+                cert_path=kwargs.get('cert_path'),
+                relogin=bool(kwargs.get('relogin', False)),
+                email=kwargs.get('email'),
+                password_file=kwargs.get('password_file'),
+                password_provider=kwargs.get('password_provider'),
+                two_factor=kwargs.get('two_factor'),
+                skip_precheck=bool(kwargs.get('skip_precheck', False)),
+                list_variants=bool(list_variants),
+                dry_run=not list_variants,
+            )
+            print_json(radio_summary)
+            return 0
         if link.kind == 'artist':
             raise LinkError(
                 'artist links are not directly downloadable; provide an album, playlist, or song link',
@@ -730,6 +779,8 @@ def _run(args) -> int:
         kwargs['lease'] = True
     if getattr(args, 'video_quality', None) and args.video_quality != 'best':
         kwargs['video_quality'] = args.video_quality
+    if getattr(args, 'duration', None) is not None:
+        kwargs['duration'] = validate_radio_duration(args.duration)
     if getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False):
         return _run_inspect(
             args,
@@ -763,6 +814,69 @@ def _run(args) -> int:
         return 1
     return 0
 
+
+def _radio(args) -> int:
+    timeout, retries = _validate_net_options(args, default_timeout=30.0)
+    duration = validate_radio_duration(getattr(args, 'duration', DEFAULT_RADIO_DURATION))
+    runtime = Runtime.create(
+        args.state,
+        proxy=args.proxy,
+        cafile=args.cacert,
+        insecure=args.insecure,
+        timeout=timeout,
+        retries=retries,
+    )
+    store_state = getattr(args, 'store_state', None)
+    if store_state is None:
+        store_state = args.state
+    kwargs: dict[str, Any] = {
+        'duration': duration,
+        'store_state': store_state,
+        'list_variants': bool(getattr(args, 'list_variants', False)),
+        'dry_run': bool(getattr(args, 'dry_run', False)),
+    }
+    if getattr(args, 'storefront', None):
+        kwargs['storefront'] = args.storefront
+    if getattr(args, 'session', None):
+        kwargs['session_path'] = args.session
+    if getattr(args, 'cert', None):
+        kwargs['cert_path'] = args.cert
+    if getattr(args, 'overwrite', False):
+        kwargs['overwrite'] = True
+    if getattr(args, 'no_metadata', False):
+        kwargs['embed_metadata'] = False
+    if getattr(args, 'no_artwork', False):
+        kwargs['embed_artwork'] = False
+    if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 600:
+        kwargs['artwork_size'] = args.artwork_size
+    if getattr(args, 'no_faststart', False):
+        kwargs['faststart'] = False
+    if getattr(args, 'relogin', False):
+        kwargs['relogin'] = True
+        if getattr(args, 'email', None):
+            kwargs['email'] = args.email
+        pw_file = getattr(args, 'password_file', None)
+        if pw_file:
+            kwargs['password_file'] = pw_file
+            kwargs['password_provider'] = lambda _p=pw_file: _read_secret(_p, 'password: ')
+        elif sys.stdin is not None and sys.stdin.isatty():
+            kwargs['password_provider'] = lambda: _read_secret(None, 'password: ')
+        if getattr(args, 'two_factor', None):
+            kwargs['two_factor'] = _two_factor(args.two_factor)
+        elif sys.stdin is not None and sys.stdin.isatty():
+            kwargs['two_factor'] = _two_factor(None)
+    if getattr(args, 'skip_precheck', False):
+        kwargs['skip_precheck'] = True
+    summary = runtime.run_radio(args.station, args.quality, args.out, **kwargs)
+    if kwargs['list_variants'] or kwargs['dry_run']:
+        print_json(summary)
+        return 0
+    emit_action_output(
+        args,
+        summary,
+        _format_run_summary(summary) if isinstance(summary, dict) else 'radio: ok',
+    )
+    return 0
 
 def _doctor(args) -> int:
     timeout, retries = _validate_net_options(args, default_timeout=15.0)
@@ -987,6 +1101,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         action="store_true",
         help="Manage a subscription playback lease (start -> auto-renew -> local stop) during subplayback runs.",
     )
+    run.add_argument("--duration", type=float, default=None, help="Recording duration in seconds when targeting a live-radio station URL (default: 30).")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",
@@ -999,6 +1114,34 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         help="List available stream variants (bitrate/codecs) for each target track and exit.",
     )
     run.set_defaults(func=_run)
+
+    radio = sub.add_parser("radio", help="Record and decrypt a live-radio station via the Android native path.")
+    radio.add_argument("station", help="Station ID (e.g. ra.978194965) or full station URL.")
+    radio.add_argument("--duration", type=float, default=DEFAULT_RADIO_DURATION, help="Recording duration in seconds (default: 30).")
+    radio.add_argument("--quality", choices=SUPPORTED_QUALITIES, default="auto", help="Preferred audio quality (default: auto).")
+    radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")
+    radio.add_argument("-o", "--out", default=None, help="Output .m4a file path or target directory.")
+    radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
+    radio.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
+    radio.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
+    radio.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding station artwork.")
+    radio.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
+    radio.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
+    radio.add_argument("--store-state", default=None, help="Store profile directory (defaults to --state).")
+    radio.add_argument("--session", default=None, help="Path to a saved session.json or store.json file.")
+    radio.add_argument("--cert", default=None, help="Optional FPS certificate DER file path.")
+    radio.add_argument("--relogin", action="store_true", help="Re-authenticate automatically if the session has expired.")
+    radio.add_argument("--email", default=None, help="Account email address for --relogin.")
+    radio.add_argument("--password-file", default=None, help="Password file path for --relogin.")
+    radio.add_argument("--two-factor", default=None, help="Optional 2FA code source for --relogin (file:<path> or cmd:<command>).")
+    radio.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
+    radio.add_argument("--cacert", help="Custom CA certificate bundle path.")
+    radio.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    radio.add_argument("--skip-precheck", action="store_true", help="Skip the lightweight subscription precheck.")
+    radio_inspect = radio.add_mutually_exclusive_group()
+    radio_inspect.add_argument("--dry-run", action="store_true", help="Resolve station and stream variant without recording.")
+    radio_inspect.add_argument("--list-variants", action="store_true", help="List available live-radio stream variants and exit.")
+    radio.set_defaults(func=_radio)
 
     doctor = sub.add_parser("doctor", help="Inspect local capabilities or probe remote endpoints.")
     doctor.add_argument("--net", action="store_true", help="Probe remote endpoints over the network.")
@@ -1091,7 +1234,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     classic_decrypt.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
     classic_decrypt.set_defaults(func=_classic_decrypt)
 
-    for sub_p in (login, run, doctor, session_check):
+    for sub_p in (login, run, radio, doctor, session_check):
         sub_p.add_argument(
             "--timeout", type=float, default=None,
             help="HTTP request timeout in seconds (default: 30.0, doctor/session check: 15.0).",

@@ -157,16 +157,17 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 
 | 命令 | 用途 |
 |---|---|
-| `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、支持仅解析规划不下载（`--dry-run`）与列出可用流变体后退出（`--list-variants`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、自动交换并缓存 `Media-User-Token`（`--lyrics`/`--no-lyrics`）写入 TTML `©lyr`、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
+| `hiro run [url ...]` | 解析单曲、专辑、歌单、电台或批量链接（`--batch-file`、`--tracks 1,3,5-7`，直播电台支持 `--duration`）、支持仅解析规划不下载（`--dry-run`）与列出可用流变体后退出（`--list-variants`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、自动交换并缓存 `Media-User-Token`（`--lyrics`/`--no-lyrics`）写入 TTML `©lyr`、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
+| `hiro radio <station>` | 走 Android native 会话路径录制并解密直播电台（支持 `ra.978194965` 等电台 ID 或完整电台链接），支持密钥轮换与时间戳归零（`--duration <秒>` 默认 `30`、`--quality`、`--storefront`、`-o/--out`、`--overwrite`、`--list-variants`、`--dry-run`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
 | `hiro login` | 通过密码直连 Android native 登录账号并保存可复用会话文件（支持 `--email`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
 | `hiro device <subcmd>` | 管理本地设备目录（`new`、`import`、`list`、`show`、`verify`、`export`、`remove`）与账号远端设备槽位（`slots`、`unbind --remote`，支持 `--email`/`--password-file` 现场认证、`--dry-run` 预演与 `--yes` 确认，用于排查/解除 `3058`）。 |
 | `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
 | `hiro doctor` | 检查本地能力就绪状态；`--state <dir>` / `--cert <path>` 检查工作区就绪；`--net` 探测五个远端端点（bag、GSA lookup、AMP web、播放主机、证书 CDN；支持 `--timeout`、`--retries`）。 |
 | `hiro classic <subcmd>` | 离线 Classic `sinf2` VM 密钥推导（`derive --sinf2 <file> --track audio\|video\|subtitle`）与非分片 `.m4p`/`.m4v`/`.mp4` 多轨解密（`decrypt <in> -o <out>`，支持 `--keys-json`、`--<track>-sinf2` 或 `--<track>-key/--<track>-iv`）。 |
 
-联网命令（`run`、`login`、`session check`、`doctor --net`、`device new`、`device import`、`device slots`、`device unbind`）
+联网命令（`run`、`radio`、`login`、`session check`、`doctor --net`、`device new`、`device import`、`device slots`、`device unbind`）
 均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项；
-`run`、`login`、`session check`、`doctor`、`device slots`、`device unbind` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
+`run`、`radio`、`login`、`session check`、`doctor`、`device slots`、`device unbind` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
 
 所有命令均支持全局输出与日志选项（过程日志统一输出至 `stderr`，`stdout` 仅输出最终结果）：
 - **输出策略（`--json`）：** 操作型命令（`run`、`login`、`classic derive`/`decrypt`、

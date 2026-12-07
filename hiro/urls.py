@@ -12,7 +12,7 @@ from .errors import ConfigError, LinkError
 from .m3u8 import QUALITIES
 
 STORE_HOST = 'music.apple.com'
-SUPPORTED_KINDS = ('album', 'song', 'playlist', 'artist', 'music-video')
+SUPPORTED_KINDS = ('album', 'song', 'playlist', 'artist', 'music-video', 'station')
 SUPPORTED_QUALITIES = QUALITIES
 DEFAULT_NAME_TEMPLATE = '{artist} - {title}'
 NAME_TEMPLATE_FIELDS = frozenset({
@@ -70,6 +70,11 @@ def parse_link(url: str) -> StoreLink:
     if kind == 'playlist':
         if not resource_id.startswith('pl.'):
             resource_id = 'pl.' + resource_id
+    elif kind == 'station':
+        if resource_id.isdigit():
+            resource_id = 'ra.' + resource_id
+        elif not (resource_id.startswith('ra.') and len(resource_id) > 3):
+            raise LinkError('station id must be ra.<id> or numeric', id=resource_id)
     elif not resource_id.isdigit():
         raise LinkError('resource id must be numeric', id=resource_id)
     track_id = parse_qs(parsed.query).get('i', [None])[0]

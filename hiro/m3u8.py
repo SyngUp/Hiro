@@ -207,6 +207,7 @@ def parse_media(text: str) -> MediaPlaylist:
     segments = []
     parts = []
     key = None
+    key_group_locked_fps = False
     map_uri = ''
     map_range = ''
     pending_range = None
@@ -218,15 +219,25 @@ def parse_media(text: str) -> MediaPlaylist:
             attrs = _attrs(line, '#EXT-X-KEY')
             method = attrs.get('METHOD', 'NONE')
             if method != 'NONE':
-                key = KeyInfo(
+                candidate = KeyInfo(
                     method=method,
                     uri=attrs.get('URI', ''),
                     iv=attrs.get('IV', ''),
                     keyformat=attrs.get('KEYFORMAT', ''),
                 )
+                is_fps = (
+                    candidate.keyformat.lower() == 'com.apple.streamingkeydelivery'
+                    or candidate.uri.startswith('skd://')
+                )
+                if is_fps:
+                    key = candidate
+                    key_group_locked_fps = True
+                elif not key_group_locked_fps:
+                    key = candidate
             else:
                 # METHOD=NONE ends the protection range: later segments are clear.
                 key = None
+                key_group_locked_fps = False
             continue
         if line.startswith('#EXT-X-MAP:'):
             attrs = _attrs(line, '#EXT-X-MAP')
@@ -242,6 +253,7 @@ def parse_media(text: str) -> MediaPlaylist:
         pending_range = None
         segments.append(line)
         parts.append(MediaPart(uri=line, key=key, offset=offset, length=length))
+        key_group_locked_fps = False
     if not segments:
         raise PlaylistError('media playlist has no segments')
     return MediaPlaylist(segments=tuple(segments), key=key, map_uri=map_uri,
