@@ -181,7 +181,7 @@ class SubscriptionSessionRetentionTests(unittest.TestCase):
         self.assertEqual(expired["state"], "expired")
         self.assertFalse(expired["active"])
         msg_exp = format_subscription_error(expired)
-        self.assertIn("已过期", msg_exp)
+        self.assertIn("expired", msg_exp)
         self.assertIn("3058", msg_exp)
         self.assertIn("5113", msg_exp)
         self.assertIn("--skip-precheck", msg_exp)
@@ -193,7 +193,7 @@ class SubscriptionSessionRetentionTests(unittest.TestCase):
         )
         self.assertEqual(inactive["state"], "inactive")
         self.assertFalse(inactive["active"])
-        self.assertIn("无有效订阅", format_subscription_error(inactive))
+        self.assertIn("no active subscription", format_subscription_error(inactive))
 
         restricted = evaluate_subscription_status(
             {"accountFlags": {"isDisabledAccount": True, "isInBadCredit": False}},
@@ -202,7 +202,7 @@ class SubscriptionSessionRetentionTests(unittest.TestCase):
         )
         self.assertEqual(restricted["state"], "restricted")
         self.assertFalse(restricted["active"])
-        self.assertIn("受限", format_subscription_error(restricted))
+        self.assertIn("restricted", format_subscription_error(restricted))
 
         unknown = evaluate_subscription_status({"account": {"isMinor": False}, "family": {"hasFamily": False}}, now=now)
         self.assertEqual(unknown["state"], "unknown")
@@ -329,7 +329,7 @@ class SubscriptionPrecheckTests(unittest.TestCase):
                     str(out),
                     session_path=sess_path,
                 )
-            self.assertIn("无有效订阅", str(ctx_err.exception))
+            self.assertIn("no active subscription", str(ctx_err.exception))
             self.assertIn("3058", str(ctx_err.exception))
             self.assertEqual(ctx_err.exception.detail.get("code"), "subscription_inactive")
             # Must NOT have sent subPlaybackDispatch
@@ -548,8 +548,8 @@ class ArtifactMetadataAndVerificationTests(unittest.TestCase):
             self.assertEqual(summary["precheck"]["state"], "active")
             self.assertEqual(summary["precheck"]["requests"], 0)
             self.assertFalse(summary["verification"]["ok"])
-            self.assertTrue(any("时长" in w for w in summary["verification"]["warnings"]))
-            self.assertTrue(any("采样率" in w for w in summary["verification"]["warnings"]))
+            self.assertTrue(any("duration" in w.lower() for w in summary["verification"]["warnings"]))
+            self.assertTrue(any("sample rate" in w.lower() for w in summary["verification"]["warnings"]))
 
 
 if __name__ == "__main__":

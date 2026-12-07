@@ -27,6 +27,7 @@ dependencies = [
     "cryptography>=41.0",
     "kotone @ git+https://github.com/SyngUp/Kotone.git",
     "httpx[http2]>=0.27",
+    "loguru>=0.7",
 ]
 
 [project.optional-dependencies]

@@ -374,7 +374,7 @@ class RuntimeTests(unittest.TestCase):
     def test_run_subplayback_dispatch_3058_and_29004_friendly_hints(self) -> None:
         from hiro.errors import PlaylistError
 
-        for code, expected in (('3058', '槽位已满'), ('-29004', '设备状态无效')):
+        for code, expected in (('3058', 'device slot limit'), ('-29004', 'Invalid device state')):
             with self.subTest(code=code):
                 def handler(url, body, headers, method, _code=code):
                     if url.endswith('/subPlaybackDispatch'):

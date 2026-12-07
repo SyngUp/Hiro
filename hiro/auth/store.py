@@ -197,16 +197,16 @@ def describe_profile_kind(profile) -> str:
     """Return a human-readable label describing the device profile type."""
     state = getattr(profile, 'state', None)
     if state is None:
-        return '未知档案（缺少 state）'
+        return 'unknown profile (missing state)'
     kind = getattr(state, 'profile', None)
     if kind == PROFILE_STORE:
         return 'store'
     if kind == PROFILE_GRANDSLAM:
         secondary = getattr(state, 'secondary', b'')
-        return f'GSA（secondary={len(secondary)}B）'
+        return f'GSA (secondary={len(secondary)}B)'
     if isinstance(kind, int):
-        return f'未知档案（0x{kind:016X}）'
-    return f'未知档案（{kind!r}）'
+        return f'unknown profile (0x{kind:016X})'
+    return f'unknown profile ({kind!r})'
 
 
 def validate_store_profile(profile) -> None:
@@ -214,7 +214,7 @@ def validate_store_profile(profile) -> None:
     state = getattr(profile, 'state', None)
     if state is None or getattr(state, 'profile', None) != PROFILE_STORE:
         raise StoreError(
-            'Store 登录需要 store 档案，当前拿到的是 ' + describe_profile_kind(profile)
+            'Store login requires a store device profile, got ' + describe_profile_kind(profile) + '. Next: provision or select a store profile via --store-state <dir>.'
         )
 
 

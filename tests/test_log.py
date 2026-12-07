@@ -299,5 +299,54 @@ class PipelineAndRuntimeProgressTests(unittest.TestCase):
         self.assertIn('self-signed cert rejected', result['error'])
 
 
+    def test_loguru_tty_colorize_auto_and_literal_tag_safety(self) -> None:
+        class _Stream:
+            def __init__(self, tty: bool) -> None:
+                self.buf = io.StringIO()
+                self._tty = tty
+            def write(self, data: str) -> int:
+                return self.buf.write(data)
+            def flush(self) -> None:
+                return None
+            def isatty(self) -> bool:
+                return self._tty
+
+        non_tty = _Stream(False)
+        setup_logging(verbose=True, quiet=False, stream=non_tty)
+        log = get_logger("ttytest")
+        log.info("url https://api.example.com/p?token=secret999 payload={raw_braces}")
+        plain = non_tty.buf.getvalue()
+        self.assertNotIn("\x1b[", plain)
+        self.assertNotIn("secret999", plain)
+        self.assertIn(REDACTED, plain)
+        self.assertIn("{raw_braces}", plain)
+
+        tty = _Stream(True)
+        setup_logging(verbose=False, quiet=False, stream=tty)
+        log.info("stage: color check token=secret888")
+        colored = tty.buf.getvalue()
+        self.assertIn("\x1b[", colored)
+        self.assertNotIn("secret888", colored)
+        self.assertIn(REDACTED, colored)
+
+    def test_loguru_bridges_stdlib_and_supports_brace_and_printf_formatting(self) -> None:
+        import logging
+        from hiro.log import format_error
+
+        buf = io.StringIO()
+        setup_logging(verbose=True, quiet=False, stream=buf)
+        log = get_logger("fmt")
+        log.info("brace: {} ({:.0f}ms)", "ok", 12.3)
+        log.info("printf: %s (%d%%)", "ok", 100)
+        logging.getLogger("hiro.stdlib_bridge").warning("Cookie: sid=topsecret; dsid=123456789012")
+        out = buf.getvalue()
+        self.assertIn("[hiro] brace: ok (12ms)", out)
+        self.assertIn("[hiro] printf: ok (100%)", out)
+        self.assertIn("[hiro] [WARN]", out)
+        self.assertNotIn("topsecret", out)
+        self.assertNotIn("123456789012", out)
+        self.assertEqual(format_error("Missing config.", "run `hiro login`"), "Missing config. Next: run `hiro login`")
+
+
 if __name__ == "__main__":
     unittest.main()

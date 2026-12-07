@@ -54,7 +54,7 @@ class PortBackend:
     # ---- helpers ----
     def _require_http(self):
         if self.http is None:
-            raise ConfigError('PortBackend 缺少 http 通道，无法发起请求')
+            raise ConfigError('PortBackend has no HTTP client configured. Next: supply an http instance when initializing PortBackend.')
         return self.http
 
     def _now(self) -> float:
@@ -65,7 +65,7 @@ class PortBackend:
         data = _read_json(Path(base) / 'device.json')
         if data is None:
             raise ConfigError(
-                'store 状态目录缺少 device.json，请先置备 store 档案: ' + str(Path(base) / 'device.json')
+                'Store state directory is missing device.json: ' + str(Path(base) / 'device.json') + '. Next: provision a store profile with `hiro device new` or pass --store-state <dir>.'
             )
         profile = DeviceProfile.from_dict(data)
         validate_store_profile(profile)

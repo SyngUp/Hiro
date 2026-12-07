@@ -161,7 +161,7 @@ def _read_secret(path: str | None, prompt: str) -> str:
 def _two_factor(channel: str | None):
     if not channel:
         def prompt() -> str:
-            _log.warning('需要 6 位双重认证（2FA）验证码（请在受信设备上查看）')
+            _log.warning('6-digit two-factor authentication (2FA) code required (check your trusted device)')
             return input('verification code: ').strip()
         return prompt
     if channel.startswith('file:'):
@@ -169,7 +169,7 @@ def _two_factor(channel: str | None):
         target = Path(channel[5:])
 
         def read() -> str:
-            _log.warning('等待 6 位 2FA 验证码文件：%s', target)
+            _log.warning('waiting for 6-digit 2FA code file: {}', target)
             for _ in range(200):
                 if target.exists():
                     code = target.read_text(encoding='utf-8').strip()
@@ -408,7 +408,7 @@ def _run_inspect(
             try:
                 link = parse_link(raw_url)
             except Exception as exc:
-                _log.error('batch input invalid (%s): %s', sanitize_url(raw_url), exc)
+                _log.error('batch input invalid ({}): {}', sanitize_url(raw_url), exc)
                 failed.append({
                     'url': raw_url,
                     'adam_id': None,
@@ -419,7 +419,7 @@ def _run_inspect(
                 continue
             if link.kind == 'artist':
                 err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
-                _log.error('batch input unsupported (%s): %s', link.resource_id, err_msg)
+                _log.error('batch input unsupported ({}): {}', link.resource_id, err_msg)
                 failed.append({
                     'url': link.url,
                     'adam_id': link.resource_id,
@@ -433,7 +433,7 @@ def _run_inspect(
                     collection = runtime._resolve_catalog(ctx, link)
                     selected = select_tracks(collection.tracks, tracks_spec)
                 except Exception as exc:
-                    _log.error('catalog resolution failed (%s %s): %s', link.kind, link.resource_id, exc)
+                    _log.error('catalog resolution failed ({} {}): {}', link.kind, link.resource_id, exc)
                     failed.append({
                         'url': link.url,
                         'adam_id': link.resource_id,
@@ -492,7 +492,7 @@ def _run_inspect(
                         item['selected'] = (asset == chosen_asset)
                         serialized.append(item)
                     _log.info(
-                        'variants: %d/%d id=%s%s (%d classic asset(s))',
+                        'variants: {}/{} id={}{} ({} classic asset(s))',
                         pos, len(queue), adam_id,
                         f' title={title!r}' if title else '',
                         len(serialized),
@@ -500,7 +500,7 @@ def _run_inspect(
                     for item in serialized:
                         marker = ' *' if item.get('selected') else ''
                         _log.info(
-                            '  [%d] classic %s | %s | tracks=%s%s',
+                            '  [{}] classic {} | {} | tracks={}{}',
                             item['index'], item['flavor'], item['resolution'] or item['file_extension'],
                             ','.join(item['tracks']), marker,
                         )
@@ -522,7 +522,7 @@ def _run_inspect(
                         )
                     chosen_desc = describe_classic_asset(chosen_asset)
                     _log.info(
-                        'dry-run: %d/%d id=%s%s classic=%s (%s) -> %s',
+                        'dry-run: {}/{} id={}{} classic={} ({}) -> {}',
                         pos, len(queue), adam_id,
                         f' title={title!r}' if title else '',
                         chosen_asset.flavor, ','.join(chosen_desc['tracks']), target,
@@ -546,7 +546,7 @@ def _run_inspect(
                     for v_idx, variant in enumerate(master.variants, 1)
                 ]
                 _log.info(
-                    'variants: %d/%d id=%s%s (%d variants)',
+                    'variants: {}/{} id={}{} ({} variants)',
                     pos,
                     len(queue),
                     adam_id,
@@ -556,7 +556,7 @@ def _run_inspect(
                 for item in serialized:
                     marker = ' *' if item.get('selected') else ''
                     _log.info(
-                        '  [%d] %s | %s | %d kbps%s',
+                        '  [{}] {} | {} | {} kbps{}',
                         item['index'],
                         item['quality_tier'],
                         item['audio'] or item['codecs'],
@@ -593,7 +593,7 @@ def _run_inspect(
                         name_template=effective_template if (out_is_dir or name_template is not None) else None,
                     )
                 _log.info(
-                    'dry-run: %d/%d id=%s%s quality=%s (%s, %d kbps) -> %s',
+                    'dry-run: {}/{} id={}{} quality={} ({}, {} kbps) -> {}',
                     pos,
                     len(queue),
                     adam_id,
@@ -621,7 +621,7 @@ def _run_inspect(
         except Exception as exc:
             if not is_collection_or_batch:
                 raise
-            _log.error('track %d/%d inspect failed (id=%s): %s', pos, len(queue), adam_id, exc)
+            _log.error('track {}/{} inspect failed (id={}): {}', pos, len(queue), adam_id, exc)
             failed.append({
                 'index': pos,
                 'url': track_link.url,
@@ -749,11 +749,11 @@ def _run(args) -> int:
         cert_source = fps_cert.get('source')
         cert_loc = fps_cert.get('path', '')
         if cert_source == 'fetched':
-            _log.info('FPS certificate fetched and cached at %s', cert_loc)
+            _log.info('FPS certificate fetched and cached at {}', cert_loc)
         elif cert_source == 'cache':
-            _log.info('FPS certificate loaded from cache: %s', cert_loc)
+            _log.info('FPS certificate loaded from cache: {}', cert_loc)
         elif cert_source == 'explicit':
-            _log.info('FPS certificate loaded from --cert: %s', cert_loc)
+            _log.info('FPS certificate loaded from --cert: {}', cert_loc)
     emit_action_output(
         args,
         summary,
@@ -814,9 +814,9 @@ def _session_check(args) -> int:
     print_json(result)
     if not result.get("valid", False):
         _log.error(
-            "session check failed (%s): %s",
+            "session check failed ({}): {}",
             result.get("reason") or result.get("status") or "invalid",
-            result.get("guidance") or "请重新运行 `hiro login`",
+            result.get("guidance") or "Next: run `hiro login` to refresh your session.",
         )
         return 1
     return 0
@@ -889,8 +889,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
 
     login = sub.add_parser(
         "login",
-        help="密码直连 Android native 商店登录。",
-        description="通过密码直连 Android native 商店登录并保存可复用会话文件。",
+        help="Sign in directly to the store with email and password (Android native).",
+        description="Sign in directly to the store (Android native) and save a reusable session file.",
     )
     login.add_argument("--email", required=True, help="Account email address.")
     login.add_argument("--password-file", help="Path to a file containing the account password.")
@@ -1206,7 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(config_path)
     except HiroError as error:
         setup_logging(verbose=False, quiet=False)
-        _log.error("%s", error)
+        _log.error("{}", error)
         return 2
     parser = build_parser(config=config)
     args = parser.parse_args(argv)
@@ -1226,16 +1226,16 @@ def main(argv: list[str] | None = None) -> int:
         quiet=bool(getattr(args, 'quiet', False)),
     )
     if config.path is not None:
-        _log.debug("loaded config: %s", config.path)
+        _log.debug("loaded config: {}", config.path)
     try:
         return args.func(args)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
     except HiroError as error:
-        _log.error("%s", error)
+        _log.error("{}", error)
         return 2
     except Exception as exc:  # boundary: report and fail cleanly
-        _log.error("%s", exc)
+        _log.error("{}", exc)
         return 1
 
 

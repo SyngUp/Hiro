@@ -939,9 +939,9 @@ DEFAULT_BUY_HOST = "buy.itunes.apple.com"
 MAX_DEVICE_SLOTS = 10
 MIN_GUID_PREFIX_LEN = 6
 REMOTE_SLOT_REAUTH_GUIDANCE = (
-    "远端设备槽位管理需要新鲜认证态与 SAP 签名（AuthDialogAdaptor / 5008）；"
-    "请先运行 `hiro login` 后立即重试，或在命令中提供 `--email` 与 `--password-file`"
-    "（或交互输入，凭据仅内存使用、绝不落盘）执行现场直连认证。"
+    "Remote device slot management requires fresh authentication and SAP signing (AuthDialogAdaptor / 5008). "
+    "Next: run `hiro login` and retry immediately, or pass `--email` and `--password-file` "
+    "(or enter the password interactively; credentials stay in memory only) for live direct sign-in."
 )
 _POD_BUY_HOST_RE = re.compile(r"^p\d+-buy\.itunes\.apple\.com$", re.I)
 _GUID_UNSAFE_RE = re.compile(r"[\s/\\?#%]")
@@ -1170,23 +1170,23 @@ def parse_device_slots_response(
     doc = _decode_remote_body(body)
     if _is_reauth_required(status, doc):
         raise NetError(
-            f"远端设备槽位查询需要新鲜认证：{REMOTE_SLOT_REAUTH_GUIDANCE}",
+            f"Remote device slot query requires fresh authentication: {REMOTE_SLOT_REAUTH_GUIDANCE}",
             status=status,
         )
     if status != 200:
         detail = _extract_remote_error(doc)
-        msg = f"远端设备槽位查询失败 (HTTP {status})"
+        msg = f"Remote device slot query failed (HTTP {status})"
         if detail:
             msg += f": {detail}"
         raise NetError(msg, status=status)
     if not isinstance(doc, dict):
-        raise NetError("远端设备槽位响应不是有效的 JSON/plist 对象", status=status)
+        raise NetError("Remote device slot response is not a valid JSON/plist object", status=status)
     err_detail = _extract_remote_error(doc)
     if err_detail and "devicesSlotInfo" not in doc:
-        raise NetError(f"远端设备槽位查询被拒绝: {err_detail}", status=status)
+        raise NetError(f"Remote device slot query was rejected: {err_detail}", status=status)
     raw_slots = doc.get("devicesSlotInfo")
     if not isinstance(raw_slots, list):
-        raise NetError("远端响应缺少 devicesSlotInfo 列表字段", status=status)
+        raise NetError("Remote response is missing the devicesSlotInfo list field", status=status)
 
     slots: list[RemoteDeviceSlot] = []
     for entry in raw_slots:
@@ -1225,21 +1225,21 @@ def parse_remove_slot_response(
     doc = _decode_remote_body(body)
     if _is_reauth_required(status, doc):
         raise NetError(
-            f"远端设备槽位解绑需要新鲜认证：{REMOTE_SLOT_REAUTH_GUIDANCE}",
+            f"Remote device slot unbind requires fresh authentication: {REMOTE_SLOT_REAUTH_GUIDANCE}",
             status=status,
         )
     if status not in (200, 204):
         detail = _extract_remote_error(doc)
-        msg = f"远端设备槽位解绑失败 (HTTP {status})"
+        msg = f"Remote device slot unbind failed (HTTP {status})"
         if detail:
             msg += f": {detail}"
         raise NetError(msg, status=status)
     if isinstance(doc, dict):
         err_detail = _extract_remote_error(doc)
         if err_detail:
-            raise NetError(f"远端设备槽位解绑被拒绝: {err_detail}", status=status)
+            raise NetError(f"Remote device slot unbind was rejected: {err_detail}", status=status)
         if doc.get("success") is False or doc.get("removed") is False:
-            raise NetError("远端设备槽位解绑返回失败状态", status=status)
+            raise NetError("Remote device slot unbind reported a failure status", status=status)
     return {
         "removed": True,
         "http_status": status,
@@ -1357,7 +1357,7 @@ def _resolve_store_profile_for_slots(
     if store_state is not None:
         dev_file = Path(store_state).expanduser() / DEVICE_FILE
         if not dev_file.is_file():
-            raise ConfigError(f"store 状态目录缺少 device.json: {dev_file}")
+            raise ConfigError(f"Store state directory is missing device.json: {dev_file}. Next: provision a store profile with `hiro device new` or pass --store-state <dir>.")
         profile = load_profile(dev_file)
         try:
             validate_store_profile(profile)
@@ -1383,7 +1383,7 @@ def _resolve_store_profile_for_slots(
             continue
     if required:
         raise ConfigError(
-            "现场认证需要有效的 store 设备档案（device.json），请指定 --store-state <dir> 或 --state <dir>"
+            "Live authentication requires a valid store device profile (device.json). Next: pass --store-state <dir> or --state <dir>."
         )
     return None
 
@@ -1473,7 +1473,7 @@ def _open_remote_slot_context(
         try:
             store_session = store_client.login(str(email), str(password), two_factor=two_factor)
         except Exception as exc:
-            raise NetError(f"现场直连登录失败: {exc}") from exc
+            raise NetError(f"Live direct sign-in failed: {exc}") from exc
         resolved_pod = pod or resolve_store_pod(store_session)
         return store_client, store_session, loaded_bag, resolved_pod
 
@@ -1482,8 +1482,8 @@ def _open_remote_slot_context(
     store_session = StoreSession.from_dict(sess_dict)
     if not store_session.dsid or not store_session.password_token:
         raise ConfigError(
-            "会话文件缺少 dsid 或 passwordToken，请先运行 `hiro login` 重新登录，"
-            "或提供 --email 与 --password-file 现场认证"
+            "Session file is missing dsid or passwordToken. "
+            "Next: run `hiro login` to sign in again, or pass --email and --password-file for live authentication."
         )
     ua = store_session.user_agent or DEFAULT_AGENT
     if profile is not None:
@@ -1649,17 +1649,17 @@ def remove_remote_device_slot(
     and fail fast on cooldown-locked slots (isUnlinkDisabled=True).
     """
     if not remote:
-        raise ConfigError("远端解绑设备槽位必须显式传入 --remote")
+        raise ConfigError("Remote device slot unbind requires --remote. Next: pass --remote to target account device slots.")
     if not dry_run and not yes:
-        raise ConfigError("远端解绑设备槽位为不可逆操作，必须显式传入 --yes 确认（或使用 --dry-run 预演）")
+        raise ConfigError("Remote device slot unbind is irreversible and requires --yes. Next: pass --yes to confirm, or use --dry-run to preview.")
 
     clean_guid = str(guid or "").strip()
     if clean_guid and slot_index is not None:
-        raise ConfigError("不能同时指定 --guid 和 --index")
+        raise ConfigError("Cannot specify both --guid and --index. Next: pass only one selector.")
     if not clean_guid and slot_index is None:
-        raise ConfigError("必须指定 --guid 或 --index 以选择要解绑的设备槽位")
+        raise ConfigError("A target slot selector is required. Next: pass either --guid or --index.")
     if skip_preflight and not clean_guid:
-        raise ConfigError("--index 需要先查询槽位列表，不能与 skip_preflight 同用")
+        raise ConfigError("--index requires querying the slot list first and cannot be combined with --skip-preflight. Next: pass --guid or omit --skip-preflight.")
 
     store_client, store_session, loaded_bag, resolved_pod = _open_remote_slot_context(
         session_path=session_path,
@@ -1739,9 +1739,10 @@ def remove_remote_device_slot(
         }
 
     if matched_slot is not None and matched_slot.unlink_disabled:
-        rem = f"（{matched_slot.days_remaining}）" if matched_slot.days_remaining else ""
+        rem = f" ({matched_slot.days_remaining})" if matched_slot.days_remaining else ""
         raise ConfigError(
-            f"目标设备 {matched_slot.device_name or _mask_identifier(clean_guid)} 处于解绑冷却锁定期{rem}，当前不可移除"
+            f"Target device {matched_slot.device_name or _mask_identifier(clean_guid)} is in an unbind cooldown lock{rem} and cannot be removed yet. "
+            "Next: wait for the cooldown period to expire or unbind a different slot."
         )
 
     primary_method = str(method or "POST").upper()

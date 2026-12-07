@@ -131,11 +131,11 @@ def _log_fps_cert(cert_info: dict | None) -> None:
     cert_source = cert_info.get('source')
     cert_loc = cert_info.get('path', '')
     if cert_source == 'fetched':
-        _log.info('FPS certificate fetched and cached at %s', cert_loc)
+        _log.info('FPS certificate fetched and cached at {}', cert_loc)
     elif cert_source == 'cache':
-        _log.info('FPS certificate loaded from cache: %s', cert_loc)
+        _log.info('FPS certificate loaded from cache: {}', cert_loc)
     elif cert_source == 'explicit':
-        _log.info('FPS certificate loaded from --cert: %s', cert_loc)
+        _log.info('FPS certificate loaded from --cert: {}', cert_loc)
 
 
 def _extract_track_title(doc: dict | None) -> str:
@@ -167,7 +167,7 @@ class _LoggingHttpProxy:
         except Exception as exc:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             _http_log.debug(
-                'HTTP %s %s -> error (%s) in %.0fms',
+                'HTTP {} {} -> error ({}) in {:.0f}ms',
                 method_upper,
                 sanitize_url(str(url)),
                 type(exc).__name__,
@@ -178,7 +178,7 @@ class _LoggingHttpProxy:
         status = getattr(response, 'status', None)
         resp_body = getattr(response, 'body', b'') or b''
         _http_log.debug(
-            'HTTP %s %s -> %s (%d B, %.0fms)',
+            'HTTP {} {} -> {} ({} B, {:.0f}ms)',
             method_upper,
             sanitize_url(str(url)),
             status,
@@ -291,13 +291,13 @@ class Runtime:
     def provision_device(self, username: str, start_url: str | None = None,
                          start_headers: dict | None = None) -> DeviceProfile:
         """Provision a new device profile in ``state_dir`` and return the loaded ``DeviceProfile``."""
-        _log.info('device: provisioning new profile (state=%s, backend=%s)', self.state_dir, self.backend_name)
+        _log.info('device: provisioning new profile (state={}, backend={})', self.state_dir, self.backend_name)
         self.backend().provision(self.state_dir, device='mac', username=username,
                                  start_url=start_url, start_headers=start_headers)
         profile = self.device()
         if profile is None:
             raise ConfigError('provisioning produced no device.json')
-        _log.info('device: profile ready (storefront=%s, state=%s)', profile.storefront, self.state_dir)
+        _log.info('device: profile ready (storefront={}, state={})', profile.storefront, self.state_dir)
         return profile
 
     def import_device(self, directory, name: str = 'adi.pb', *,
@@ -337,8 +337,9 @@ class Runtime:
         target = store_dir / 'device.json'
         if not target.exists():
             raise ConfigError(
-                'store 状态目录缺少 device.json，请先置备 store 档案或指定正确的 store 状态目录: '
+                'Store state directory is missing device.json: '
                 + str(target)
+                + '. Next: provision a store profile with `hiro device new` or pass --store-state <dir>.'
             )
         return require_store_profile(target)
 
@@ -350,7 +351,7 @@ class Runtime:
         profile = self.store_profile(store_state=store_state)
         if profile is None:
             raise ConfigError(
-                '缺少独立的 store 档案：禁止复用主设备档案，请先置备 store 档案或显式指定 store 状态目录（store_state）'
+                'Missing dedicated store profile: reusing the primary device profile is not allowed. Next: provision a store profile with `hiro device new` or pass --store-state <dir>.'
             )
         return profile
 
@@ -364,7 +365,7 @@ class Runtime:
     def _session_profile(self) -> SessionProfile:
         session = self.store_session()
         if not session.guid and not session.machine_id:
-            raise ConfigError('缺少 store 会话：请先完成登录（login）')
+            raise ConfigError('Store session is missing. Next: run `hiro login` to sign in first.')
         return SessionProfile(guid=session.guid,
                               machine_id=str(session.machine_id or ''),
                               storefront=session.storefront,
@@ -396,7 +397,7 @@ class Runtime:
             self._require_store_profile(store_state=store_state)
         backend = self.backend_for(store_state)
         _log.info(
-            'login: starting direct sign-in (backend=%s)',
+            'login: starting direct sign-in (backend={})',
             self.backend_name,
         )
         store_out = self._path('store.json')
@@ -430,7 +431,7 @@ class Runtime:
                 user_agent=session.user_agent,
             )
         _log.info(
-            'login: session saved to %s (storefront=%s, dsid=%s)',
+            'login: session saved to {} (storefront={}, dsid={})',
             session_file,
             session.storefront,
             mask_dsid(session.dsid) or 'n/a',
@@ -581,7 +582,7 @@ class Runtime:
                     continue
             if not result.get('ok', True):
                 message = format_subscription_error(result)
-                _log.error('%s', message)
+                _log.error('{}', message)
                 raise ConfigError(
                     message,
                     code=f"subscription_{result.get('state') or 'invalid'}",
@@ -599,9 +600,9 @@ class Runtime:
             }
             ctx['precheck'] = summary
             if summary['state'] in ('active', 'account_ok'):
-                _log.info('precheck: ok (state=%s, source=%s)', summary['state'], summary['source'])
+                _log.info('precheck: ok (state={}, source={})', summary['state'], summary['source'])
             else:
-                _log.debug('precheck: %s (source=%s)', summary['state'], summary['source'])
+                _log.debug('precheck: {} (source={})', summary['state'], summary['source'])
             return summary
 
     def _start_lease(self, ctx: dict) -> LeaseState | None:
@@ -609,7 +610,7 @@ class Runtime:
         if not ctx.get('lease_enabled'):
             return None
         if ctx.get('normalized_source') != 'subplayback':
-            _log.warning('lease: skipped (requires source=subplayback, got %s)', ctx.get('normalized_source'))
+            _log.warning('lease: skipped (requires source=subplayback, got {})', ctx.get('normalized_source'))
             ctx['lease_summary'] = {
                 'enabled': True,
                 'skipped': True,
@@ -634,7 +635,7 @@ class Runtime:
             ctx['lease_state'] = state
             ctx['lease_summary'] = state.to_summary()
             _log.info(
-                'lease: started (duration=%ds, offline_slot=%s)',
+                'lease: started (duration={}s, offline_slot={})',
                 state.duration_seconds,
                 state.offline_slot_available,
             )
@@ -667,7 +668,7 @@ class Runtime:
             ctx['lease_state'] = state
             ctx['lease_summary'] = state.to_summary()
             _log.info(
-                'lease: renewed (#%d, duration=%ds)',
+                'lease: renewed (#{}, duration={}s)',
                 state.renew_count,
                 state.duration_seconds,
             )
@@ -681,7 +682,7 @@ class Runtime:
             summary = state.to_summary()
             ctx['lease_summary'] = summary
             _log.info(
-                'lease: stopped (mode=%s, renews=%d)',
+                'lease: stopped (mode={}, renews={})',
                 state.stop_mode,
                 state.renew_count,
             )
@@ -710,7 +711,7 @@ class Runtime:
             guidance = format_session_expired_guidance(
                 failure_info, readiness, relogin_requested=False,
             )
-            _log.error('%s', guidance)
+            _log.error('{}', guidance)
             detail = dict(getattr(source_error, 'detail', None) or {})
             detail['session_expired'] = True
             raise err_cls(guidance, **detail) from source_error
@@ -718,17 +719,17 @@ class Runtime:
         if ctx.get('relogin_attempted'):
             reason = str(failure_info.get('reason') or 'session expired')
             msg = (
-                f'自动重登后会话仍被服务端拒绝（{reason}）；'
-                f'请检查账号或设备状态后手工运行 `{readiness["command"]}`。'
+                f'Session was still rejected by the server after automatic relogin ({reason}). '
+                f'Next: verify your account/device state and run `{readiness["command"]}` manually.'
             )
-            _log.error('%s', msg)
+            _log.error('{}', msg)
             raise err_cls(msg, session_expired=True, relogin_exhausted=True) from source_error
 
         if not readiness.get('can_auto_relogin'):
             guidance = format_session_expired_guidance(
                 failure_info, readiness, relogin_requested=True,
             )
-            _log.error('%s', guidance)
+            _log.error('{}', guidance)
             raise ConfigError(
                 guidance,
                 session_expired=True,
@@ -736,7 +737,7 @@ class Runtime:
             ) from source_error
 
         _log.warning(
-            'session expired (%s); attempting automatic relogin',
+            'session expired ({}); attempting automatic relogin',
             failure_info.get('reason') or 'expired',
         )
         provider = opts.get('password_provider')
@@ -749,7 +750,7 @@ class Runtime:
                 password = Path(pw_file).expanduser().read_text(encoding='utf-8').strip()
             if not password:
                 raise ConfigError(
-                    '自动重登所需密码为空，请检查 --password-file 或重新输入密码',
+                    'Password for automatic relogin is empty. Next: check --password-file or enter the password interactively.',
                     session_expired=True,
                 )
             target_session = (
@@ -846,7 +847,7 @@ class Runtime:
                 ctx['developer_token'] = token
             return track
         except Exception as exc:  # noqa: BLE001
-            _log.debug('song metadata lookup skipped (id=%s): %s', adam_id, exc)
+            _log.debug('song metadata lookup skipped (id={}): {}', adam_id, exc)
             return None
         finally:
             if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
@@ -887,7 +888,7 @@ class Runtime:
                         max_height=track.artwork_height,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    _log.warning('artwork fetch failed (id=%s): %s', adam_id, exc)
+                    _log.warning('artwork fetch failed (id={}): {}', adam_id, exc)
                     cached = None
                 cache[cache_key] = cached
             if cached is not None:
@@ -899,7 +900,7 @@ class Runtime:
             dev_tok, mut, skip_reason = self._ensure_amp_lyrics_tokens(ctx)
             if not mut:
                 lyrics_status = skip_reason or 'skipped: requires Media-User-Token'
-                _log.debug('lyrics skipped (id=%s): %s', adam_id, lyrics_status)
+                _log.debug('lyrics skipped (id={}): {}', adam_id, lyrics_status)
             elif not dev_tok:
                 lyrics_status = 'skipped: missing developer token'
             else:
@@ -916,19 +917,19 @@ class Runtime:
                             except Exception as retry_exc:  # noqa: BLE001
                                 lyric_doc = None
                                 lyrics_status = f'skipped: {retry_exc}'
-                                _log.warning('lyrics fetch skipped after refresh (id=%s): %s', adam_id, retry_exc)
+                                _log.warning('lyrics fetch skipped after refresh (id={}): {}', adam_id, retry_exc)
                         else:
                             lyric_doc = None
                             lyrics_status = skip_reason2 or f'skipped: {exc}'
-                            _log.warning('lyrics token refresh failed (id=%s): %s', adam_id, lyrics_status)
+                            _log.warning('lyrics token refresh failed (id={}): {}', adam_id, lyrics_status)
                     else:
                         lyric_doc = None
                         lyrics_status = f'skipped: {exc}'
-                        _log.warning('lyrics fetch skipped (id=%s): %s', adam_id, exc)
+                        _log.warning('lyrics fetch skipped (id={}): {}', adam_id, exc)
                 except Exception as exc:  # noqa: BLE001
                     lyric_doc = None
                     lyrics_status = f'skipped: {exc}'
-                    _log.warning('lyrics fetch skipped (id=%s): %s', adam_id, exc)
+                    _log.warning('lyrics fetch skipped (id={}): {}', adam_id, exc)
                 if lyrics_status == 'disabled':
                     if lyric_doc and lyric_doc.get('plain'):
                         lyrics_text = lyric_doc['plain']
@@ -995,7 +996,7 @@ class Runtime:
             if force_refresh:
                 ctx['media_user_token'] = None
                 ctx['media_user_token_source'] = None
-            _log.debug('lyrics token chain unavailable: %s', reason)
+            _log.debug('lyrics token chain unavailable: {}', reason)
             return ctx.get('developer_token'), None, f'skipped: requires Media-User-Token ({reason})'
 
         ctx['api_token'] = tokens.api_token
@@ -1014,7 +1015,7 @@ class Runtime:
                     acquired_at=tokens.acquired_at,
                 )
             except Exception as exc:  # noqa: BLE001
-                _log.debug('failed to cache AMP tokens to session file: %s', exc)
+                _log.debug('failed to cache AMP tokens to session file: {}', exc)
         _log.info('lyrics: acquired Media-User-Token via apiToken -> createAmpToken')
         return tokens.api_token, tokens.media_user_token, None
 
@@ -1046,7 +1047,7 @@ class Runtime:
         asset_desc = describe_classic_asset(asset)
         track_title = _extract_track_title(doc) or str(asset.metadata.get('itemName') or '')
         _log.info(
-            'dispatch: id=%s%s (classic %s, %s, tracks=%s)',
+            'dispatch: id={}{} (classic {}, {}, tracks={})',
             adam_id,
             f' track={track_title!r}' if track_title else '',
             asset.flavor or 'classic',
@@ -1055,7 +1056,7 @@ class Runtime:
         )
         keys_by_track = derive_asset_keys(asset.sinfs, is_video=asset.is_video, include_subtitles=True)
         _log.info(
-            'classic: derived %d track key(s) (%s)',
+            'classic: derived {} track key(s) ({})',
             len(keys_by_track),
             ', '.join(sorted(keys_by_track.keys())),
         )
@@ -1103,7 +1104,7 @@ class Runtime:
             faststart=faststart,
         )
         out_bytes = path.stat().st_size
-        _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
+        _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
             'source': ctx['normalized_source'],
             'protocol': 'classic',
@@ -1216,14 +1217,14 @@ class Runtime:
                 disp_ckc = dispatch_content_key(doc)
                 track_title = _extract_track_title(doc)
                 _log.info(
-                    'dispatch: id=%s%s%s',
+                    'dispatch: id={}{}{}',
                     adam_id,
                     f' track={track_title!r}' if track_title else '',
                     ' (inline CKC)' if disp_ckc else '',
                 )
                 variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
                 _log.info(
-                    'master: selected %s (%s, %d kbps)',
+                    'master: selected {} ({}, {} kbps)',
                     quality,
                     variant.audio or variant.codecs,
                     int(variant.bandwidth // 1000),
@@ -1240,7 +1241,7 @@ class Runtime:
                     raise ConfigError('media playlist has no key URI')
                 part_count = len(getattr(media, 'parts', ()) or media.segments)
                 _log.info(
-                    'media: %d segments%s, %d key(s)',
+                    'media: {} segments{}, {} key(s)',
                     part_count,
                     ' (+init)' if media.map_uri else '',
                     len(unique_uris),
@@ -1265,7 +1266,7 @@ class Runtime:
                 if relogin_retry:
                     continue
                 _log.info(
-                    'ckc: acquired %d content key(s)%s',
+                    'ckc: acquired {} content key(s){}',
                     len(keys_by_uri),
                     ' (inline)' if (disp_ckc and len(unique_uris) == 1) else '',
                 )
@@ -1308,15 +1309,15 @@ class Runtime:
                     is_hls_stream=True,
                 )
                 for warn in verification['warnings']:
-                    _log.warning('verify: %s', warn)
+                    _log.warning('verify: {}', warn)
                 if verification['ok'] and (verification['actual'].get('duration_ms') or verification['actual'].get('sample_rate')):
                     _log.info(
-                        'verify: ok (duration=%s, sample_rate=%s, bytes=%d)',
+                        'verify: ok (duration={}, sample_rate={}, bytes={})',
                         f"{verification['actual']['duration_ms'] / 1000.0:.2f}s" if verification['actual'].get('duration_ms') else '-',
                         verification['actual'].get('sample_rate') or '-',
                         out_bytes,
                     )
-                _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
+                _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
                 return {
                     'source': normalized_source,
                     'link': link.to_dict(),
@@ -1347,7 +1348,7 @@ class Runtime:
                 ctx['developer_token'] = developer_token
                 media_token = request_media_user_token(client, session, developer_token, self.clock.now())
                 ctx['media_user_token'] = media_token
-                _log.info('dispatch: developer/media tokens acquired (id=%s)', adam_id)
+                _log.info('dispatch: developer/media tokens acquired (id={})', adam_id)
                 master_url = request_master_playlist(
                     traced_http, developer_token, media_token, adam_id, self.user_agent,
                 )
@@ -1359,7 +1360,7 @@ class Runtime:
                 raise
             variant, variant_url = select_variant(traced_http, master_url, quality)
             _log.info(
-                'master: selected %s (%s, %d kbps)',
+                'master: selected {} ({}, {} kbps)',
                 quality,
                 variant.audio or variant.codecs,
                 int(variant.bandwidth // 1000),
@@ -1369,7 +1370,7 @@ class Runtime:
                 raise ConfigError('media playlist has no key URI')
             part_count = len(getattr(media, 'parts', ()) or media.segments)
             _log.info(
-                'media: %d segments%s, 1 key(s)',
+                'media: {} segments{}, 1 key(s)',
                 part_count,
                 ' (+init)' if media.map_uri else '',
             )
@@ -1417,15 +1418,15 @@ class Runtime:
                 is_hls_stream=True,
             )
             for warn in verification['warnings']:
-                _log.warning('verify: %s', warn)
+                _log.warning('verify: {}', warn)
             if verification['ok'] and (verification['actual'].get('duration_ms') or verification['actual'].get('sample_rate')):
                 _log.info(
-                    'verify: ok (duration=%s, sample_rate=%s, bytes=%d)',
+                    'verify: ok (duration={}, sample_rate={}, bytes={})',
                     f"{verification['actual']['duration_ms'] / 1000.0:.2f}s" if verification['actual'].get('duration_ms') else '-',
                     verification['actual'].get('sample_rate') or '-',
                     out_bytes,
                 )
-            _log.info('done: wrote %s (%s, %d bytes)', path, format_bytes(out_bytes), out_bytes)
+            _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
             return {
                 'source': normalized_source,
                 'link': link.to_dict(),
@@ -1497,7 +1498,7 @@ class Runtime:
                 parse_track_selection(tracks)
             out_dir = _resolve_batch_output_dir(out)
             _log.info(
-                'link: kind=%s id=%s quality=%s source=%s (collection)',
+                'link: kind={} id={} quality={} source={} (collection)',
                 link.kind,
                 link.resource_id,
                 quality,
@@ -1507,7 +1508,7 @@ class Runtime:
             collection = self._resolve_catalog(ctx, link)
             selected = select_tracks(collection.tracks, tracks)
             _log.info(
-                'catalog: %s %s (%s) -> %d/%d tracks via %s',
+                'catalog: {} {} ({}) -> {}/{} tracks via {}',
                 collection.kind,
                 collection.resource_id,
                 collection.title or 'untitled',
@@ -1526,7 +1527,7 @@ class Runtime:
                     self._renew_lease_if_needed(ctx)
                     target = _unique_batch_target(out_dir, track, effective_template, used_names)
                     _log.info(
-                        'track %d/%d: id=%s%s -> %s',
+                        'track {}/{}: id={}{} -> {}',
                         pos,
                         len(selected),
                         track.adam_id,
@@ -1566,7 +1567,7 @@ class Runtime:
                         })
                     except Exception as exc:
                         _log.error(
-                            'track %d/%d failed (id=%s): %s',
+                            'track {}/{} failed (id={}): {}',
                             pos,
                             len(selected),
                             track.adam_id,
@@ -1583,7 +1584,7 @@ class Runtime:
             finally:
                 lease_summary = self._stop_lease(ctx)
             _log.info(
-                'batch done: %d/%d succeeded, %d failed (dir=%s)',
+                'batch done: {}/{} succeeded, {} failed (dir={})',
                 len(succeeded),
                 len(selected),
                 len(failed),
@@ -1618,7 +1619,7 @@ class Runtime:
         if tracks is not None:
             select_tracks([adam_id], tracks)
         _log.info(
-            'link: kind=%s id=%s quality=%s source=%s',
+            'link: kind={} id={} quality={} source={}',
             link.kind,
             adam_id,
             quality,
@@ -1705,7 +1706,7 @@ class Runtime:
             try:
                 link = parse_link(raw_url)
             except Exception as exc:
-                _log.error('batch input invalid (%s): %s', sanitize_url(raw_url), exc)
+                _log.error('batch input invalid ({}): {}', sanitize_url(raw_url), exc)
                 failed.append({
                     'url': raw_url,
                     'adam_id': None,
@@ -1716,7 +1717,7 @@ class Runtime:
                 continue
             if link.kind == 'artist':
                 err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
-                _log.error('batch input unsupported (%s): %s', link.resource_id, err_msg)
+                _log.error('batch input unsupported ({}): {}', link.resource_id, err_msg)
                 failed.append({
                     'url': link.url,
                     'adam_id': link.resource_id,
@@ -1730,7 +1731,7 @@ class Runtime:
                     collection = self._resolve_catalog(ctx, link)
                     selected = select_tracks(collection.tracks, tracks)
                 except Exception as exc:
-                    _log.error('catalog resolution failed (%s %s): %s', link.kind, link.resource_id, exc)
+                    _log.error('catalog resolution failed ({} {}): {}', link.kind, link.resource_id, exc)
                     failed.append({
                         'url': link.url,
                         'adam_id': link.resource_id,
@@ -1744,7 +1745,7 @@ class Runtime:
                     'selected_tracks': len(selected),
                 })
                 _log.info(
-                    'catalog: %s %s (%s) -> %d/%d tracks via %s',
+                    'catalog: {} {} ({}) -> {}/{} tracks via {}',
                     collection.kind,
                     collection.resource_id,
                     collection.title or 'untitled',
@@ -1778,7 +1779,7 @@ class Runtime:
                 naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
                 target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
                 _log.info(
-                    'track %d/%d: id=%s%s -> %s',
+                    'track {}/{}: id={}{} -> {}',
                     pos,
                     len(queue),
                     adam_id,
@@ -1811,7 +1812,7 @@ class Runtime:
                         'faststart': result['faststart'],
                     })
                 except Exception as exc:
-                    _log.error('track %d/%d failed (id=%s): %s', pos, len(queue), adam_id, exc)
+                    _log.error('track {}/{} failed (id={}): {}', pos, len(queue), adam_id, exc)
                     failed.append({
                         'index': pos,
                         'url': track_link.url,
@@ -1825,7 +1826,7 @@ class Runtime:
             lease_summary = self._stop_lease(ctx)
 
         _log.info(
-            'batch done: %d/%d succeeded, %d failed (dir=%s)',
+            'batch done: {}/{} succeeded, {} failed (dir={})',
             len(succeeded),
             total_items,
             len(failed),

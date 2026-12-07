@@ -79,7 +79,7 @@ def arithmetic_hash_compress(
 ) -> tuple[int, int, int, int, int, int, int, int]:
     """对单个 64 字节消息分组执行 64 轮压缩与状态合并。"""
     if len(block) != 64:
-        raise ValueError('arithmetic_hash 压缩分组必须为 64 字节')
+        raise ValueError('arithmetic_hash compression groups must be 64 bytes')
     words = [int.from_bytes(block[index * 4:index * 4 + 4], 'big') for index in range(16)]
     for index in range(16, 64):
         words.append(

@@ -332,7 +332,7 @@ class LoginTests(unittest.TestCase):
         self.assertIn('-22947', str(ctx_bad.exception))
 
         # Friendly hints for -29004 (invalid device state) and 3058 (device slots full)
-        for code, expected in (('-29004', '设备状态无效'), ('3058', '槽位已满')):
+        for code, expected in (('-29004', 'Invalid device state'), ('3058', 'device slot limit')):
             class CodeRejectStore(FakeStore):
                 def __call__(self, url, body, headers, method, _code=code):
                     if 'bag.xml' in url:

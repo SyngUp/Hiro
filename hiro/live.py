@@ -1866,7 +1866,7 @@ def verify_downloaded_artifact(
     actual_sample_rate = actual.get('sample_rate')
 
     if actual_bytes <= 0:
-        warnings.append('产物文件为空（0 bytes）')
+        warnings.append('Artifact file is empty (0 bytes)')
 
     ref_duration_ms = declared_duration_ms if (declared_duration_ms and declared_duration_ms > 0) else playlist_duration_ms
     ref_duration_source = 'declared' if (declared_duration_ms and declared_duration_ms > 0) else ('playlist' if playlist_duration_ms else None)
@@ -1875,14 +1875,14 @@ def verify_downloaded_artifact(
         diff_ms = abs(actual_duration_ms - ref_duration_ms)
         if diff_ms > tol_ms:
             warnings.append(
-                f'产物时长与声明不一致：实际 {actual_duration_ms / 1000.0:.2f}s，'
-                f'声明({ref_duration_source}) {ref_duration_ms / 1000.0:.2f}s（偏差 {diff_ms / 1000.0:.2f}s > 容差 {tol_ms / 1000.0:.2f}s）'
+                f'Artifact duration mismatch: actual {actual_duration_ms / 1000.0:.2f}s, '
+                f'declared ({ref_duration_source}) {ref_duration_ms / 1000.0:.2f}s (delta {diff_ms / 1000.0:.2f}s > tolerance {tol_ms / 1000.0:.2f}s)'
             )
 
     expected_sr = variant_sample_rate if (variant_sample_rate and variant_sample_rate > 0) else declared_sample_rate
     if expected_sr and actual_sample_rate and actual_sample_rate != expected_sr:
         warnings.append(
-            f'产物采样率与声明不一致：实际 {actual_sample_rate} Hz，声明 {expected_sr} Hz'
+            f'Artifact sample rate mismatch: actual {actual_sample_rate} Hz, declared {expected_sr} Hz'
         )
 
     # Size verification: for HLS fMP4 compare against ranged stream bytes (allowing protection strip & artwork remux);
@@ -1892,7 +1892,7 @@ def verify_downloaded_artifact(
         min_expected = int(round(ref_size * (1.0 - float(size_tolerance_ratio))))
         if actual_bytes < min_expected:
             warnings.append(
-                f'产物大小显著低于声明流大小：实际 {actual_bytes} B，预期下界 {min_expected} B（参考 {ref_size} B）'
+                f'Artifact size is significantly below declared stream size: actual {actual_bytes} B, expected floor {min_expected} B (reference {ref_size} B)'
             )
 
     chunks_report: dict = {'applicable': False, 'ok': True, 'checked_chunks': 0, 'reason': 'no chunks/hashes metadata'}
@@ -1913,7 +1913,7 @@ def verify_downloaded_artifact(
                 chunks_info.get('hashes') or (),
             )
             if chunks_report.get('applicable') and not chunks_report.get('ok'):
-                warnings.append(f'产物分块哈希校验不一致：{chunks_report.get("reason")}')
+                warnings.append(f'Artifact chunk hash mismatch: {chunks_report.get("reason")}')
 
     return {
         'ok': len(warnings) == 0,

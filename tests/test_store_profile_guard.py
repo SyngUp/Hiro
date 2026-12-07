@@ -76,7 +76,7 @@ class StoreProfileGuardTests(unittest.TestCase):
                 clock=lambda: 1700000000.0,
             )
         message = str(ctx.exception)
-        self.assertIn('Store 登录需要 store 档案', message)
+        self.assertIn('Store login requires a store device profile', message)
         self.assertIn('GSA', message)
         self.assertIn('384B', message)
 
@@ -90,7 +90,7 @@ class StoreProfileGuardTests(unittest.TestCase):
                 clock=lambda: 1700000000.0,
             )
         message = str(ctx.exception)
-        self.assertIn('Store 登录需要 store 档案', message)
+        self.assertIn('Store login requires a store device profile', message)
         self.assertIn('GSA', message)
         self.assertIn('400B', message)
 
@@ -108,8 +108,8 @@ class StoreProfileGuardTests(unittest.TestCase):
             self.assertEqual(http.calls, [])
             message = str(ctx.exception)
             self.assertIn('store', message)
-            self.assertIn('置备', message)
-            self.assertIn('store 状态目录', message)
+            self.assertIn('provision', message.lower())
+            self.assertIn('--store-state', message)
 
     def test_runtime_login_rejects_non_store_profile_in_store_state_dir(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -131,7 +131,7 @@ class StoreProfileGuardTests(unittest.TestCase):
                 runtime.login('user@example.com', 'secret')
             self.assertEqual(http.calls, [])
             message = str(ctx.exception)
-            self.assertIn('Store 登录需要 store 档案', message)
+            self.assertIn('Store login requires a store device profile', message)
             self.assertIn('GSA', message)
 
     def test_runtime_run_does_not_fallback_to_main_state(self) -> None:
@@ -146,7 +146,7 @@ class StoreProfileGuardTests(unittest.TestCase):
             with self.assertRaises(ConfigError) as ctx:
                 runtime.run('https://music.apple.com/us/song/x/1234')
             self.assertEqual(http.calls, [])
-            self.assertIn('store 状态目录', str(ctx.exception))
+            self.assertIn('--store-state', str(ctx.exception))
 
     def test_runtime_run_explicit_store_state_validates_profile(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

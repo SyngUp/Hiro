@@ -336,12 +336,12 @@ _GUID_LEN = 111
 _STORE_GUID_LEN = 12
 _DEVICE_ID_LEN = 36
 RELOGIN_GUIDANCE = (
-    "会话已过期或无效，请重新运行 `hiro login --email <email> --state <state> "
-    "--store-state <store_state>` 重新登录生成新的 session.json（自动重登为后续扩展）。"
+    "Session expired or invalid. Next: run `hiro login --email <email> --state <state> "
+    "--store-state <store_state>` to create a fresh session.json."
 )
 INCOMPLETE_SESSION_GUIDANCE = (
-    "会话文件缺少必要字段（dsid 或 passwordToken），请重新运行 `hiro login --email <email> "
-    "--state <state> --store-state <store_state>` 生成有效会话。"
+    "Session file is missing required fields (dsid or passwordToken). Next: run `hiro login --email <email> "
+    "--state <state> --store-state <store_state>` to generate a valid session."
 )
 
 
@@ -396,7 +396,7 @@ def summarize_session_file(
     target = Path(path).expanduser()
     if not target.exists():
         raise ConfigError(
-            f"store session file does not exist: {target} — 请先运行 `hiro login` 生成 session.json"
+            f"Store session file does not exist: {target}. Next: run `hiro login` to generate session.json."
         )
     if target.is_dir():
         raise ConfigError(f"store session path is a directory, expected a file: {target}")
@@ -489,8 +489,9 @@ def _resolve_optional_store_profile(
         dev_file = Path(store_state).expanduser() / "device.json"
         if not dev_file.is_file():
             raise ConfigError(
-                "store 状态目录缺少 device.json，请先置备 store 档案或指定正确的 --store-state: "
+                "Store state directory is missing device.json: "
                 + str(dev_file)
+                + ". Next: provision a store profile with `hiro device new` or pass --store-state <dir>."
             )
         profile = load_profile(dev_file)
         try:
@@ -645,7 +646,7 @@ def check_session_online(
         resp = raw_http(url, body, headers, method)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         http_log.debug(
-            "HTTP %s %s -> %s (%d B, %.0fms)",
+            "HTTP {} {} -> {} ({} B, {:.0f}ms)",
             str(method).upper(),
             sanitize_url(str(url)),
             getattr(resp, "status", None),
@@ -891,7 +892,7 @@ def inspect_relogin_readiness(
         )
         has_store_profile = profile is not None
         if not has_store_profile:
-            store_profile_error = "未找到有效的 store 设备档案（device.json）"
+            store_profile_error = "No valid store device profile (device.json) found"
     except ConfigError as exc:
         store_profile_error = str(exc)
 
@@ -903,7 +904,7 @@ def inspect_relogin_readiness(
         if pf.is_file():
             password_file_ok = True
         else:
-            password_file_error = f"密码文件不存在或不可读: {pf}"
+            password_file_error = f"Password file does not exist or is unreadable: {pf}"
     has_password_source = password_file_ok or bool(has_password_provider)
 
     missing: list[str] = []
@@ -941,11 +942,11 @@ def format_session_expired_guidance(
     reason = str(failure_info.get("reason") or "session expired")
     command = str(readiness.get("command") or RELOGIN_GUIDANCE)
     if not readiness.get("has_store_profile"):
-        detail = readiness.get("store_profile_error") or "缺少有效的 store 设备档案"
+        detail = readiness.get("store_profile_error") or "missing valid store device profile"
         return (
-            f"会话已失效（{reason}），且当前状态目录无可重登的 store 设备档案（{detail}）；"
-            "请先通过 `hiro device new` / `hiro device import` 准备 store 档案，再运行 "
-            f"`{command}` 重新登录。"
+            f"Session expired ({reason}) and no reusable store device profile was found ({detail}). "
+            "Next: prepare a store profile with `hiro device new` or `hiro device import`, then run "
+            f"`{command}` to sign in again."
         )
     if relogin_requested:
         missing_parts: list[str] = []
@@ -955,15 +956,16 @@ def format_session_expired_guidance(
             if readiness.get("password_file_error"):
                 missing_parts.append(str(readiness["password_file_error"]))
             else:
-                missing_parts.append("--password-file <path>（或交互式终端输入密码）")
-        missing_desc = "、".join(missing_parts) or "认证凭据"
+                missing_parts.append("--password-file <path> (or interactive password prompt)")
+        missing_desc = ", ".join(missing_parts) or "credentials"
         return (
-            f"会话已失效（{reason}），已启用 --relogin 但缺少自动重登所需凭据（{missing_desc}）；"
-            f"请补充参数重试，或先手工运行 `{command}` 重新登录（密码不会被缓存）。"
+            f"Session expired ({reason}); --relogin is enabled but required credentials are missing ({missing_desc}). "
+            f"Next: supply the missing option(s) and retry, or run `{command}` manually (passwords are never cached)."
         )
     return (
-        f"会话已失效（{reason}）；检测到可用的 store 设备档案，可直接运行 `{command}` 重新登录，"
-        "或在 `hiro run` 中附加 `--relogin --email <email> --password-file <path>`（或交互输入密码）自动重登。"
+        f"Session expired ({reason}); a usable store device profile is available. "
+        f"Next: run `{command}` to sign in again, or pass "
+        "`--relogin --email <email> --password-file <path>` (or enter the password interactively) to `hiro run`."
     )
 
 
@@ -995,10 +997,10 @@ _SAFE_ACCOUNT_FLAG_KEYS = (
     "hasSubscriptionFamilySharingEnabled",
 )
 _RESTRICTED_ACCOUNT_FLAG_LABELS = (
-    ("isDisabledAccount", "账号已禁用"),
-    ("isRestrictedAccount", "账号受限"),
-    ("isInBadCredit", "账号存在欠费/支付异常"),
-    ("isInRestrictedRegion", "账号位于受限地区"),
+    ("isDisabledAccount", "account disabled"),
+    ("isRestrictedAccount", "account restricted"),
+    ("isInBadCredit", "account billing/payment issue"),
+    ("isInRestrictedRegion", "account in restricted region"),
 )
 _SAFE_MUSIC_SUB_KEYS = (
     "status",
@@ -1135,7 +1137,7 @@ def evaluate_subscription_status(
             result["state"] = "restricted"
             result["active"] = False
             result["raw_status"] = "restricted"
-            result["reason"] = "accountFlags 标记受限: " + ", ".join(flagged)
+            result["reason"] = "accountFlags restricted: " + ", ".join(flagged)
             return result
 
     sub_root = doc.get("subscriptionStatus") if isinstance(doc.get("subscriptionStatus"), dict) else None
@@ -1225,17 +1227,17 @@ def format_subscription_error(info: dict[str, Any]) -> str:
         detail_parts.append(f"expired_at={time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(expires_at))}")
     if reason and str(reason) != f"subscription status={raw_status}":
         detail_parts.append(str(reason))
-    detail = "，".join(detail_parts)
+    detail = ", ".join(detail_parts)
     if state == "expired":
-        headline = "订阅预检失败：账号订阅已过期"
+        headline = "Subscription precheck failed: subscription has expired"
     elif state == "restricted":
-        headline = "订阅预检失败：账号状态受限"
+        headline = "Subscription precheck failed: account is restricted"
     else:
-        headline = "订阅预检失败：账号当前无有效订阅"
+        headline = "Subscription precheck failed: no active subscription"
     return (
-        f"{headline}（{detail}），已提前中止且未发起 subPlaybackDispatch"
-        "（此错误为订阅/账号资格预检失败，区别于 3058 设备槽位满或 5113 播放拒绝）。"
-        "请确认订阅有效后运行 `hiro login` 刷新会话，或使用 `--skip-precheck` 跳过预检。"
+        f"{headline} ({detail}); aborted before subPlaybackDispatch "
+        "(account/subscription eligibility failure, distinct from 3058 device slot limit or 5113 playback refusal). "
+        "Next: verify your subscription status and run `hiro login` to refresh the session, or pass `--skip-precheck` to bypass."
     )
 
 

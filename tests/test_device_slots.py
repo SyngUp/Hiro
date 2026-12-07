@@ -142,7 +142,7 @@ class RemoteDeviceSlotsUnitTest(unittest.TestCase):
         }).encode("utf-8")
         with self.assertRaises(NetError) as ctx:
             parse_device_slots_response(401, auth_dialog)
-        self.assertIn("新鲜认证", str(ctx.exception))
+        self.assertIn("fresh authentication", str(ctx.exception))
 
         plist_5008 = (
             b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
@@ -150,7 +150,7 @@ class RemoteDeviceSlotsUnitTest(unittest.TestCase):
         )
         with self.assertRaises(NetError) as ctx2:
             parse_device_slots_response(200, plist_5008)
-        self.assertIn("新鲜认证", str(ctx2.exception))
+        self.assertIn("fresh authentication", str(ctx2.exception))
 
     def test_list_remote_device_slots_masks_guid_and_marks_current_device(self) -> None:
         def handler(method, url, body, headers):

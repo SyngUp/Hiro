@@ -174,9 +174,11 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
   输出完整结构化 JSON。查询型命令（`doctor`、`session show`/`check`、
   `device list`/`show`/`verify`/`export`/`slots`、`run --dry-run`、`run --list-variants`、
   `device unbind --dry-run`）保持默认输出 JSON。
-- **日志级别（`-v`/`--verbose`、`-q`/`--quiet`）：** 默认输出简洁单行阶段进度（`INFO`）；
-  `-v`/`--verbose` 开启 `DEBUG` 并显示脱敏后的逐请求 HTTP 摘要；`-q`/`--quiet` 静默进度与人类可读
-  完成摘要，仅保留错误输出（脚本场景可组合 `-q --json` 获取纯净 JSON）。
+- **日志级别（`-v`/`--verbose`、`-q`/`--quiet`）：** 日志统一由 `loguru` 输出至 `stderr`，
+  CLI 提示、进度日志与错误指引统一使用英语（`原因. Next: 下一步指引`），全程自动脱敏且仅在 TTY 终端
+  自动启用着色（管道/重定向输出纯文本）。默认输出简洁单行阶段进度（`INFO`）；`-v`/`--verbose` 开启
+  `DEBUG` 并显示脱敏后的逐请求 HTTP 摘要；`-q`/`--quiet` 静默进度与人类可读完成摘要，仅保留错误输出
+  （脚本场景可组合 `-q --json` 获取纯净 JSON）。
 
 ### 全局配置文件（`hiro.toml`）
 

@@ -229,7 +229,7 @@ class CliPackagingTests(unittest.TestCase):
             parser.parse_args(['login', '--help'])
         self.assertEqual(ctx.exception.code, 0)
         help_text = buf.getvalue()
-        self.assertIn('密码直连 Android native 商店登录', help_text)
+        self.assertIn('Sign in directly to the store', help_text)
         self.assertNotIn('--use-pet', help_text)
         self.assertNotIn('--no-pet', help_text)
         self.assertNotIn('--platform', help_text)

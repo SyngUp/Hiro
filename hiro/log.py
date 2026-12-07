@@ -1,4 +1,4 @@
-"""Structured stderr logging and secret redaction for Hiro CLI and runtime."""
+"""Structured stderr logging (loguru) and secret redaction for Hiro CLI and runtime."""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -6,7 +6,10 @@ import json
 import logging
 import re
 import sys
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from loguru import logger as _loguru_logger
 
 LOGGER_ROOT = "hiro"
 REDACTED = "<redacted>"
@@ -94,6 +97,10 @@ _KV_SECRET_RE = re.compile(
     r"(?P<sep>\s*[:=]\s*)"
     r"(?P<val>\x22[^\x22]*\x22|\x27[^\x27]*\x27|[^\s,;&}\]\)]+)"
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+_FORMAT_BRACE_RE = re.compile(r"\{[a-zA-Z0-9_]*[:!}]")
+
+_MANAGED_SINK_ID: int | None = None
 
 
 def _is_sensitive_query_key(name: str) -> bool:
@@ -215,11 +222,25 @@ def format_bytes(num_bytes: int) -> str:
     return f"{int(num_bytes)} B"
 
 
+def format_error(reason: str, next_step: str | None = None) -> str:
+    """Format a consistent user-facing error message with cause and next step."""
+    clean_reason = reason.strip().rstrip(".")
+    if not next_step:
+        return clean_reason
+    clean_next = next_step.strip()
+    return f"{clean_reason}. Next: {clean_next}"
+
+
+def redact_record(record: Any) -> None:
+    """Loguru patcher that scrubs secrets from log record messages in place."""
+    record["message"] = redact_text(str(record["message"]))
+
+
 class RedactingFilter(logging.Filter):
-    """Logging filter that scrubs secrets from formatted log records."""
+    """Stdlib logging filter kept for compatibility; delegates to ``redact_text``."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        """Scrub secrets from the formatted log record message in place."""
+        """Scrub secrets from a stdlib log record message in place."""
         try:
             rendered = record.getMessage()
         except Exception:
@@ -229,74 +250,215 @@ class RedactingFilter(logging.Filter):
         return True
 
 
-class _HiroFormatter(logging.Formatter):
-    """Concise single-line formatter compatible with Hiro stderr conventions."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        message = record.getMessage()
-        if record.levelno >= logging.ERROR:
-            if message.startswith("[ERROR]"):
-                return message
-            return f"[ERROR] {message}"
-        if record.levelno >= logging.WARNING:
-            if message.startswith("[hiro]"):
-                return message
-            return f"[hiro] [WARN] {message}"
-        if record.levelno >= logging.INFO:
-            if message.startswith("[hiro]"):
-                return message
-            return f"[hiro] {message}"
-        return f"[hiro] [DEBUG] {message}"
+def _safe_write(stream: Any, text: str) -> int:
+    try:
+        return int(stream.write(text))
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        safe = text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
+        return int(stream.write(safe))
 
 
-class _DynamicStderrHandler(logging.StreamHandler):
-    """StreamHandler that follows sys.stderr dynamically unless pinned."""
+class _DynamicStderrSink:
+    """Loguru sink that follows ``sys.stderr`` dynamically and reports its TTY status."""
 
-    def __init__(self, stream=None) -> None:
-        super().__init__(stream)
-        self._pinned = stream is not None
+    def write(self, message: str) -> int:
+        target = sys.stderr
+        out = message if self.isatty() else _ANSI_ESCAPE_RE.sub("", message)
+        return _safe_write(target, out)
+
+    def flush(self) -> None:
+        flush = getattr(sys.stderr, "flush", None)
+        if callable(flush):
+            flush()
+
+    def isatty(self) -> bool:
+        isatty = getattr(sys.stderr, "isatty", None)
+        return bool(isatty()) if callable(isatty) else False
+
+
+class _PinnedStreamSink:
+    """Loguru sink pinned to an explicit stream with legacy-encoding fallback."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, message: str) -> int:
+        return _safe_write(self._stream, message)
+
+    def flush(self) -> None:
+        flush = getattr(self._stream, "flush", None)
+        if callable(flush):
+            flush()
+
+    def isatty(self) -> bool:
+        isatty = getattr(self._stream, "isatty", None)
+        return bool(isatty()) if callable(isatty) else False
+
+
+def _format_record(record: Any) -> str:
+    """Return a concise single-line loguru format template.
+
+    Uses ``{message}`` rather than interpolating ``record["message"]`` directly so
+    literal angle brackets (e.g. ``<redacted>``) are never parsed as color tags.
+    """
+    level_no = int(record["level"].no)
+    message = str(record["message"])
+    if level_no >= 40:
+        if message.startswith("[ERROR]"):
+            return "{message}\n"
+        return "<red><bold>[ERROR]</bold></red> {message}\n"
+    if level_no >= 30:
+        if message.startswith("[hiro]"):
+            return "{message}\n"
+        return "<yellow>[hiro] [WARN]</yellow> {message}\n"
+    if level_no >= 20:
+        if message.startswith("[hiro]"):
+            return "{message}\n"
+        return "<cyan>[hiro]</cyan> {message}\n"
+    return "<dim>[hiro] [DEBUG]</dim> {message}\n"
+
+
+def _render_message(message: object, args: tuple[object, ...], kwargs: dict[str, object]) -> str:
+    if not args and not kwargs:
+        return str(message)
+    text = str(message)
+    if kwargs or "{}" in text or _FORMAT_BRACE_RE.search(text):
+        try:
+            return text.format(*args, **kwargs)
+        except Exception:
+            pass
+    if args and "%" in text:
+        try:
+            return text % args
+        except Exception:
+            pass
+    return text
+
+
+class HiroLogger:
+    """Loguru-backed logger supporting both ``{}`` and legacy ``%`` formatting."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._logger = _loguru_logger.bind(hiro_logger=name)
+
+    def _emit(
+        self,
+        level: str,
+        message: object,
+        *args: object,
+        exc_info: Any = None,
+        **kwargs: object,
+    ) -> None:
+        rendered = _render_message(message, args, kwargs)
+        opt_logger = self._logger.opt(depth=2, exception=exc_info) if exc_info else self._logger.opt(depth=2)
+        opt_logger.log(level, "{}", rendered)
+
+    def debug(self, message: object, *args: object, **kwargs: object) -> None:
+        """Emit a DEBUG log entry."""
+        self._emit("DEBUG", message, *args, **kwargs)
+
+    def info(self, message: object, *args: object, **kwargs: object) -> None:
+        """Emit an INFO log entry."""
+        self._emit("INFO", message, *args, **kwargs)
+
+    def warning(self, message: object, *args: object, **kwargs: object) -> None:
+        """Emit a WARNING log entry."""
+        self._emit("WARNING", message, *args, **kwargs)
+
+    warn = warning
+
+    def error(self, message: object, *args: object, **kwargs: object) -> None:
+        """Emit an ERROR log entry."""
+        self._emit("ERROR", message, *args, **kwargs)
+
+    def critical(self, message: object, *args: object, **kwargs: object) -> None:
+        """Emit a CRITICAL log entry."""
+        self._emit("CRITICAL", message, *args, **kwargs)
+
+    def exception(self, message: object, *args: object, **kwargs: object) -> None:
+        """Emit an ERROR log entry with active exception info."""
+        kwargs.setdefault("exc_info", True)
+        self._emit("ERROR", message, *args, **kwargs)
+
+
+class _InterceptHandler(logging.Handler):
+    """Bridge stdlib ``logging`` records under ``hiro.*`` into loguru."""
 
     def emit(self, record: logging.LogRecord) -> None:
-        if not self._pinned:
-            self.stream = sys.stderr
-        super().emit(record)
+        try:
+            level: str | int = _loguru_logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        exc_info = record.exc_info if record.exc_info and record.exc_info[0] is not None else None
+        _loguru_logger.bind(hiro_logger=record.name).opt(exception=exc_info).log(level, "{}", rendered)
 
 
-def get_logger(name: str) -> logging.Logger:
-    """Return a logger under the hiro.* namespace."""
+def get_logger(name: str) -> HiroLogger:
+    """Return a loguru-backed logger under the ``hiro.*`` namespace."""
     if name == LOGGER_ROOT or name.startswith(LOGGER_ROOT + "."):
-        return logging.getLogger(name)
-    return logging.getLogger(f"{LOGGER_ROOT}.{name}")
+        full_name = name
+    else:
+        full_name = f"{LOGGER_ROOT}.{name}"
+    return HiroLogger(full_name)
 
 
-def setup_logging(verbose: bool = False, quiet: bool = False, *, stream=None) -> logging.Logger:
-    """Configure the hiro.* logging hierarchy on stderr.
+def setup_logging(verbose: bool = False, quiet: bool = False, *, stream: Any = None) -> HiroLogger:
+    """Configure Hiro stderr logging via loguru and bridge stdlib ``hiro.*`` loggers.
 
     - default: INFO (concise single-line stage progress)
     - verbose=True: DEBUG (includes per-request HTTP method/url/status/duration)
     - quiet=True: ERROR (errors only; takes precedence over verbose)
+    - colorize=None: loguru automatically enables ANSI colors on TTY streams only
     """
-    root = logging.getLogger(LOGGER_ROOT)
+    global _MANAGED_SINK_ID
     if quiet:
-        level = logging.ERROR
+        level_name, stdlib_level = "ERROR", logging.ERROR
     elif verbose:
-        level = logging.DEBUG
+        level_name, stdlib_level = "DEBUG", logging.DEBUG
     else:
-        level = logging.INFO
-    root.setLevel(level)
-    root.propagate = False
+        level_name, stdlib_level = "INFO", logging.INFO
 
+    if _MANAGED_SINK_ID is not None:
+        try:
+            _loguru_logger.remove(_MANAGED_SINK_ID)
+        except ValueError:
+            pass
+        _MANAGED_SINK_ID = None
+
+    _loguru_logger.configure(patcher=redact_record)
+    sink: Any = _DynamicStderrSink() if stream is None else _PinnedStreamSink(stream)
+    _MANAGED_SINK_ID = _loguru_logger.add(
+        sink,
+        level=level_name,
+        format=_format_record,
+        colorize=None,
+        backtrace=False,
+        diagnose=False,
+    )
+
+    root = logging.getLogger(LOGGER_ROOT)
+    root.setLevel(stdlib_level)
+    root.propagate = False
     for existing in list(root.handlers):
         if getattr(existing, "_hiro_managed", False):
             root.removeHandler(existing)
+    bridge = _InterceptHandler()
+    bridge._hiro_managed = True  # type: ignore[attr-defined]
+    bridge.setLevel(stdlib_level)
+    bridge.addFilter(RedactingFilter())
+    root.addHandler(bridge)
+    return get_logger(LOGGER_ROOT)
 
-    handler = _DynamicStderrHandler(stream=stream)
-    handler._hiro_managed = True  # type: ignore[attr-defined]
-    handler.setLevel(level)
-    handler.setFormatter(_HiroFormatter())
-    handler.addFilter(RedactingFilter())
-    root.addHandler(handler)
-    return root
+
+# Remove loguru default unredacted DEBUG sink on import; setup_logging() attaches the managed sink.
+_loguru_logger.remove()
+_loguru_logger.configure(patcher=redact_record)
 
 
 def print_stdout(text: str) -> None:

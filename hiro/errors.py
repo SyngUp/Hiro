@@ -76,16 +76,16 @@ class MediaError(HiroError):
 
 SERVICE_ERROR_HINTS: dict[str, tuple[str, str]] = {
     '-22947': (
-        '需要双重认证（2FA）验证码',
-        '请在受信设备上查看 6 位验证码，通过 --two-factor file:<path> 或交互式输入提供；若已登记设备意外触发，请确认使用了完整 111B guid 的 store 档案。',
+        'Two-factor authentication (2FA) code required',
+        'Check your trusted device for the 6-digit code and supply it via --two-factor file:<path> or interactive prompt; if an enrolled device triggered 2FA unexpectedly, verify that the store profile uses a full 111-byte guid.',
     ),
     '-29004': (
-        '设备状态无效',
-        '请检查 --store-state 目录下的 store 设备档案是否有效（可运行 hiro device verify），必要时重新置备或导入有效档案。',
+        'Invalid device state',
+        'Run `hiro device verify` to inspect the store profile under --store-state, and reprovision or import a valid profile if needed.',
     ),
     '3058': (
-        '账号已授权设备槽位已满',
-        '请在账号设备管理中移除不再使用的旧设备释放槽位，或改用已登记的 store 设备档案重试。',
+        'Authorized device slot limit reached',
+        'Remove an unused device via `hiro device slots` / `hiro device unbind` to free a slot, or retry with an already-enrolled store profile.',
     ),
 }
 
@@ -98,7 +98,7 @@ def service_error_hint(*codes: object) -> str:
         key = str(raw).strip()
         if key in SERVICE_ERROR_HINTS:
             summary, guidance = SERVICE_ERROR_HINTS[key]
-            return f'[{key}] {summary}：{guidance}'
+            return f'[{key}] {summary}. Next: {guidance}'
     return ''
 
 

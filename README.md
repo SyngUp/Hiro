@@ -194,9 +194,11 @@ leaving `stdout` clean for results):
   pass `--json` to print the full structured JSON payload. Inspection/query commands (`doctor`,
   `session show`/`check`, `device list`/`show`/`verify`/`export`/`slots`, `run --dry-run`,
   `run --list-variants`, `device unbind --dry-run`) print JSON by default.
-- **Logging (`-v`/`--verbose`, `-q`/`--quiet`):** default shows concise single-line stage progress (`INFO`);
-  `-v`/`--verbose` enables `DEBUG` with sanitized per-request HTTP summaries; `-q`/`--quiet` suppresses
-  progress output and human-readable completion summaries (errors only; combine `-q --json` for pure JSON).
+- **Logging (`-v`/`--verbose`, `-q`/`--quiet`):** powered by `loguru` on `stderr` with English user-facing
+  progress/error messages (`reason. Next: guidance`), secret redaction, and automatic ANSI colors on TTY
+  streams only (plain text when piped or redirected). Default shows concise single-line stage progress
+  (`INFO`); `-v`/`--verbose` enables `DEBUG` with sanitized per-request HTTP summaries; `-q`/`--quiet`
+  suppresses progress output and human-readable completion summaries (errors only; combine `-q --json` for pure JSON).
 
 ### Global configuration (`hiro.toml`)
 
