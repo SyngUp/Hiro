@@ -2,259 +2,284 @@
 
 [![CI](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml/badge.svg)](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml)
 
-[中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md)
 
-**Pure Python key acquisition and sample decryption toolkit.** Resolve media links,
-manage local device identities, sign in to obtain a reusable store session, and
-decrypt audio streams in pure Python.
+Hiro is a pure-Python command-line tool that saves songs, albums, playlists, music videos, and live radio stations as locally playable audio or video files using an Apple Music subscription account.
 
-## Highlights
+The project is named after [Hiro Shinosawa (篠澤広)](https://bangumi.tv/character/153582).
 
-- **Self-contained Python package.** Core link parsing, identity derivation,
-  container key handling, media segment processing, and stream decryption are
-  implemented in Python with `cryptography` and `kotone` as runtime dependencies.
-- **Complete CLI workflow.** Manage device profiles (`hiro device`), sign in to
-  create reusable session files (`hiro login`), and resolve/decrypt tracks
-  (`hiro run`) from a single `hiro` entry point.
-- **Built-in diagnostics.** `hiro doctor` inspects local capability availability
-  and can optionally probe endpoint connectivity (`--net`).
-- **Offline Classic tooling.** `hiro classic` provides standalone `sinf2` VM key
-  derivation and non-fragmented `.m4p`/`.m4v`/`.mp4` multi-track decryption.
+> **Usage notice:** This tool is intended solely for saving authorized media locally within the scope of a personal, valid subscription account. Users are responsible for complying with the Apple Terms of Service and all applicable laws.
 
-## Install
+## Features
 
-Requires Python 3.10+, `git`, `cryptography>=41.0`, `httpx[http2]>=0.27`, and `kotone`
-(fetched automatically via PEP 508 Git direct dependency from
-`https://github.com/SyngUp/Kotone.git`; requires access to the `SyngUp/Kotone` repository).
+- **Multiple media types**: songs, albums, playlists, and music videos; multiple links per invocation and batch lists via a manifest file.
+- **Selectable audio quality**: ALAC lossless (default), Hi-Res lossless, Dolby Atmos, AC3, and AAC.
+- **Music videos**: multiple resolution options, preserving audio, video, and subtitle tracks.
+- **Live radio recording**: record a station by ID or link for a specified duration to a local audio file.
+- **Complete metadata and lyrics**: standard tags (title, artist, album, track number, and more), embedded cover artwork, and synchronized lyrics where available.
+- **Streaming-friendly output**: M4A files are faststart-optimized by default and play in mainstream local media players.
+
+## Installation
+
+Python 3.11 or later is required.
 
 ```bash
-python -m venv .venv
-# Windows PowerShell (automatically installs kotone from Git)
-.venv\Scripts\python.exe -m pip install -e .
-# Linux / macOS
-.venv/bin/python -m pip install -e .
+pip install git+https://github.com/SyngUp/Hiro.git
 ```
 
-If you install from a wheel with `--no-deps` or want to pre-install `kotone` first:
-
-```bash
-pip install git+https://github.com/SyngUp/Kotone.git
-```
-
-Optional accelerated AES and system CA trust support:
-
-```bash
-pip install -e ".[fast-aes,system-ca]"
-```
-
-Check the installation:
+`pip` resolves and installs all required dependencies automatically. Verify the installation and local environment with:
 
 ```bash
 hiro --version
-python -m hiro --help
-```
-
-See [`CHANGELOG.md`](CHANGELOG.md) for release notes and [`examples/`](examples/) for minimal Python API scripts (`single_track.py`, `album_batch.py`, `session_check.py`).
-
-## Quick start
-
-### 1. Check local environment
-
-```bash
 hiro doctor
 ```
 
-`hiro run` automatically fetches and caches the FPS certificate bundle at `state/fps_cert.der`
-(or `<state>/fps_cert.der`) when absent; pass `--cert <path>` to override with a local DER file.
-This repository does not ship certificates or credentials.
+`hiro doctor` inspects the local environment; add `--net` to also probe connectivity to remote service endpoints.
 
-### 2. Create or inspect a device profile
+## Quick Start
 
-Create a local device profile under `state/` (or pass `--state <dir>`), list or verify it,
-and inspect or unbind remote account device slots (useful when hitting error `3058` slot limit):
+First-time use consists of three steps: initialize a device identity, sign in, and download media. All examples use the default state directory `state/` (override with `--state`).
 
-```bash
-hiro device new --username you@example.com
-hiro device list
-hiro device verify
+1. **Initialize a device identity**
 
-# Inspect remote account device slots (fresh sign-in recommended; masked GUIDs by default)
-hiro device slots --state state/store_dev --email you@example.com --password-file pw.txt
+   ```bash
+   hiro device new --username <email>
+   ```
 
-# Preview or unbind a removable remote slot (--remote + --dry-run, or --yes to confirm)
-hiro device unbind --remote --index 9 --dry-run --state state/store_dev --email you@example.com --password-file pw.txt
-hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/store_dev --email you@example.com --password-file pw.txt
-```
+   This creates local device identity files in the default state directory `state/`. The same state directory can be reused for the account indefinitely; there is no need to recreate it.
 
-### 3. Sign in to obtain a session
+   > **Note:** Each account can associate only a limited number of devices. If you later encounter a device-slot-limit error, see [Device Slot Management](#device-slot-management).
 
-**Direct Android native password login (no GSA device profile required):**
+2. **Sign in**
 
-```bash
-hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
-```
+   ```bash
+   hiro login --email <email>
+   ```
 
-`hiro login` uses direct Android native password login with the full 111-byte store `guid`
-and writes `session.json` directly.
-Registered store devices sign in with 0 2FA prompts; new devices prompt for a 6-digit code
-(`-22947`) and retry automatically with `attempt=2`. If `--password-file` or `--two-factor` is
-omitted, Hiro prompts interactively.
+   - The password is entered interactively by default; alternatively, use `--password-file <password-file>` to read it from a text file containing a single line.
+   - The first sign-in on a new device usually requires two-factor authentication. Enter the 6-digit code received on a trusted device when prompted; for automation, supply the code via `--two-factor file:<code-file>` or `--two-factor cmd:<command>`.
+   - On success, the session is saved to `state/session.json` (customize with `--session-out <path>`). Subsequent downloads reuse this session automatically without signing in again.
 
-> **Deprecated:** The legacy GSA + PET login path (`--use-pet`, `--platform`) has been removed
-> from the active CLI and runtime and archived under `hiro/deprecated/` (see
-> [hiro/deprecated/README.md](hiro/deprecated/README.md)).
+3. **Download media**
 
-### 4. Acquire key and decrypt media
+   ```bash
+   hiro run "https://music.apple.com/us/song/example-song/1440000000" -o song.m4a
+   ```
 
-**Single track:**
+   On completion, a summary with the output path, file size, and duration is printed. The resulting file opens directly in any local media player.
+
+## Downloading
+
+### Albums and Playlists
+
+To download an entire album or playlist, specify an output directory (default file naming is `{artist} - {title}`; without `-o`, output goes to the `out` directory):
 
 ```bash
-hiro run "<song-link>" --quality alac -o out.m4a
+# Download a full album into a directory
+hiro run "https://music.apple.com/us/album/example-album/1440000000" -o <out-dir>/
+
+# Download only tracks 1, 3, and 5 through 7 of a playlist
+hiro run "<URL>" -o <out-dir>/ --tracks 1,3,5-7
 ```
 
-**Album, playlist, and batch downloads:** pass an album or playlist URL, multiple URLs, or a
-`--batch-file <urls.txt>` manifest (one URL per line, `#` comments ignored). Use `-o <dir>`
-for the output directory (default: `out/`, naming tracks with `{artist} - {title}` by default,
-falling back to `{adamId}.m4a` when metadata is absent) and `--tracks` to pick a 1-based subset.
-Downloaded `.m4a` files automatically receive pure-Python MP4 tags (title, artist, album, track,
-disc, date, genre, composer), embedded JPEG/PNG cover artwork, and faststart (`moov` before `mdat`).
-Valid `--quality` choices are `alac`, `hi-res`, `atmos`, `ac3`, `aac`, and `auto` (invalid values
-fail fast before network requests). For `music-video` links and Classic non-fragmented assets (`sinf2` + `.m4v`/`.m4p`), Hiro automatically runs the bundled pure-Python Classic `sinf2` VM for video/audio/subtitle tracks, verifies chunk MD5 hashes, decrypts all tracks in place (video offset-16/stride-512/chunk-32 CBC, audio/subtitle full-sample CBC), patches codec boxes (`drms`→`mp4a`, `drmi`→`avc1`, `sinf`→`free`), and selects resolution via `--video-quality best|1080p|720p|480p|sd` (aliases `hdmv`/`sdmv`). Lyrics (TTML) are
-fetched automatically via the `apiToken` → `createMusicToken` chain (`--lyrics` enabled by default;
-disable with `--no-lyrics`), cached in `session.json` (summarized without secrets by `hiro session show`),
-and embedded into `©lyr` (tracks without lyrics are marked `unavailable` and skipped gracefully). Individual track failures do not abort
-the rest of the batch; Hiro prints a concise human-readable summary by default (or the full
-JSON summary with `succeeded`/`failed` lists when `--json` is passed) and exits non-zero if any item failed.
+If individual tracks fail during a batch, the remaining tracks continue; a summary of successes and failures is reported at the end.
+
+### Multiple Links and Manifest Files
+
+Pass multiple links in one invocation, or read a batch manifest with `--batch-file` (one URL per line; blank lines and `#` comments are ignored):
 
 ```bash
-# Download an entire album or a track subset into a directory
-hiro run "<album-or-playlist-link>" --quality alac --tracks 1,3,5-7 -o downloads/
+hiro run "<URL1>" "<URL2>" "<URL3>" -o <out-dir>/
 
-# Download multiple URLs and/or a manifest file
-hiro run "<url-1>" "<url-2>" --batch-file urls.txt --quality alac -o downloads/
+# Read links from a manifest file
+hiro run --batch-file <batch-file> -o <out-dir>/
 ```
 
-The FPS certificate is fetched and cached automatically under `<state>/fps_cert.der` on first run.
-To override the state directory, session file, or certificate path explicitly:
+### Audio Quality
+
+Select the preferred audio tier with `--quality` (`hiro run` defaults to `alac`):
 
 ```bash
-hiro run "<media-link>" \
-  --quality alac \
-  --state state \
-  --session state/session.json \
-  --cert /path/to/custom_fps_cert.der \
-  -o out.m4a
+hiro run "<URL>" --quality alac
+hiro run "<URL>" --quality hi-res
+hiro run "<URL>" --quality atmos
+hiro run "<URL>" --quality aac
 ```
 
-**Concurrent segments and session relogin:** segment downloads use a bounded `ThreadPoolExecutor`
-(default `--concurrency 4`, configurable `1`–`8`) with idempotent Range retries and in-order `.part`
-atomic assembly. If the saved store session expires mid-run (HTTP 401 or rejection `failureType`),
-`hiro run` reports a clear relogin command; pass `--relogin --email <email>` with `--password-file <path>`
-(or enter the password interactively; passwords are never cached or written to disk) to re-authenticate once automatically:
+| Value | Description |
+|---|---|
+| `alac` | ALAC lossless audio (default for `hiro run`) |
+| `hi-res` | Hi-Res ALAC lossless audio |
+| `atmos` | Dolby Atmos spatial audio |
+| `ac3` | Dolby Digital (AC-3) audio |
+| `aac` | AAC lossy audio, smaller files |
+| `auto` | Best available tier selected automatically (default for `hiro radio`) |
+
+When the requested tier is unavailable for a track, the best available alternative is selected automatically.
+
+### Music Videos
+
+Select the preferred video resolution with `--video-quality` (default: `best`):
 
 ```bash
-hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> --password-file password.txt -o out.m4a
+hiro run "https://music.apple.com/us/music-video/example-video/1270000000" --video-quality 1080p -o mv.m4v
 ```
 
-**Subscription precheck and post-download verification:** before issuing `subPlaybackDispatch`,
-`hiro run` performs a lightweight subscription precheck (using cached `subscriptionStatus` in
-`session.json` with 0 extra requests, or probing the lightweight subscription status / account-flags
-endpoints when absent) and fails fast with a clear diagnosis if the account has no active
-subscription or is expired/restricted (distinct from `3058` / `5113`). Pass `--skip-precheck` to
-bypass this check. After decryption and remuxing, Hiro inspects the written MP4/M4A duration,
-sample rate, and size against dispatch/catalog/playlist metadata and logs warnings on mismatches
-without deleting the file.
+Available resolutions: `best` (default), `1080p`, `720p`, `480p`, `sd`, `hdmv`, `sdmv`.
 
-**Subscription lease lifecycle (Python API & batch runs):** `hiro.subplayback` provides
-`lease_start` (`sync_type=308` JSON `lease-start`), `lease_renew` (`lease-renew`, with optional
-`salableAdamId`), and `lease_stop` (idempotent local lease/keybag cleanup, matching the protocol
-where `subPlaybackDispatch` has no remote `lease-stop` HTTP action). `Runtime.run(..., lease=True)`
-and `Runtime.run_batch(..., lease=True)` manage `start -> track loop (auto-renew near expiry) -> finally stop`
-deterministically even on mid-batch errors.
+### Live Radio Recording
 
-## CLI reference
+Record with `hiro radio` (station ID or link) or by passing a station link to `hiro run`; set the recording duration in seconds with `--duration` (default: `30`):
+
+```bash
+# Record Beats 1 for 60 seconds by station ID
+hiro radio ra.978194965 --duration 60 -o beats1.m4a
+
+# Record directly from a station link
+hiro run "<URL>" --duration 60 -o beats1.m4a
+```
+
+`hiro radio` defaults to `--quality auto` and accepts a two-letter region code via `--storefront <code2>` (defaults to the region of the current session).
+
+### Output Naming and Metadata
+
+For batch or directory output, customize file naming with `--name-template` (default: `{artist} - {title}`). Available fields: `artist`, `title`, `album`, `track`, `disc`, `year`, `adam_id`.
+
+```bash
+hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
+```
+
+| Option | Description |
+|---|---|
+| `--artwork-size <px>` | Square cover artwork edge length in pixels (default: `600`) |
+| `--no-artwork` | Skip downloading and embedding cover artwork |
+| `--no-metadata` | Skip writing MP4 metadata tags |
+| `--no-lyrics` | Skip fetching and embedding synchronized lyrics (`hiro run` enables `--lyrics` by default) |
+| `--no-faststart` | Disable M4A faststart remuxing |
+
+### Preview and Variant Listing
+
+Inspect available tiers or preview a download before running it:
+
+```bash
+# List available audio/video tiers for the target and exit
+hiro run "<URL>" --list-variants
+
+# Resolve links and matches only; no media download or file writes
+hiro run "<URL>" -o <out-dir>/ --dry-run
+```
+
+### Common Run Options
+
+| Option | Description |
+|---|---|
+| `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (default directory: `out`) |
+| `--overwrite` | Overwrite existing output files (refused by default) |
+| `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
+| `--relogin` | Re-authenticate once automatically when the session expires (requires `--email` and `--password-file`; the password is not cached) |
+| `--json` | Print the full JSON result to stdout (a human-readable summary is printed by default) |
+| `-v` / `-q` | Verbose debug logging / quiet mode (errors only) |
+
+## Configuration File
+
+Create a `hiro.toml` in the working directory, or pass `--config <config-file>`, to manage common options:
+
+```toml
+state = "state"
+out = "downloads"
+quality = "alac"
+concurrency = 4
+# proxy = "http://127.0.0.1:7890"
+```
+
+Precedence: explicitly provided command-line arguments override the corresponding configuration values.
+
+## Session and Device Management
+
+### Sessions
+
+```bash
+# Show a local session metadata summary (no credential values are printed)
+hiro session show
+
+# Check online whether the current session is still valid
+hiro session check
+```
+
+To use a session file at a non-default path, pass `--session <path>`.
+
+### Local Device Directories
+
+```bash
+hiro device list      # List devices under the state directory
+hiro device show      # Show a device directory summary
+hiro device verify    # Verify device file integrity
+```
+
+Device directories can also be imported (`hiro device import`), exported (`hiro device export`, with `--include-sessions`), and removed after backup (`hiro device remove --yes`).
+
+### Device Slot Management
+
+Each account can associate only a limited number of remote devices. When all slots are occupied, new devices cannot download media. Query and unbind idle devices as follows:
+
+```bash
+# 1. List the remote device slots associated with the account
+hiro device slots
+
+# 2. Preview the device to unbind (supports --guid <guid> or --index <N>)
+hiro device unbind --remote --guid <guid> --dry-run
+
+# 3. Confirm the unbind (irreversible; requires both --remote and --yes)
+hiro device unbind --remote --guid <guid> --yes
+```
+
+> **Note:** Some device slots are subject to a cooldown period, which is indicated in the listing; devices within the cooldown cannot be unbound yet.
+
+## Network Configuration
+
+Use `--proxy` to specify an HTTP/HTTPS proxy, and `hiro doctor --net` to probe connectivity to key remote endpoints:
+
+```bash
+hiro run "<URL>" --proxy http://127.0.0.1:7890
+hiro doctor --net --proxy http://127.0.0.1:7890
+```
+
+- **TLS certificate trust**: in environments with self-signed certificate proxies, Hiro trusts the operating system's trusted root store by default; alternatively, specify a custom CA bundle with `--cacert <ca-bundle>`, or disable TLS verification with `--insecure`.
+- **Timeouts and retries**: adjust the HTTP timeout and automatic retry count for idempotent requests with `--timeout <sec>` and `--retries <N>` (defaults: `run`/`login`/`radio` 30.0 s and 2 retries; `doctor`/`session check` 15.0 s; `device slots`/`unbind` 25 s and 1 retry).
+
+## Troubleshooting
+
+- **A 6-digit verification code is requested at sign-in**: the first sign-in on a new device requires two-factor authentication; enter the code received on a trusted device. For automation, supply it via `--two-factor file:<code-file>`.
+- **Device slot limit reached**: the account has reached its device association limit. Run `hiro device slots` to review associated devices and `hiro device unbind --remote --guid <guid> --yes` to release an idle slot.
+- **TLS certificate errors during requests or downloads**: see [Network Configuration](#network-configuration); run `hiro doctor --net` to isolate connectivity or certificate issues, and specify a root certificate with `--cacert <ca-bundle>` as needed.
+- **Session expired**: run `hiro login` again to refresh the local session, or add `--relogin --email <email> --password-file <password-file>` to `hiro run` / `hiro radio` for automatic re-authentication.
+- **Some tracks fail in a batch**: a batch is not interrupted by individual track failures; per-track status is summarized at the end. Add `-v` to inspect detailed logs for a specific track.
+- **Output file already exists**: existing files are never overwritten by default to prevent accidental data loss; add `--overwrite` to confirm replacement.
+
+## Command Reference
 
 | Command | Purpose |
 |---|---|
-| `hiro run [url ...]` | Resolve song, album, playlist, station, or batch links (`--batch-file`, `--tracks 1,3,5-7`, `--duration` for live radio), preview execution without downloading (`--dry-run`) or inspect available stream variants (`--list-variants`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), exchange & cache `Media-User-Token` (`--lyrics`/`--no-lyrics`) to embed TTML `©lyr`, write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
-| `hiro radio <station>` | Record and decrypt a live-radio station (station ID such as `ra.978194965` or full station URL) over the Android native session path with automatic key-rotation handling and timestamp rebasing (`--duration <seconds>`, default `30`, `--quality`, `--storefront`, `-o/--out`, `--overwrite`, `--list-variants`, `--dry-run`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
-| `hiro login` | Sign in via direct Android native password login and save reusable session files (`--email`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
-| `hiro device <subcmd>` | Manage local device directories (`new`, `import`, `list`, `show`, `verify`, `export`, `remove`) and remote account device slots (`slots`, `unbind --remote`; supports `--email`/`--password-file` fresh auth, `--dry-run`, and `--yes` to resolve error `3058`). |
-| `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
-| `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN; supports `--timeout`, `--retries`). |
-| `hiro classic <subcmd>` | Offline Classic `sinf2` VM key derivation (`derive --sinf2 <file> --track audio\|video\|subtitle`) and non-fragmented `.m4p`/`.m4v`/`.mp4` multi-track decryption (`decrypt <in> -o <out>` with `--keys-json`, `--<track>-sinf2`, or `--<track>-key/--<track>-iv`). |
+| `hiro device new \| import \| list \| show \| verify \| export \| remove` | Local device identity management |
+| `hiro device slots \| unbind` | Remote device slot listing and unbinding |
+| `hiro login` | Sign in and save the session file |
+| `hiro run <URL>...` | Download songs, albums, playlists, music videos, or station links |
+| `hiro radio <station>` | Record a live radio station by ID or link |
+| `hiro session show \| check` | Local session summary and online validity check |
+| `hiro doctor [--net] [--selftest]` | Environment inspection, connectivity probing, and offline self-test |
+| `hiro classic derive \| decrypt` | Key derivation and offline decryption for local Classic files (advanced) |
 
-Common network flags supported by online commands (`run`, `radio`, `login`, `session check`, `doctor --net`,
-`device new`, `device import`, `device slots`, `device unbind`): `--proxy <url>`, `--cacert <pem>`, `--insecure`;
-`run`, `radio`, `login`, `session check`, `doctor`, `device slots`, and `device unbind` also accept `--timeout <seconds>` and `--retries <n>`.
+Global options: `--config <config-file>` (loads `hiro.toml` from the current directory by default), `-v` / `--verbose`, `-q` / `--quiet`, `--json`, `--version`, `-h` / `--help`. Append `--help` to any subcommand for the full parameter list and defaults.
 
-Global output and logging flags supported by all commands (progress logs are emitted to `stderr`,
-leaving `stdout` clean for results):
-- **Output policy (`--json`):** action commands (`run`, `login`, `classic derive`/`decrypt`,
-  `device new`/`import`/`remove`/`unbind`) print a concise human-readable summary to `stdout` by default;
-  pass `--json` to print the full structured JSON payload. Inspection/query commands (`doctor`,
-  `session show`/`check`, `device list`/`show`/`verify`/`export`/`slots`, `run --dry-run`,
-  `run --list-variants`, `device unbind --dry-run`) print JSON by default.
-- **Logging (`-v`/`--verbose`, `-q`/`--quiet`):** powered by `loguru` on `stderr` with English user-facing
-  progress/error messages (`reason. Next: guidance`), secret redaction, and automatic ANSI colors on TTY
-  streams only (plain text when piped or redirected). Default shows concise single-line stage progress
-  (`INFO`); `-v`/`--verbose` enables `DEBUG` with sanitized per-request HTTP summaries; `-q`/`--quiet`
-  suppresses progress output and human-readable completion summaries (errors only; combine `-q --json` for pure JSON).
+## Acknowledgments
 
-### Global configuration (`hiro.toml`)
+This project benefited from the following open-source references:
 
-Hiro automatically reads `./hiro.toml` from the current working directory when present, or an
-explicit TOML file via `--config <path>` (supported globally or on any subcommand).
-Explicit CLI options always take precedence over values in `hiro.toml`.
+- [apple-auth/apple-auth](https://github.com/apple-auth/apple-auth) — reference for the account authentication flow.
+- [jannuary/orchestrator](https://github.com/jannuary/orchestrator) — reference for live radio key delivery.
 
-```toml
-# Optional global defaults (top-level or under [defaults] / [network])
-state = "state"
-store-state = "state/store"
-quality = "alac"
-concurrency = 4
-proxy = "http://127.0.0.1:7890"
-cacert = "certs/ca.pem"
-timeout = 30.0
-retries = 2
-
-# Optional per-command overrides ([run], [login], [doctor], [session], [device])
-[run]
-lyrics = true
-name-template = "{track:02d} - {title}"
-```
-
-Run `hiro <command> --help` for full option details.
-
-## Project layout
-
-```text
-Hiro/
-  hiro/             Core package (CLI, runtime, media/key pipeline, auth subpackage)
-  tests/            Unit test suite
-  examples/         Minimal public Python API usage scripts
-  dev/              Development documentation, task history, and internal tools
-  pyproject.toml    Package metadata and console entry point
-  README.md         English documentation
-  README.zh-CN.md   Chinese documentation
-  LICENSE           GNU AGPL v3.0
-```
-
-## Usage boundaries
-
-This toolkit only operates on inputs, certificates, and credentials you supply
-yourself. Keep local state directories (`state/`, `device.json`, `session.json`,
-password files) private and out of version control. Whether you may access or
-process specific media streams depends on your local laws and applicable terms
-of service.
-
-## Development
-
-Development setup, test execution, and internal repository documentation live in
-[`dev/README.md`](dev/README.md) and [`dev/DEVELOPMENT.md`](dev/DEVELOPMENT.md).
-
-CI runs `python -m unittest discover -s tests -t .` across Python 3.11–3.13 (install test and build extras with `pip install -e ".[dev]"`) and builds wheel/sdist artifacts via `python -m build`.
+Development was carried out by the Deepseek V4.1 Flash, Qwen4-Max, and Gemini-4-Neon models within the Deepseek Harness environment.
 
 ## License
 
-GNU Affero General Public License v3.0 (`AGPL-3.0-only`) — see [`LICENSE`](LICENSE).
+[AGPL-3.0](LICENSE)

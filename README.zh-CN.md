@@ -2,237 +2,284 @@
 
 [![CI](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml/badge.svg)](https://github.com/SyngUp/Hiro/actions/workflows/ci.yml)
 
-[English](README.md)
+[English](README.md) | 简体中文
 
-**纯 Python 媒体密钥获取与样本解密工具集。** 在纯 Python 环境下完成媒体链接解析、
-本地设备档案管理、账号与商店会话登录以及流媒体解密输出。
+Hiro 是一款纯 Python 实现的命令行工具，用于通过 Apple Music 订阅账号，将单曲、专辑、歌单、音乐视频及直播电台保存为本地可播放的音频或视频文件。
 
-## 特性概览
+项目名来自 [Hiro Shinosawa (篠澤広)](https://bangumi.tv/character/153582)
 
-- **自包含 Python 包。** 链接解析、设备标识派生、容器密钥处理、媒体分片下载与
-  解密链路均以 Python 实现，运行时仅依赖 `cryptography` 与 `kotone`。
-- **完整命令行工作流。** 通过单一 `hiro` 入口覆盖设备管理（`hiro device`）、
-  账号登录（`hiro login`）与曲目获取解密（`hiro run`）。
-- **内置环境诊断。** `hiro doctor` 检查本地组件就绪状态，并支持通过 `--net`
-  探测网络连通性。
-- **离线 Classic 工具链。** `hiro classic` 支持独立的 `sinf2` VM 密钥推导与
-  非分片 `.m4p`/`.m4v`/`.mp4` 多轨解密。
+> **使用声明：** 本工具仅用于用户在个人合法订阅账号权限范围内对授权媒体内容进行本地保存。使用本工具时，应自行遵守 Apple 服务条款及相关适用法律法规。
+
+## 功能特性
+
+- **多类型媒体下载**：支持单曲、专辑、歌单与音乐视频链接，支持同时传入多个链接以及通过清单文件批量处理。
+- **多档位音频质量**：支持 ALAC 无损（默认）、Hi-Res 无损、Dolby Atmos、AC3 与 AAC。
+- **音乐视频下载**：支持多档清晰度选择，保留音频、视频及字幕多轨道。
+- **直播电台录制**：支持按电台标识符或链接指定录制时长，输出为本地音频文件。
+- **完整元数据与歌词**：自动写入标题、艺人、专辑、曲目编号等标准标签，嵌入封面图像及同步歌词（适用于提供歌词的曲目）。
+- **标准流式封装**：默认对 M4A 输出执行流式优化（faststart），兼容主流本地媒体播放器。
 
 ## 安装
 
-需要 Python 3.10+、`git`、`cryptography>=41.0`、`httpx[http2]>=0.27` 与 `kotone`
-（`kotone` 不在 PyPI 上，通过 PEP 508 Git 直接引用从 `https://github.com/SyngUp/Kotone.git`
-自动拉取安装，需要本机可用 `git` 及 `SyngUp/Kotone` 仓库访问权限）。
+运行环境要求 Python 3.11 及以上版本。
 
 ```bash
-python -m venv .venv
-# Windows PowerShell（安装时自动从 Git 拉取 kotone）
-.venv\Scripts\python.exe -m pip install -e .
-# Linux / macOS
-.venv/bin/python -m pip install -e .
+pip install git+https://github.com/SyngUp/Hiro.git
 ```
 
-如使用 `--no-deps` 安装离线 wheel 或需提前单独安装 `kotone`：
-
-```bash
-pip install git+https://github.com/SyngUp/Kotone.git
-```
-
-可选加速 AES 与系统证书信任依赖：
-
-```bash
-pip install -e ".[fast-aes,system-ca]"
-```
-
-验证安装：
+执行上述命令后，`pip` 将自动解析并安装所需依赖。安装完成后，可通过以下命令验证程序版本与本地运行环境：
 
 ```bash
 hiro --version
-python -m hiro --help
-```
-
-版本变更见 [`CHANGELOG.md`](CHANGELOG.md)，最小 Python 公开 API 示例脚本见 [`examples/`](examples/)（`single_track.py`、`album_batch.py`、`session_check.py`）。
-
-## 快速上手
-
-### 1. 检查本地环境
-
-```bash
 hiro doctor
 ```
 
-`hiro run` 在缺证书时会自动拉取并缓存 FPS 证书包到 `state/fps_cert.der`（或 `<state>/fps_cert.der`），
-无需手工放置；如需使用本地自定义证书，可通过 `--cert <path>` 显式覆盖。本仓库不随附任何证书或账号凭据。
+`hiro doctor` 用于检查本地运行环境状态；附加 `--net` 参数可同时探测远端服务端点的网络连通性。
 
-### 2. 创建或检查设备档案
+## 快速上手
 
-在 `state/`（或 `--state <dir>` 指定目录）创建本地设备档案、列举或校验其完整性，
-并可查询或解绑账号远端设备槽位（用于排查和解除 `3058` 槽位已满上限）：
+首次使用需依次完成设备身份初始化、账号登录与媒体下载三个步骤。示例均使用默认状态目录 `state/`（可用 `--state` 更改）。
 
-```bash
-hiro device new --username you@example.com
-hiro device list
-hiro device verify
+1. **初始化设备身份**
 
-# 查询账号已绑定的远端设备槽位（建议配合新鲜登录态；默认输出脱敏 GUID 摘要）
-hiro device slots --state state/store_dev --email you@example.com --password-file pw.txt
+   ```bash
+   hiro device new --username <email>
+   ```
 
-# 预演或解绑可移除的远端槽位（--remote + --dry-run 预演，确认移除需加 --yes）
-hiro device unbind --remote --index 9 --dry-run --state state/store_dev --email you@example.com --password-file pw.txt
-hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/store_dev --email you@example.com --password-file pw.txt
-```
+   该命令在默认状态目录 `state/` 中生成本地设备身份文件。同一账号可长期复用同一状态目录，无需重复创建。
 
-### 3. 登录并生成会话
+   > **注意：** 单个账号可关联的设备数量存在上限。若后续出现设备槽位已满的提示，请参阅 [设备槽位管理](#设备槽位管理)。
 
-**密码直连 Android native 登录（无需主设备 GSA 档案）：**
+2. **账号登录**
 
-```bash
-hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
-```
+   ```bash
+   hiro login --email <email>
+   ```
 
-`hiro login` 采用密码直连 Android native 登录，使用完整 111B `guid` 直接签发 Android 域 `session.json`。
-已登记的商店设备可 0 次 2FA 直出会话；新设备收到 `-22947` 挑战后会自动提示输入 6 位验证码并以 `attempt=2` 完成验证。
-省略 `--password-file` 时通过终端安全提示输入密码；省略 `--two-factor` 时改为交互式输码。
+   - 默认通过终端交互方式输入密码；亦可使用 `--password-file <password-file>` 从文本文件读取密码（文件内仅包含单行密码）。
+   - 新设备首次登录通常需要完成双重认证。请按提示输入受信设备接收的 6 位验证码；在自动化场景下，可通过 `--two-factor file:<code-file>` 或 `--two-factor cmd:<command>` 指定验证码来源。
+   - 登录成功后，会话信息默认保存至 `state/session.json`（可通过 `--session-out <path>` 自定义输出路径）。后续执行下载命令时将自动读取并复用该会话，无需重复登录。
 
-> **已废弃：** 原 GSA + PET 登录路径（`--use-pet`、`--platform`）已从产品 CLI 与运行时移除，代码归档至 `hiro/deprecated/`（详见 [hiro/deprecated/README.md](hiro/deprecated/README.md)）。
+3. **下载媒体**
 
-### 4. 获取密钥并解密输出
+   ```bash
+   hiro run "https://music.apple.com/cn/song/example-song/1440000000" -o song.m4a
+   ```
 
-**单曲下载：**
+   下载完成后，终端将输出产物路径、文件大小与时长等摘要信息。生成的媒体文件可直接通过本地播放器打开。
 
-```bash
-hiro run "<song-link>" --quality alac -o out.m4a
-```
+## 下载
 
-**专辑、歌单与批量下载：** 支持直接传入专辑或歌单链接、多个 URL，或 `--batch-file <urls.txt>`
-清单文件（每行一个 URL，自动忽略空行与 `#` 注释）。使用 `-o <dir>` 指定输出目录（默认 `out/`，
-默认按 `{artist} - {title}` 模板命名，元数据缺失时回退 `<adamId>.m4a`），并可通过 `--tracks` 选择 1-based 曲目子集。
-下载完成的 `.m4a` 文件会自动执行纯 Python MP4 标签写入（标题/艺人/专辑/曲目号/碟片号/发行日期/流派/作曲）、
-封面图片（JPEG/PNG）嵌入与 faststart 重封装（`moov` 前置至 `mdat` 之前）。`--quality` 仅接受枚举值
-`alac`、`hi-res`、`atmos`、`ac3`、`aac`、`auto`（非法档位在联网前即清晰报错）。对 `music-video` 链接与 Classic 非分片资产（`sinf2` + `.m4v`/`.m4p`），Hiro 自动调用内置纯 Python Classic `sinf2` VM 推导视频/音频/字幕密钥、校验分段 MD5、完成非分片多轨解密（视频偏移 16 / 步长 512 / 块 32 连续 CBC，音频/字幕整样本 CBC）与盒修补（`drms`→`mp4a`、`drmi`→`avc1`、`sinf`→`free`），支持 `--video-quality best|1080p|720p|480p|sd`（别名 `hdmv`/`sdmv`）选择清晰度。
-TTML 歌词默认通过 `apiToken` → `createMusicToken` 令牌链自动获取并缓存 `Media-User-Token` 至 `session.json`（`--lyrics` 默认开启，可用 `--no-lyrics` 关闭；`hiro session show` 仅输出脱敏状态），写入 `©lyr`；无歌词曲目标注 `unavailable` 跳过，令牌不可用时自动跳过不阻塞主流程。批量中单曲失败不会中断整批，
-默认输出简洁人类可读完成摘要（传入 `--json` 时输出包含 `succeeded` / `failed` 清单的完整 JSON），并在存在失败项时返回非零退出码。
+### 专辑与歌单
+
+下载整张专辑或歌单时，指定输出目录路径（默认文件命名格式为 `{artist} - {title}`；省略 `-o` 时默认输出至 `out` 目录）：
 
 ```bash
-# 下载整张专辑/歌单，或通过 --tracks 选择子集
-hiro run "<album-or-playlist-link>" --quality alac --tracks 1,3,5-7 -o downloads/
+# 下载整张专辑至指定目录
+hiro run "https://music.apple.com/cn/album/example-album/1440000000" -o <out-dir>/
 
-# 多 URL 与清单文件批量下载
-hiro run "<url-1>" "<url-2>" --batch-file urls.txt --quality alac -o downloads/
+# 仅下载歌单中第 1、3 及第 5 至 7 首曲目
+hiro run "<URL>" -o <out-dir>/ --tracks 1,3,5-7
 ```
 
-首次运行时会自动拉取并缓存 FPS 证书至 `<state>/fps_cert.der`；如需显式指定状态目录、会话文件或覆盖本地证书路径：
+批量下载期间若个别曲目失败，其余曲目仍会继续执行，任务结束时统一汇总成功与失败条目。
+
+### 多链接与清单文件
+
+支持在命令行一次传入多个链接，或通过 `--batch-file` 读取批量清单文件（每行一个 URL，自动忽略空行及 `#` 开头的注释行）：
 
 ```bash
-hiro run "<media-link>" \
-  --quality alac \
-  --state state \
-  --session state/session.json \
-  --cert /path/to/custom_fps_cert.der \
-  -o out.m4a
+hiro run "<URL1>" "<URL2>" "<URL3>" -o <out-dir>/
+
+# 从清单文件批量读取链接
+hiro run --batch-file <batch-file> -o <out-dir>/
 ```
 
-**分片并发下载与会话过期自动重登：** 分片拉取默认使用 4 并发线程池（`--concurrency 1`–`8` 可调），
-支持幂等 Range 分片失败重试，并按片号顺序重组写入 `.part` 原子提交。若运行过程中检测到会话失效
-（HTTP 401 或特定 `failureType`），默认输出清晰报错与一键 `hiro login` 指引；传入 `--relogin --email <email>`
-并配合 `--password-file <path>`（或交互式终端输入密码，密码绝不缓存或落盘）可自动重登一次并继续下载：
+### 音质选项
+
+通过 `--quality` 指定首选音频档位（`hiro run` 默认为 `alac`）：
 
 ```bash
-hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> --password-file password.txt -o out.m4a
+hiro run "<URL>" --quality alac
+hiro run "<URL>" --quality hi-res
+hiro run "<URL>" --quality atmos
+hiro run "<URL>" --quality aac
 ```
 
-**订阅预检与产物一致性校验：** 在发起 `subPlaybackDispatch` 之前，`hiro run` 会执行轻量订阅预检
-（优先读取 `session.json` 中脱敏保存的 `subscriptionStatus` 实现 0 额外请求，缺失时轻量探测订阅状态/
-`account-flags` 端点），若账号无有效订阅、已过期或状态受限则提前中止并给出清晰报错（区别于 `3058` / `5113`），
-可通过 `--skip-precheck` 跳过。下载解密完成后，Hiro 会以纯 Python 检查输出 MP4/M4A 的实际时长、采样率与大小，
-与 dispatch/catalog/清单声明比对，存在显著偏差时输出告警而不删除已落盘文件。
+| 取值 | 说明 |
+|---|---|
+| `alac` | ALAC 无损音频（`hiro run` 默认值） |
+| `hi-res` | 高解析度 ALAC 无损音频 |
+| `atmos` | Dolby Atmos 空间音频 |
+| `ac3` | Dolby Digital (AC-3) 音频 |
+| `aac` | AAC 有损音频，文件体积较小 |
+| `auto` | 自动选择可用最佳档位（`hiro radio` 默认值） |
 
-**订阅租约生命周期（Python API 与批量模式）：** `hiro.subplayback` 提供
-`lease_start`（`sync_type=308` JSON `lease-start`）、`lease_renew`（`lease-renew`，可选传 `salableAdamId`）
-与 `lease_stop`（幂等本地租约与 keybag 状态清理；经协议实证服务端无远端 `lease-stop` HTTP 动作）。
-`Runtime.run(..., lease=True)` 与 `Runtime.run_batch(..., lease=True)` 可在单曲/批量下载中自动执行
-`start → 逐曲（临期自动 renew）→ finally stop`，异常中断也会确定性释放本地租约状态。
+当目标曲目不提供所选档位时，程序将自动回退至该曲目可用的最佳替代档位。
 
-## CLI 参考
+### 音乐视频
+
+通过 `--video-quality` 指定首选视频清晰度（默认值为 `best`）：
+
+```bash
+hiro run "https://music.apple.com/cn/music-video/example-video/1270000000" --video-quality 1080p -o mv.m4v
+```
+
+可选清晰度包括：`best`（默认）、`1080p`、`720p`、`480p`、`sd`、`hdmv`、`sdmv`。
+
+### 直播电台录制
+
+可通过 `hiro radio`（传入电台 ID 或电台链接）或直接向 `hiro run` 传入电台链接执行录制，使用 `--duration` 指定录制时长（单位：秒，默认 `30`）：
+
+```bash
+# 使用电台 ID 录制 Beats 1，时长 60 秒
+hiro radio ra.978194965 --duration 60 -o beats1.m4a
+
+# 直接使用电台链接录制
+hiro run "<URL>" --duration 60 -o beats1.m4a
+```
+
+`hiro radio` 的 `--quality` 默认值为 `auto`，并支持通过 `--storefront <code2>` 指定两位地区代码（默认沿用当前会话所属地区）。
+
+### 输出命名与元数据
+
+批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{artist} - {title}`）。可用占位字段包括：`artist`、`title`、`album`、`track`、`disc`、`year`、`adam_id`。
+
+```bash
+hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
+```
+
+| 选项 | 说明 |
+|---|---|
+| `--artwork-size <px>` | 方形封面边长像素值（默认：`600`） |
+| `--no-artwork` | 跳过下载并嵌入封面图像 |
+| `--no-metadata` | 跳过写入 MP4 元数据标签 |
+| `--no-lyrics` | 跳过获取并嵌入同步歌词（`hiro run` 默认启用 `--lyrics`） |
+| `--no-faststart` | 禁用 M4A `faststart` 流式优化重封装 |
+
+### 预演与档位查询
+
+下载前可查询可用流媒体档位或执行空运行预演：
+
+```bash
+# 列出目标曲目可用的音频/视频档位信息后退出
+hiro run "<URL>" --list-variants
+
+# 仅解析链接与匹配结果，不下载媒体或写入文件
+hiro run "<URL>" -o <out-dir>/ --dry-run
+```
+
+### 常用运行选项
+
+| 选项 | 说明 |
+|---|---|
+| `-o, --out <path>` | 单曲输出文件路径，或专辑/歌单/批量输出目录（默认目录：`out`） |
+| `--overwrite` | 覆盖已存在的输出文件（默认拒绝覆盖） |
+| `--concurrency <N>` | 分段下载并发数，取值范围 `1`–`8`（默认：`4`） |
+| `--relogin` | 会话过期时自动重新登录一次（需配合 `--email` 与 `--password-file`，不缓存密码） |
+| `--json` | 在标准输出打印完整 JSON 结果（默认输出人类可读摘要） |
+| `-v` / `-q` | 输出详细调试日志 / 静默模式（仅输出错误） |
+
+## 配置文件
+
+可在当前工作目录创建 `hiro.toml`，或通过 `--config <config-file>` 指定配置文件路径，以统一管理常用参数：
+
+```toml
+state = "state"
+out = "downloads"
+quality = "alac"
+concurrency = 4
+# proxy = "http://127.0.0.1:7890"
+```
+
+优先级规则：命令行显式传入的参数优先于配置文件中的对应配置项。
+
+## 会话管理与设备管理
+
+### 会话管理
+
+```bash
+# 查看本地会话元数据摘要（不显示任何凭据内容）
+hiro session show
+
+# 在线检查当前会话是否仍然有效
+hiro session check
+```
+
+如需指定非默认路径的会话文件，可传入 `--session <path>`。
+
+### 本地设备目录管理
+
+```bash
+hiro device list      # 列出状态目录下的设备
+hiro device show      # 查看设备目录摘要
+hiro device verify    # 校验设备文件完整性
+```
+
+此外，可通过 `hiro device import`、`hiro device export`（支持 `--include-sessions`）与 `hiro device remove --yes` 执行设备目录的导入、导出及备份后移除操作。
+
+### 设备槽位管理
+
+单个账号可关联的远端设备数量有限。槽位已满时，新设备无法正常下载媒体内容，可通过以下步骤查询并解绑闲置设备：
+
+```bash
+# 1. 查看当前账号已关联的远端设备槽位列表
+hiro device slots
+
+# 2. 预览待解绑的远端设备（支持 --guid <guid> 或 --index <N>）
+hiro device unbind --remote --guid <guid> --dry-run
+
+# 3. 确认解绑（不可逆操作，需同时指定 --remote 与 --yes）
+hiro device unbind --remote --guid <guid> --yes
+```
+
+> **注意：** 部分设备槽位可能存在冷却期限制，列表输出中会对此予以标注；处于冷却期内的设备暂无法解绑。
+
+## 网络配置
+
+支持通过 `--proxy` 指定 HTTP/HTTPS 代理，并使用 `hiro doctor --net` 探测远端关键端点的连通性：
+
+```bash
+hiro run "<URL>" --proxy http://127.0.0.1:7890
+hiro doctor --net --proxy http://127.0.0.1:7890
+```
+
+- **TLS 证书信任**：在使用自签名证书代理的环境中，Hiro 默认信任操作系统受信任的根证书库；亦可通过 `--cacert <ca-bundle>` 指定自定义 CA 证书文件，或使用 `--insecure` 禁用 TLS 证书校验。
+- **超时与重试**：可通过 `--timeout <sec>` 与 `--retries <N>` 调整 HTTP 超时时间与幂等请求自动重试次数（`run`/`login`/`radio` 默认超时 `30.0` 秒、重试 `2` 次；`doctor`/`session check` 默认超时 `15.0` 秒；`device slots`/`unbind` 默认超时 `25` 秒、重试 `1` 次）。
+
+## 故障排查
+
+- **登录时提示输入 6 位验证码**：新设备首次登录需完成账号双重认证，按提示输入受信设备收到的 6 位验证码完成验证；自动化场景可通过 `--two-factor file:<code-file>` 传入。
+- **提示设备槽位已满**：账号关联设备数量达到上限。执行 `hiro device slots` 查看已绑定设备，并使用 `hiro device unbind --remote --guid <guid> --yes` 释放闲置槽位。
+- **请求或下载出现 TLS 证书错误**：参阅 [网络配置](#网络配置)，先执行 `hiro doctor --net` 定位连通性及证书问题，并按需通过 `--cacert <ca-bundle>` 指定根证书。
+- **会话过期**：重新执行 `hiro login` 刷新本地会话，或在执行 `hiro run` / `hiro radio` 时附加 `--relogin --email <email> --password-file <password-file>` 自动重新登录。
+- **批量任务中部分曲目失败**：批量下载不会因单曲异常而中断整批任务，结束时将汇总各曲目的执行状态；排查具体曲目时可附加 `-v` 查看详细日志。
+- **提示输出文件已存在**：工具默认拒绝覆盖已有文件以避免数据误删；确认替换时请附加 `--overwrite`。
+
+## 命令参考
 
 | 命令 | 用途 |
 |---|---|
-| `hiro run [url ...]` | 解析单曲、专辑、歌单、电台或批量链接（`--batch-file`、`--tracks 1,3,5-7`，直播电台支持 `--duration`）、支持仅解析规划不下载（`--dry-run`）与列出可用流变体后退出（`--list-variants`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、自动交换并缓存 `Media-User-Token`（`--lyrics`/`--no-lyrics`）写入 TTML `©lyr`、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
-| `hiro radio <station>` | 走 Android native 会话路径录制并解密直播电台（支持 `ra.978194965` 等电台 ID 或完整电台链接），支持密钥轮换与时间戳归零（`--duration <秒>` 默认 `30`、`--quality`、`--storefront`、`-o/--out`、`--overwrite`、`--list-variants`、`--dry-run`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
-| `hiro login` | 通过密码直连 Android native 登录账号并保存可复用会话文件（支持 `--email`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
-| `hiro device <subcmd>` | 管理本地设备目录（`new`、`import`、`list`、`show`、`verify`、`export`、`remove`）与账号远端设备槽位（`slots`、`unbind --remote`，支持 `--email`/`--password-file` 现场认证、`--dry-run` 预演与 `--yes` 确认，用于排查/解除 `3058`）。 |
-| `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
-| `hiro doctor` | 检查本地能力就绪状态；`--state <dir>` / `--cert <path>` 检查工作区就绪；`--net` 探测五个远端端点（bag、GSA lookup、AMP web、播放主机、证书 CDN；支持 `--timeout`、`--retries`）。 |
-| `hiro classic <subcmd>` | 离线 Classic `sinf2` VM 密钥推导（`derive --sinf2 <file> --track audio\|video\|subtitle`）与非分片 `.m4p`/`.m4v`/`.mp4` 多轨解密（`decrypt <in> -o <out>`，支持 `--keys-json`、`--<track>-sinf2` 或 `--<track>-key/--<track>-iv`）。 |
+| `hiro device new \| import \| list \| show \| verify \| export \| remove` | 本地设备身份管理 |
+| `hiro device slots \| unbind` | 账号远端设备槽位查询与解绑 |
+| `hiro login` | 账号登录并保存会话文件 |
+| `hiro run <URL>...` | 下载单曲、专辑、歌单、音乐视频或电台链接 |
+| `hiro radio <station>` | 按电台 ID 或链接录制直播电台 |
+| `hiro session show \| check` | 本地会话摘要查看与在线有效性校验 |
+| `hiro doctor [--net] [--selftest]` | 运行环境检查、网络连通性探测与离线自检 |
+| `hiro classic derive \| decrypt` | 本地 Classic 文件密钥推导与离线解密（进阶） |
 
-联网命令（`run`、`radio`、`login`、`session check`、`doctor --net`、`device new`、`device import`、`device slots`、`device unbind`）
-均支持 `--proxy <url>`、`--cacert <pem>` 与 `--insecure` 选项；
-`run`、`radio`、`login`、`session check`、`doctor`、`device slots`、`device unbind` 另支持 `--timeout <秒>` 与 `--retries <次数>`。
+全局选项：`--config <config-file>`（默认加载当前目录 `hiro.toml`）、`-v` / `--verbose`、`-q` / `--quiet`、`--json`、`--version`、`-h` / `--help`。任意子命令均可附加 `--help` 查看完整参数与默认值。
 
-所有命令均支持全局输出与日志选项（过程日志统一输出至 `stderr`，`stdout` 仅输出最终结果）：
-- **输出策略（`--json`）：** 操作型命令（`run`、`login`、`classic derive`/`decrypt`、
-  `device new`/`import`/`remove`/`unbind`）默认向 `stdout` 输出简洁的人类可读摘要；传入 `--json` 时
-  输出完整结构化 JSON。查询型命令（`doctor`、`session show`/`check`、
-  `device list`/`show`/`verify`/`export`/`slots`、`run --dry-run`、`run --list-variants`、
-  `device unbind --dry-run`）保持默认输出 JSON。
-- **日志级别（`-v`/`--verbose`、`-q`/`--quiet`）：** 日志统一由 `loguru` 输出至 `stderr`，
-  CLI 提示、进度日志与错误指引统一使用英语（`原因. Next: 下一步指引`），全程自动脱敏且仅在 TTY 终端
-  自动启用着色（管道/重定向输出纯文本）。默认输出简洁单行阶段进度（`INFO`）；`-v`/`--verbose` 开启
-  `DEBUG` 并显示脱敏后的逐请求 HTTP 摘要；`-q`/`--quiet` 静默进度与人类可读完成摘要，仅保留错误输出
-  （脚本场景可组合 `-q --json` 获取纯净 JSON）。
+## 致谢
 
-### 全局配置文件（`hiro.toml`）
+本项目的实现得益于以下开源项目提供的参考：
 
-Hiro 会自动读取当前工作目录下的 `./hiro.toml`（若存在），也可通过 `--config <path>`
-显式指定 TOML 配置文件（支持全局或任意子命令位置）。
-命令行显式传入的参数始终优先于配置文件。
+- [apple-auth/apple-auth](https://github.com/apple-auth/apple-auth) — 账号认证流程的参考。
+- [jannuary/orchestrator](https://github.com/jannuary/orchestrator) — 直播电台密钥交付的参考。
 
-```toml
-# 全局默认项（可直接写在顶层，或放在 [defaults] / [network] 段）
-state = "state"
-store-state = "state/store"
-quality = "alac"
-concurrency = 4
-proxy = "http://127.0.0.1:7890"
-cacert = "certs/ca.pem"
-timeout = 30.0
-retries = 2
+本项目的开发由 Deepseek V4.1 Flash、Qwen4-Max 与 Gemini-4-Neon 模型在 Deepseek Harness 环境驱动完成。
 
-# 按子命令覆盖（[run]、[login]、[doctor]、[session]、[device]）
-[run]
-lyrics = true
-name-template = "{track:02d} - {title}"
-```
+## 许可证
 
-执行 `hiro <command> --help` 可查看完整参数说明。
-
-## 目录结构
-
-```text
-Hiro/
-  hiro/             核心 Python 包（CLI、运行时、媒体/密钥链路与认证子包）
-  tests/            单元测试套件
-  examples/         最小 Python 公开 API 示例脚本
-  dev/              开发文档、历史任务记录与内部工程工具
-  pyproject.toml    包元数据与 CLI 入口定义
-  README.md         英文说明文档
-  README.zh-CN.md   中文说明文档
-  LICENSE           GNU AGPL v3.0 协议全文
-```
-
-## 使用边界
-
-本工具仅处理你自行提供的输入、证书与账号凭据。请妥善保管本地状态目录
-（`state/`、`device.json`、`session.json`、密码文件等），切勿提交至版本库。
-你是否有权访问或处理特定媒体流取决于所在地区法律及相关服务条款。
-
-## 开发
-
-开发环境搭建、单测跑法与仓库内部资料索引请参阅 [`dev/README.md`](dev/README.md)
-与 [`dev/DEVELOPMENT.md`](dev/DEVELOPMENT.md)。
-
-CI 在 Python 3.11–3.13 矩阵上运行 `python -m unittest discover -s tests -t .`（安装测试与构建依赖：`pip install -e ".[dev]"`），并通过 `python -m build` 构建 wheel/sdist 产物。
-
-## 许可协议
-
-GNU Affero General Public License v3.0（`AGPL-3.0-only`）—— 详见 [`LICENSE`](LICENSE)。
+[AGPL-3.0](LICENSE)
