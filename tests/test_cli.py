@@ -17,26 +17,33 @@ class CliStoreStateTests(unittest.TestCase):
         args = cli.build_parser().parse_args(['login', '--email', 'user@example.com'])
         self.assertEqual(args.state, 'state')
         self.assertIsNone(args.store_state)
-        self.assertIsNone(args.use_pet)
+        self.assertFalse(hasattr(args, 'use_pet'))
+        self.assertFalse(hasattr(args, 'platform'))
 
-    def test_login_parser_store_state_and_pet_flags(self):
+    def test_login_parser_store_state_and_rejects_deprecated_flags(self):
         parser = cli.build_parser()
-        args_use = parser.parse_args([
+        args = parser.parse_args([
             'login', '--email', 'user@example.com',
-            '--state', 'acct', '--store-state', 'store_dir', '--use-pet',
+            '--state', 'acct', '--store-state', 'store_dir',
         ])
-        self.assertEqual(args_use.state, 'acct')
-        self.assertEqual(args_use.store_state, 'store_dir')
-        self.assertIs(args_use.use_pet, True)
+        self.assertEqual(args.state, 'acct')
+        self.assertEqual(args.store_state, 'store_dir')
+        for removed in ('--use-pet', '--no-pet', '--platform'):
+            argv = ['login', '--email', 'user@example.com', removed]
+            if removed == '--platform':
+                argv.append('macos')
+            with self.subTest(flag=removed), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    parser.parse_args(argv)
+                self.assertEqual(ctx.exception.code, 2)
 
-    def test_login_parser_rejects_removed_no_pet_flag(self):
+    def test_run_parser_rejects_deprecated_pet_and_platform_flags(self):
         parser = cli.build_parser()
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit) as ctx:
-                parser.parse_args([
-                    'login', '--email', 'user@example.com', '--no-pet',
-                ])
-        self.assertEqual(ctx.exception.code, 2)
+        for extra in (['--use-pet'], ['--platform', 'macos']):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    parser.parse_args(['run', 'https://music.example/song/1', *extra])
+                self.assertEqual(ctx.exception.code, 2)
 
     def test_run_parser_defaults_and_store_state(self):
         parser = cli.build_parser()
@@ -53,15 +60,14 @@ class CliStoreStateTests(unittest.TestCase):
         self.assertEqual(args_explicit.state, 'acct')
         self.assertEqual(args_explicit.store_state, 'store_dir')
         self.assertEqual(args_explicit.source, 'enhanced-hls')
-    def test_login_forwards_default_store_state_and_none_pet(self):
+    def test_login_forwards_default_store_state(self):
         captured = {}
 
-        def fake_login(self, email, password, two_factor=None, verification=None, *, store_state=None, use_pet=None):
+        def fake_login(self, email, password, two_factor=None, *, store_state=None):
             captured['state_dir'] = str(self.state_dir)
             captured['email'] = email
             captured['password'] = password
             captured['store_state'] = store_state
-            captured['use_pet'] = use_pet
             return {'status': 'ok'}
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -81,13 +87,12 @@ class CliStoreStateTests(unittest.TestCase):
         self.assertEqual(captured['email'], 'user@example.com')
         self.assertEqual(captured['password'], 'secret-pass')
         self.assertEqual(captured['store_state'], str(state_dir))
-        self.assertIsNone(captured['use_pet'])
 
-    def test_login_forwards_explicit_store_state_and_pet_switches(self):
+    def test_login_forwards_explicit_store_state(self):
         calls = []
 
-        def fake_login(self, email, password, two_factor=None, verification=None, *, store_state=None, use_pet=None):
-            calls.append({'store_state': store_state, 'use_pet': use_pet})
+        def fake_login(self, email, password, two_factor=None, *, store_state=None):
+            calls.append({'store_state': store_state})
             return {'ok': True}
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -101,12 +106,9 @@ class CliStoreStateTests(unittest.TestCase):
                     '--password-file', str(pw_file),
                     '--state', str(state_dir),
                     '--store-state', str(store_dir),
-                    '--use-pet',
                 ])
         self.assertEqual(code1, 0)
-        self.assertEqual(calls, [
-            {'store_state': str(store_dir), 'use_pet': True},
-        ])
+        self.assertEqual(calls, [{'store_state': str(store_dir)}])
 
     def test_run_forwards_store_state_default_and_explicit(self):
         calls = []
@@ -220,16 +222,17 @@ class CliPackagingTests(unittest.TestCase):
             self.assertFalse(code_file.exists())
             self.assertIn('2FA', err.getvalue())
 
-    def test_login_help_describes_default_direct_and_optional_pet(self) -> None:
+    def test_login_help_describes_direct_only_and_omits_deprecated_flags(self) -> None:
         parser = cli.build_parser()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
             parser.parse_args(['login', '--help'])
         self.assertEqual(ctx.exception.code, 0)
         help_text = buf.getvalue()
-        self.assertIn('默认', help_text)
-        self.assertIn('可选：经 GSA PET 免 2FA 加速（需主设备档案）', help_text)
+        self.assertIn('密码直连 Android native 商店登录', help_text)
+        self.assertNotIn('--use-pet', help_text)
         self.assertNotIn('--no-pet', help_text)
+        self.assertNotIn('--platform', help_text)
 
     def test_run_emits_single_line_fps_cert_notice_on_stderr_and_updates_help(self) -> None:
         for source, expected in (

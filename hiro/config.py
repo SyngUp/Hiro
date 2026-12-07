@@ -211,17 +211,6 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed[dest] = (not flag) if invert else flag
             continue
 
-        if key == "use_pet":
-            if "use_pet" in seen_dest_sources:
-                raise ConfigError(
-                    f"conflicting config keys {seen_dest_sources['use_pet']!r} and {raw_key!r}",
-                    section=section,
-                    path=str(path),
-                )
-            seen_dest_sources["use_pet"] = raw_key
-            parsed["use_pet"] = _require_bool(value, key=raw_key, path=path)
-            continue
-
         if key == "quality":
             raw_quality = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["quality"] = validate_quality(raw_quality)
@@ -292,18 +281,6 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
                     path=str(path),
                 )
             parsed["retries"] = value
-            continue
-
-        if key == "platform":
-            raw_platform = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
-            if raw_platform not in ("auto", "android", "macos"):
-                raise ConfigError(
-                    "config key 'platform' must be 'auto', 'android', or 'macos'",
-                    key=raw_key,
-                    value=value,
-                    path=str(path),
-                )
-            parsed["platform"] = raw_platform
             continue
 
         raise ConfigError(

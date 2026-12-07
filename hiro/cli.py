@@ -206,12 +206,9 @@ def _login(args) -> int:
         store_state = args.state
     kwargs = {
         'store_state': store_state,
-        'use_pet': getattr(args, 'use_pet', None),
     }
     if getattr(args, 'session_out', None):
         kwargs['session_out'] = args.session_out
-    if getattr(args, 'platform', None):
-        kwargs['platform'] = args.platform
     result = runtime.login(args.email, password, _two_factor(args.two_factor), **kwargs)
     emit_action_output(args, result, _format_login_summary(result))
     return 0
@@ -369,9 +366,6 @@ def _run_inspect(
         password_file=kwargs.get('password_file'),
         password_provider=kwargs.get('password_provider'),
         two_factor=kwargs.get('two_factor'),
-        verification=kwargs.get('verification'),
-        use_pet=kwargs.get('use_pet'),
-        login_platform=kwargs.get('login_platform'),
         skip_precheck=bool(kwargs.get('skip_precheck', False)),
     )
     runtime._run_subscription_precheck(ctx)
@@ -730,10 +724,6 @@ def _run(args) -> int:
             kwargs['two_factor'] = _two_factor(args.two_factor)
         elif sys.stdin is not None and sys.stdin.isatty():
             kwargs['two_factor'] = _two_factor(None)
-        if getattr(args, 'use_pet', False):
-            kwargs['use_pet'] = True
-        if getattr(args, 'platform', None):
-            kwargs['login_platform'] = args.platform
     if getattr(args, 'skip_precheck', False):
         kwargs['skip_precheck'] = True
     if getattr(args, 'lease', False):
@@ -899,8 +889,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
 
     login = sub.add_parser(
         "login",
-        help="默认密码直连 Android native 商店登录（可选 --use-pet 经 GSA PET 加速）。",
-        description="默认直接通过密码直连 Android native 商店登录（无需主设备 GSA 档案）；仅在显式指定 --use-pet 时启用 GSA + PET。",
+        help="密码直连 Android native 商店登录。",
+        description="通过密码直连 Android native 商店登录并保存可复用会话文件。",
     )
     login.add_argument("--email", required=True, help="Account email address.")
     login.add_argument("--password-file", help="Path to a file containing the account password.")
@@ -916,23 +906,10 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         default=None,
         help="Optional run-compatible session JSON output path (defaults to <state>/session.json).",
     )
-    login.add_argument(
-        "--platform",
-        choices=("auto", "android", "macos"),
-        default=None,
-        help="Store login platform domain (default: auto by store device profile).",
-    )
-    login.add_argument(
-        "--use-pet",
-        dest="use_pet",
-        action="store_const",
-        const=True,
-        help="可选：经 GSA PET 免 2FA 加速（需主设备档案）。",
-    )
     login.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     login.add_argument("--cacert", help="Custom CA certificate bundle path.")
     login.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
-    login.set_defaults(func=_login, use_pet=None)
+    login.set_defaults(func=_login)
 
     run = sub.add_parser("run", help="Resolve song/album/playlist links, acquire keys, and decrypt.")
     run.add_argument("urls", nargs="*", metavar="URL", help="One or more media link URLs (song, album, playlist, or video).")
@@ -997,13 +974,6 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--email", default=None, help="Account email used when --relogin is triggered.")
     run.add_argument("--password-file", default=None, help="Password file read on demand when --relogin is triggered.")
     run.add_argument("--two-factor", default=None, help="Optional 2FA code source for --relogin (file:<path> or cmd:<command>).")
-    run.add_argument("--use-pet", action="store_true", help="Use GSA PET flow if --relogin is triggered.")
-    run.add_argument(
-        "--platform",
-        choices=("auto", "android", "macos"),
-        default=None,
-        help="Store login platform domain if --relogin is triggered.",
-    )
     run.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     run.add_argument("--cacert", help="Custom CA certificate bundle path.")
     run.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")

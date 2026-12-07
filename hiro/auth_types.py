@@ -29,24 +29,6 @@ class DeviceState:
 
 
 @dataclass(frozen=True)
-class AccountSession:
-    """First leg: account identity plus whatever the store leg needs."""
-
-    email: str
-    adsid: str
-    store_credentials: dict | None = None
-    raw: dict = field(default_factory=dict)
-
-    def to_dict(self) -> dict:
-        """Serialize the account session summary without raw transport blobs."""
-        return {
-            'email': self.email,
-            'adsid': self.adsid,
-            'store_credentials': self.store_credentials,
-        }
-
-
-@dataclass(frozen=True)
 class StoreSessionInfo:
     """Second leg: what the media pipeline needs."""
 
@@ -108,12 +90,7 @@ class AuthBackend(Protocol):
                   username: str = '') -> DeviceState:
         """Create a device state directory and describe what was written."""
 
-    def account_login(self, state_dir: Path, email: str, password: str,
-                      two_factor=None) -> AccountSession:
-        """First leg. two_factor is a callable taking no arguments, or None."""
-
     def store_login(self, *, state_dir: Path, out: Path,
-                    account: AccountSession | None = None,
                     email: str = '', password: str = '',
-                    two_factor=None, mode: str = 'direct') -> StoreSessionInfo:
-        """Second leg. mode: direct | pet."""
+                    two_factor=None) -> StoreSessionInfo:
+        """Direct store password login; two_factor is a callable taking no arguments, or None."""

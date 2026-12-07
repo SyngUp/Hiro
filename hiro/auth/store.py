@@ -15,7 +15,6 @@ from .adi_state import PROFILE_GRANDSLAM, PROFILE_STORE
 STORE_BAG_URL = 'https://init.itunes.apple.com/bag.xml?ix=6'
 DEFAULT_STOREFRONT = '143441'
 DEFAULT_AGENT = 'Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)'
-PET_CLIENT_APPLICATION = 'com.apple.TestFlight'
 
 
 class StoreError(Exception):
@@ -371,117 +370,6 @@ class StoreClient:
             if failure == '-5000' and not retried and not code:
                 retried = True
                 continue
-            raise StoreError(_format_store_rejection(result))
-
-    def login_with_pet(self, email: str, dsid: str, pet: str, extra_headers=None,
-                       *, guid: str | None = None, platform: str | None = None) -> StoreSession:
-        """Sign in to the store using a GrandSlam password-equivalent token (PET)."""
-        if not email or not dsid or not pet:
-            raise StoreError('store PET login requires account name, dsid, and password token')
-        bag = self.load_bag()
-        url = bag.get('authenticateAccount')
-        if not isinstance(url, str) or not url.startswith('https://'):
-            raise StoreError('bag has no usable authenticateAccount URL')
-        is_android = platform == 'android'
-        profile_guid = getattr(self.profile, 'guid', '')
-        if guid is not None:
-            effective_guid = guid
-        elif is_android and profile_guid:
-            effective_guid = profile_guid
-        else:
-            effective_guid = self.guid
-        if is_android:
-            payload = {
-                'attempt': '1',
-                'createSession': 'true',
-                'credentialSource': 5,
-                'guid': effective_guid,
-                'isSilentAuthentication': False,
-                'password': pet,
-                'rmp': '0',
-                'appleId': email,
-                'why': 'signIn',
-            }
-        else:
-            payload = {
-                'createSession': True,
-                'credentialSource': 5,
-                'guid': effective_guid,
-                'isSilentAuthentication': False,
-                'password': pet,
-                'rmp': '0',
-                'passwordSettings': {'free': 'always', 'paid': 'always'},
-                'appleId': email,
-                'deviceOffersCheck': 'true',
-            }
-        body = plistlib.dumps(payload, fmt=plistlib.FMT_XML)
-        jar = CookieJar()
-        redirects = 0
-        while True:
-            headers = self.base_headers()
-            extra = extra_headers() if callable(extra_headers) else extra_headers
-            if is_android:
-                if extra:
-                    headers.update(extra)
-                headers['X-DSID'] = dsid
-            else:
-                headers.pop('X-Apple-Store-Front', None)
-                if extra:
-                    headers.update(extra)
-                    if 'X-Apple-I-Locale' in headers:
-                        headers.setdefault('X-Apple-Locale',
-                                           headers.pop('X-Apple-I-Locale'))
-                    for forbidden in ('X-Apple-Store-Front',
-                                      'X-Apple-Client-App-Name',
-                                      'X-Mme-Device-Id'):
-                        headers.pop(forbidden, None)
-                headers.setdefault('X-Apple-Client-Application', PET_CLIENT_APPLICATION)
-                headers['X-DSID'] = dsid
-                headers['X-Apple-Tz'] = '0'
-                headers['Accept'] = '*/*'
-            cookie_header = jar.header_for(url)
-            if cookie_header:
-                headers['Cookie'] = cookie_header
-            headers['X-Apple-ActionSignature'] = b64encode(self.sap.sign(body))
-            response = self.http(url, body, headers, 'POST')
-            jar.update_from_headers(url, _response_headers(response))
-            if response.status in (302, 307):
-                location = _header(_response_headers(response), 'location')
-                redirects += 1
-                if not location or redirects > 3:
-                    raise StoreError('invalid store authentication redirect')
-                if location.startswith('/'):
-                    parsed = urlparse(url)
-                    location = parsed.scheme + '://' + parsed.netloc + location
-                url = location
-                continue
-            if response.status != 200:
-                raise StoreError('store authentication HTTP %d' % response.status)
-            result = decode_store_body(response.body)
-            _dump_store_reply(response.body, 'pet')
-            if not isinstance(result, dict):
-                raise StoreError('store authentication response is not a dictionary')
-            status = result.get('status')
-            action = result.get('action') or {}
-            status_ok = status == 0 and not isinstance(status, bool)
-            android_ok = bool(result.get('m-allowed')) and action.get('kind') == 'SetUserAndReset'
-            accepted = (
-                (status_ok or android_ok)
-                and str(result.get('dsPersonId', '')) == str(dsid)
-                and bool(result.get('passwordToken'))
-            )
-            if accepted:
-                storefront = _header(_response_headers(response), 'x-set-apple-store-front')
-                if not storefront:
-                    storefront = _header(_response_headers(response), 'x-apple-store-front') or self.storefront
-                return StoreSession(
-                    guid=effective_guid,
-                    user_agent=self.user_agent,
-                    machine_id=self.machine_id_header,
-                    storefront=storefront,
-                    cookies=jar,
-                    account=result,
-                )
             raise StoreError(_format_store_rejection(result))
 
     def request(self, session: StoreSession, url: str, body: bytes = b'', method: str = 'GET',

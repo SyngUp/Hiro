@@ -15,8 +15,6 @@ from urllib.parse import urlparse
 from .backends import get_backend
 from .backends.port import (
     DeviceProfile,
-    MACOS_BAG_URL,
-    MACOS_USER_AGENT,
     import_state_directory,
     load_profile,
     load_store_session,
@@ -270,7 +268,7 @@ class Runtime:
         # client without reaching into the backend.
         return {
             'sap_opener': lambda client, platform='android': self.open_sap(client, platform),
-            'client_factory': lambda profile, sap=None, platform='android': self.store_client(profile, sap, platform=platform),
+            'client_factory': lambda profile, sap=None: self.store_client(profile, sap),
         }
 
     # ---- persistence ----
@@ -379,12 +377,8 @@ class Runtime:
             return proxy.request(method, url, headers=headers, body=body or None)
         return call
 
-    def store_client(self, profile: DeviceProfile, sap, *, platform: str = 'android'):
-        """Build a ``StoreClient`` for ``profile`` and ``sap`` targeting the requested ``platform``."""
-        if platform == 'macos':
-            return make_store_client(self._http_callable(), profile, sap=sap,
-                                     clock=self.clock.now, user_agent=MACOS_USER_AGENT,
-                                     protocol='macos-accounts', bag_url=MACOS_BAG_URL)
+    def store_client(self, profile: DeviceProfile, sap):
+        """Build a ``StoreClient`` for ``profile`` and ``sap``."""
         return make_store_client(self._http_callable(), profile, sap=sap,
                                  clock=self.clock.now, user_agent=self.user_agent)
 
@@ -392,62 +386,28 @@ class Runtime:
         """Open a SAP session for ``client`` on ``platform``."""
         return open_sap_via_port(self._http_callable(), client, platform)
 
-    def login(self, email: str, password: str, two_factor=None, verification=None, *,
-              store_state=None, use_pet: bool | None = None,
-              session_out: Path | str | None = None,
-              platform: str | None = None) -> dict:
-        """Sign in to the account and store, persist the run session, and return a summary dict."""
+    def login(self, email: str, password: str, two_factor=None, *,
+              store_state=None,
+              session_out: Path | str | None = None) -> dict:
+        """Sign in directly to the store, persist the run session, and return a summary dict."""
         # Fail fast on a missing or wrong store profile: no network traffic may
         # happen before the store leg is known to be usable.
         if self._backend_requires_store_profile(store_state):
             self._require_store_profile(store_state=store_state)
         backend = self.backend_for(store_state)
-        # 默认密码直连 Android native（use_pet 为 None 或 False）；
-        # 仅在显式 use_pet=True（--use-pet）时启用 GSA + PET，缺少主设备档案或 PET 凭据时明确报错而非静默回落。
-        enable_pet = use_pet is True
-        requires_profile = self._backend_requires_store_profile(store_state)
         _log.info(
-            'login: starting %s sign-in (platform=%s, backend=%s)',
-            'gsa-pet' if enable_pet else 'direct',
-            platform or 'auto',
+            'login: starting direct sign-in (backend=%s)',
             self.backend_name,
         )
-        account = None
-        if enable_pet:
-            if requires_profile and not (self.state_dir / 'device.json').exists():
-                raise ConfigError(
-                    '显式 PET 登录（--use-pet）需要主设备 GSA 档案（未找到 '
-                    + str(self.state_dir / 'device.json')
-                    + '）；请先通过 `hiro device new/import` 准备主设备档案，'
-                    '或省略 --use-pet 直接使用默认密码直连登录'
-                )
-            _log.info('login: authenticating GSA account for PET')
-            account = backend.account_login(self.state_dir, email, password, two_factor,
-                                            verification=verification)
-            credentials = account.store_credentials if account else None
-            if requires_profile and credentials is None:
-                raise ConfigError(
-                    '显式 PET 登录（--use-pet）未能从 GSA 获取 store 凭据（PET）；'
-                    '请确认主设备档案与商店设备档案有效，或省略 --use-pet 直接使用默认密码直连登录'
-                )
-            _log.info('login: GSA authentication complete')
-            mode = 'pet'
-        else:
-            mode = 'direct'
         store_out = self._path('store.json')
-        store_kwargs = {
-            'state_dir': self.state_dir,
-            'out': store_out,
-            'account': account,
-            'email': email,
-            'password': password,
-            'two_factor': two_factor,
-            'mode': mode,
-        }
-        if platform is not None:
-            store_kwargs['platform'] = platform
-        _log.info('login: signing in to store (mode=%s)', mode)
-        session = backend.store_login(**store_kwargs)
+        _log.info('login: signing in to store (mode=direct)')
+        session = backend.store_login(
+            state_dir=self.state_dir,
+            out=store_out,
+            email=email,
+            password=password,
+            two_factor=two_factor,
+        )
         session_file = (
             Path(session_out).expanduser()
             if session_out is not None
@@ -475,7 +435,7 @@ class Runtime:
             session.storefront,
             mask_dsid(session.dsid) or 'n/a',
         )
-        return {'adsid': account.adsid if account else '',
+        return {'adsid': '',
                 'dsid': session.dsid,
                 'storefront': session.storefront,
                 'session': str(session_file)}
@@ -489,9 +449,7 @@ class Runtime:
                              session_path=None, cert_path=None,
                              relogin: bool = False, email: str | None = None,
                              password_file=None, password_provider=None,
-                             two_factor=None, verification=None,
-                             use_pet: bool | None = None,
-                             login_platform: str | None = None,
+                             two_factor=None,
                              skip_precheck: bool = False,
                              lease: bool = False) -> dict:
         normalized_source = _normalize_run_source(source)
@@ -554,9 +512,6 @@ class Runtime:
                 'password_file': password_file,
                 'password_provider': password_provider,
                 'two_factor': two_factor,
-                'verification': verification,
-                'use_pet': use_pet,
-                'platform': login_platform,
             },
             'relogin_attempted': False,
             'relogged_in': False,
@@ -806,11 +761,8 @@ class Runtime:
                 str(opts['email']).strip(),
                 password,
                 two_factor=opts.get('two_factor'),
-                verification=opts.get('verification'),
                 store_state=ctx.get('store_state'),
-                use_pet=opts.get('use_pet'),
                 session_out=target_session,
-                platform=opts.get('platform'),
             )
         finally:
             password = ''
@@ -1508,8 +1460,7 @@ class Runtime:
             concurrency: int = DEFAULT_CONCURRENCY,
             relogin: bool = False, email: str | None = None,
             password_file=None, password_provider=None,
-            two_factor=None, verification=None,
-            use_pet: bool | None = None, login_platform: str | None = None,
+            two_factor=None,
             skip_precheck: bool = False,
             lease: bool = False,
             video_quality: str = 'best') -> dict:
@@ -1525,8 +1476,7 @@ class Runtime:
             session_path=session_path, cert_path=cert_path,
             relogin=relogin, email=email,
             password_file=password_file, password_provider=password_provider,
-            two_factor=two_factor, verification=verification,
-            use_pet=use_pet, login_platform=login_platform,
+            two_factor=two_factor,
             skip_precheck=skip_precheck,
             lease=lease,
         )
@@ -1714,8 +1664,7 @@ class Runtime:
                   concurrency: int = DEFAULT_CONCURRENCY,
                   relogin: bool = False, email: str | None = None,
                   password_file=None, password_provider=None,
-                  two_factor=None, verification=None,
-                  use_pet: bool | None = None, login_platform: str | None = None,
+                  two_factor=None,
                   skip_precheck: bool = False,
                   lease: bool = False,
                   video_quality: str = 'best') -> dict:
@@ -1737,8 +1686,7 @@ class Runtime:
             session_path=session_path, cert_path=cert_path,
             relogin=relogin, email=email,
             password_file=password_file, password_provider=password_provider,
-            two_factor=two_factor, verification=verification,
-            use_pet=use_pet, login_platform=login_platform,
+            two_factor=two_factor,
             skip_precheck=skip_precheck,
             lease=lease,
         )

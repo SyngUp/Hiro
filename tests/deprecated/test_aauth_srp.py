@@ -1,6 +1,6 @@
 import unittest
 
-from hiro.auth.srp import GROUP_PRIME, SrpClient, encode_number, password_key
+from hiro.deprecated.srp import GROUP_PRIME, SrpClient, encode_number, password_key
 from tests._fixtures_auth import SrpServer
 
 

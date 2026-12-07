@@ -84,22 +84,17 @@ hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/sto
 
 ### 3. 登录并生成会话
 
-**默认路径（密码直连 Android native，无需主设备 GSA 档案）：**
+**密码直连 Android native 登录（无需主设备 GSA 档案）：**
 
 ```bash
 hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
 ```
 
-`hiro login` 默认采用密码直连 Android native，使用完整 111B
-`guid` 直接签发 Android 域 `session.json`。已登记的商店设备可 0 次 2FA 直出会话；
-新设备收到 `-22947` 挑战后会自动提示输入 6 位验证码并以 `attempt=2` 完成验证。
+`hiro login` 采用密码直连 Android native 登录，使用完整 111B `guid` 直接签发 Android 域 `session.json`。
+已登记的商店设备可 0 次 2FA 直出会话；新设备收到 `-22947` 挑战后会自动提示输入 6 位验证码并以 `attempt=2` 完成验证。
 省略 `--password-file` 时通过终端安全提示输入密码；省略 `--two-factor` 时改为交互式输码。
 
-**可选加速（GSA + PET，需主设备档案，适用于免 2FA 加速或新设备批量场景）：**
-
-```bash
-hiro login --use-pet --email you@example.com --platform auto --state state/gsa --store-state state/store_dev --password-file pw.txt
-```
+> **已废弃：** 原 GSA + PET 登录路径（`--use-pet`、`--platform`）已从产品 CLI 与运行时移除，代码归档至 `hiro/deprecated/`（详见 [hiro/deprecated/README.md](hiro/deprecated/README.md)）。
 
 ### 4. 获取密钥并解密输出
 
@@ -163,7 +158,7 @@ hiro run "<song-link>" --quality alac --concurrency 4 --relogin --email <email> 
 | 命令 | 用途 |
 |---|---|
 | `hiro run [url ...]` | 解析单曲、专辑、歌单或批量链接（`--batch-file`、`--tracks 1,3,5-7`）、支持仅解析规划不下载（`--dry-run`）与列出可用流变体后退出（`--list-variants`）、发起前执行轻量订阅预检（可 `--skip-precheck` 跳过）、缺证书时自动拉取缓存、获取密钥、并发拉取分片（`--concurrency 1-8`，默认 `4`）、会话过期时给出重登指引或可选自动重登（`--relogin --email` + `--password-file`/交互输入，不缓存密码）、自动交换并缓存 `Media-User-Token`（`--lyrics`/`--no-lyrics`）写入 TTML `©lyr`、输出含 MP4 标签/封面与 faststart 的解密媒体并校验产物时长/采样率/大小（`--quality alac|hi-res|atmos|ac3|aac|auto`、`-o/--out` 文件或目录、`--overwrite`、`--state`、`--store-state`、`--session`、`--cert`、`--timeout`、`--retries`）。 |
-| `hiro login` | 登录账号并保存可复用会话文件（默认密码直连，可选 `--use-pet` 经 GSA PET 加速、`--email`、`--platform auto|android|macos`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
+| `hiro login` | 通过密码直连 Android native 登录账号并保存可复用会话文件（支持 `--email`、`--password-file`、`--two-factor`、`--state`、`--store-state`、`--session-out`、`--timeout`、`--retries`）。 |
 | `hiro device <subcmd>` | 管理本地设备目录（`new`、`import`、`list`、`show`、`verify`、`export`、`remove`）与账号远端设备槽位（`slots`、`unbind --remote`，支持 `--email`/`--password-file` 现场认证、`--dry-run` 预演与 `--yes` 确认，用于排查/解除 `3058`）。 |
 | `hiro session <subcmd>` | 查看本地 `session.json` 脱敏摘要（`show`：storefront、GUID 形态、cookie 数量与域，零凭据值输出）或在线轻量验证会话有效性（`check`：`<=2` 次请求，支持 `--session`、`--state`、`--store-state`、`--timeout`、`--retries`）。 |
 | `hiro doctor` | 检查本地能力就绪状态；`--state <dir>` / `--cert <path>` 检查工作区就绪；`--net` 探测五个远端端点（bag、GSA lookup、AMP web、播放主机、证书 CDN；支持 `--timeout`、`--retries`）。 |

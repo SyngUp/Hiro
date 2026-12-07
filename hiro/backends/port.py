@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import base64
-import datetime
 import json
 from pathlib import Path
 
-from .. import login_flow
 from .. import session as session_mod
-from ..auth.gsa import SMS, GrandSlamClient, VerificationOptions  # re-exported
 from ..auth.profile import DeviceProfile, provision_store
 from ..auth.sap_driver import open_sap_session
 from ..auth.store import (  # noqa: F401 - re-exported for the app layer
@@ -22,31 +18,9 @@ from ..auth.store import (  # noqa: F401 - re-exported for the app layer
     storefront_from_bag,
     validate_store_profile,
 )
-
-MACOS_BAG_URL = (
-    'https://bag.itunes.apple.com/'
-    'bag.xml?os=OS%20X&osVersion=13.1&deviceClass=Macintosh&product=TestFlight&'
-    'productVersion=4.4.0&profile=Accounts&profileVersion=1&format=json'
-)
-MACOS_USER_AGENT = (
-    'MacAppStore/3.0 TestFlight/4.4.0 (Macintosh; OS X 13.1; 22C65) '
-    'AppleWebKit/8614.3.7.1.5 AMS/1 (dt:1)'
-)
-from ..auth_types import AccountSession, DeviceState, StoreSessionInfo
+from ..auth_types import DeviceState, StoreSessionInfo
 from ..errors import ConfigError
-from ..identity import DeviceIdentity, identity_from_username
-
-
-def _json_safe(value):
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (bytes, bytearray)):
-        return base64.b64encode(bytes(value)).decode('ascii')
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    return str(value)
+from ..identity import identity_from_username
 
 
 def _read_json(path: Path) -> dict | None:
@@ -86,12 +60,6 @@ class PortBackend:
     def _now(self) -> float:
         return float(self.clock())
 
-    def _device(self, state_dir: Path) -> DeviceProfile:
-        data = _read_json(Path(state_dir) / 'device.json')
-        if data is None:
-            raise ConfigError('missing device.json in ' + str(state_dir))
-        return DeviceProfile.from_dict(data)
-
     def _store_profile(self, state_dir: Path) -> DeviceProfile:
         base = self.store_state or Path(state_dir)
         data = _read_json(Path(base) / 'device.json')
@@ -112,51 +80,13 @@ class PortBackend:
                 client.storefront = storefront_from_bag(bag)
         return bag
 
-    def _sap(self, client: StoreClient, platform: str):
+    def _sap(self, client: StoreClient, platform: str = 'android'):
         bag = self._load_store_bag(client)
         headers = {
             key: value for key, value in client.base_headers().items()
             if key not in ('X-Apple-AMD', 'X-Apple-AMD-M', 'X-Apple-Store-Front')
         }
-        if platform == 'macos':
-            headers.setdefault('X-Apple-Client-Application', 'com.apple.TestFlight')
         return open_sap_session(self._require_http(), bag, headers, platform=platform)
-
-    def _identity_headers(self, profile: DeviceProfile):
-        user_agent, client_info, app_name = profile.client_environment()
-        local_user_hash = profile.local_user_hash or base64.b64encode(
-            profile.store_device_id.encode()).decode('ascii')
-        routing_info = profile.routing_info or '17106176'
-
-        def identity_headers() -> dict:
-            now = self._now()
-            return {
-                'X-Apple-I-MD': profile.otp_header(now),
-                'X-Apple-I-MD-M': profile.machine_id_header(),
-                'X-Apple-I-MD-LU': local_user_hash,
-                'X-Apple-I-MD-RINFO': routing_info,
-                'X-Apple-I-Client-Time': datetime.datetime.fromtimestamp(
-                    now, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                'X-Apple-I-TimeZone': 'UTC',
-                'X-Apple-I-Locale': 'en_US',
-            }
-
-        def gsa_headers() -> dict:
-            headers = identity_headers()
-            headers.update({
-                'X-Apple-Client-App-Name': app_name,
-                'X-Mme-Device-Id': profile.store_device_id,
-                'User-Agent': user_agent,
-                'X-MMe-Client-Info': client_info,
-            })
-            return headers
-
-        def pet_headers() -> dict:
-            headers = identity_headers()
-            headers['X-Apple-Locale'] = headers.pop('X-Apple-I-Locale')
-            return headers
-
-        return gsa_headers, pet_headers
 
     # ---- AuthBackend ----
     def availability(self) -> tuple[bool, tuple[str, ...]]:
@@ -194,105 +124,26 @@ class PortBackend:
             profile_kind=describe_profile_kind(profile),
         )
 
-    def account_login(self, state_dir: Path, email: str, password: str,
-                      two_factor=None, verification=None) -> AccountSession:
-        """Sign in via GrandSlam and persist ``account.json`` in ``state_dir``."""
-        profile = self._device(Path(state_dir))
-        gsa_headers, _ = self._identity_headers(profile)
-        client = GrandSlamClient(self._require_http(), anisette=gsa_headers, clock=self._now)
-        account = client.login(email, password, two_factor, verification)
-        store_profile = None
-        try:
-            store_profile = self._store_profile(Path(state_dir))
-        except ConfigError:
-            store_profile = None
-        credentials = None
-        if store_profile is not None:
-            credentials = login_flow.build_store_call(account.session, store_profile.store_id)
-        raw = {'session': _json_safe(getattr(account, 'session', {}))}
-        _write_json(Path(state_dir) / 'account.json', {
-            'email': email,
-            'adsid': account.adsid,
-            'session': raw['session'],
-        })
-        return AccountSession(email=email, adsid=account.adsid,
-                              store_credentials=credentials, raw=raw)
-
     def store_login(self, *, state_dir: Path, out: Path,
-                    account: AccountSession | None = None,
                     email: str = '', password: str = '',
-                    two_factor=None, mode: str = 'direct',
-                    platform: str = 'auto') -> StoreSessionInfo:
-        """商店登录：默认密码直连 Android native，PET 仅在 mode='pet' 时显式启用。
-
-        - 'direct'（默认）：密码直连。
-        - 'pet'：显式启用 GSA+PET；缺少 GSA 凭据时抛出 ConfigError，绝不静默回落。
-        """
+                    two_factor=None) -> StoreSessionInfo:
+        """商店登录：密码直连 Android native。"""
         profile = self._store_profile(Path(state_dir))
-        credentials = account.store_credentials if account else None
-        if mode == 'pet':
-            if credentials is None:
-                raise ConfigError(
-                    '显式 PET 登录（--use-pet）缺少 GSA 凭据（PET）；'
-                    '请确认主设备档案有效并已完成 GSA 登录，或省略 --use-pet 直接使用默认密码直连登录'
-                )
-            use_pet = True
-        elif mode == 'direct':
-            use_pet = False
-        else:
-            raise ConfigError('unsupported store login mode: ' + repr(mode))
-        resolved_platform = _resolve_store_platform(profile, use_pet=use_pet, platform=platform)
-        use_macos_pet = use_pet and resolved_platform == 'macos'
         if self.client_factory is not None:
-            try:
-                client = self.client_factory(profile, None, platform=resolved_platform)
-            except TypeError:
-                client = self.client_factory(profile, None)
-            if use_macos_pet and isinstance(client, StoreClient) and client.bag_url == STORE_BAG_URL:
-                client.bag_url = MACOS_BAG_URL
-                client.protocol = 'macos-accounts'
-                client.user_agent = MACOS_USER_AGENT
-        elif use_macos_pet:
-            client = StoreClient(self._require_http(), profile=profile, sap=None,
-                                 clock=self._now, user_agent=MACOS_USER_AGENT,
-                                 protocol='macos-accounts', bag_url=MACOS_BAG_URL)
+            client = self.client_factory(profile, None)
         else:
             client = StoreClient(self._require_http(), profile=profile, sap=None,
                                  clock=self._now, user_agent=self.user_agent)
         if self.sap_opener is not None:
-            client.sap = self.sap_opener(client, resolved_platform)
+            client.sap = self.sap_opener(client, 'android')
         else:
-            client.sap = self._sap(client, resolved_platform)
-        if use_pet and credentials is not None:
-            login_email = email or (account.email if account else '')
-            if resolved_platform == 'android':
-                android_guid = getattr(profile, 'guid', '') or credentials['guid']
-                try:
-                    session = client.login_with_pet(login_email,
-                                                    credentials['dsid'], credentials['pet'],
-                                                    guid=android_guid,
-                                                    platform='android')
-                except TypeError:
-                    session = client.login_with_pet(login_email,
-                                                    credentials['dsid'], credentials['pet'],
-                                                    guid=android_guid)
-            else:
-                _, pet_headers = self._identity_headers(self._device(Path(state_dir)))
-                session = client.login_with_pet(login_email,
-                                                credentials['dsid'], credentials['pet'],
-                                                extra_headers=pet_headers,
-                                                guid=credentials['guid'])
-        else:
-            login_guid = (
-                getattr(profile, 'guid', '') or profile.store_id
-                if resolved_platform == 'android'
-                else profile.store_id
-            )
-            try:
-                session = client.login(email, password, two_factor,
-                                       guid=login_guid, platform=resolved_platform)
-            except TypeError:
-                session = client.login(email, password, two_factor)
+            client.sap = self._sap(client, 'android')
+        login_guid = getattr(profile, 'guid', '') or profile.store_id
+        try:
+            session = client.login(email, password, two_factor,
+                                   guid=login_guid, platform='android')
+        except TypeError:
+            session = client.login(email, password, two_factor)
         data = session.to_dict()
         out_path = Path(out)
         if out_path.name == session_mod.DEFAULT_SESSION_FILENAME:
@@ -315,19 +166,6 @@ class PortBackend:
 # auth package has exactly one importer.
 
 
-def _resolve_store_platform(profile, *, use_pet: bool, platform: str | None) -> str:
-    if platform in ('android', 'macos'):
-        return platform
-    if platform not in (None, 'auto'):
-        raise ConfigError('unsupported store login platform: ' + repr(platform))
-    if not use_pet:
-        return 'android'
-    profile_platform = str(getattr(profile, 'platform_name', '') or '').lower()
-    if profile_platform in ('android', 'store'):
-        return 'android'
-    return 'macos'
-
-
 def load_profile(path: Path) -> DeviceProfile:
     """Load a ``DeviceProfile`` from a JSON state file, raising ``ConfigError`` if missing."""
     data = _read_json(Path(path))
@@ -346,7 +184,7 @@ def require_store_profile(path: Path) -> DeviceProfile:
 def make_store_client(http, profile, *,
                       sap=None, clock=None, user_agent: str | None = None,
                       protocol: str = 'android_amp', bag_url: str | None = None):
-    """Construct a ``StoreClient`` bound to ``profile`` and optional SAP/clock settings."""
+    """Build a ``StoreClient`` from a ``DeviceProfile`` or session-backed profile."""
     if profile is None:
         raise ConfigError('store client needs a device profile')
     resolved_bag = bag_url or STORE_BAG_URL
@@ -369,8 +207,6 @@ def open_sap(http, client, platform: str = 'android'):
         key: value for key, value in client.base_headers().items()
         if key not in ('X-Apple-AMD', 'X-Apple-AMD-M', 'X-Apple-Store-Front')
     }
-    if platform == 'macos':
-        headers.setdefault('X-Apple-Client-Application', 'com.apple.TestFlight')
     return open_sap_session(http, bag, headers, platform=platform)
 
 
@@ -382,6 +218,7 @@ def load_store_session(path: Path):
         default_storefront=DEFAULT_STOREFRONT,
     )
     return StoreSession.from_dict(data)
+
 
 def import_state_directory(directory, name: str = 'adi.pb',
                            storefront: str = '143441-1,29'):

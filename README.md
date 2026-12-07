@@ -88,24 +88,21 @@ hiro device unbind --remote --guid <slot-guid-or-prefix> --yes --state state/sto
 
 ### 3. Sign in to obtain a session
 
-**Default (direct Android native login, no GSA device profile required):**
+**Direct Android native password login (no GSA device profile required):**
 
 ```bash
 hiro login --email you@example.com --store-state state/store_dev --state state --password-file pw.txt --two-factor file:code.txt
 ```
 
-`hiro login` defaults to direct Android native password login, using the full 111-byte
-store `guid` and writing `session.json` directly.
+`hiro login` uses direct Android native password login with the full 111-byte store `guid`
+and writes `session.json` directly.
 Registered store devices sign in with 0 2FA prompts; new devices prompt for a 6-digit code
 (`-22947`) and retry automatically with `attempt=2`. If `--password-file` or `--two-factor` is
 omitted, Hiro prompts interactively.
 
-**Optional acceleration (GSA + PET):** pass `--use-pet` together with a main GSA device profile
-in `--state` for optional 2FA-reduction acceleration or bulk new-device provisioning workflows:
-
-```bash
-hiro login --use-pet --email you@example.com --platform auto --state state/gsa --store-state state/store_dev --password-file pw.txt
-```
+> **Deprecated:** The legacy GSA + PET login path (`--use-pet`, `--platform`) has been removed
+> from the active CLI and runtime and archived under `hiro/deprecated/` (see
+> [hiro/deprecated/README.md](hiro/deprecated/README.md)).
 
 ### 4. Acquire key and decrypt media
 
@@ -180,7 +177,7 @@ deterministically even on mid-batch errors.
 | Command | Purpose |
 |---|---|
 | `hiro run [url ...]` | Resolve song, album, playlist, or batch links (`--batch-file`, `--tracks 1,3,5-7`), preview execution without downloading (`--dry-run`) or inspect available stream variants (`--list-variants`), run lightweight subscription precheck (skippable via `--skip-precheck`), auto-fetch/cache FPS cert if missing, acquire keys, download segments concurrently (`--concurrency 1-8`, default `4`), optionally auto-relogin on expired session (`--relogin --email` + `--password-file`/prompt, never cached), exchange & cache `Media-User-Token` (`--lyrics`/`--no-lyrics`) to embed TTML `©lyr`, write decrypted faststart `.m4a` with MP4 tags & cover art, and verify output duration/sample rate/size (`--quality alac|hi-res|atmos|ac3|aac|auto`, `-o/--out` file or directory, `--overwrite`, `--state`, `--store-state`, `--session`, `--cert`, `--timeout`, `--retries`). |
-| `hiro login` | Sign in and save reusable session files (direct Android native login by default; optional `--use-pet` for GSA + PET acceleration, `--email`, `--platform auto|android|macos`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
+| `hiro login` | Sign in via direct Android native password login and save reusable session files (`--email`, `--password-file`, `--two-factor`, `--state`, `--store-state`, `--session-out`, `--timeout`, `--retries`). |
 | `hiro device <subcmd>` | Manage local device directories (`new`, `import`, `list`, `show`, `verify`, `export`, `remove`) and remote account device slots (`slots`, `unbind --remote`; supports `--email`/`--password-file` fresh auth, `--dry-run`, and `--yes` to resolve error `3058`). |
 | `hiro session <subcmd>` | Inspect local `session.json` summary (`show`: storefront, GUID shape, cookie count/domains without secrets) or verify validity online (`check`: `<=2` requests, `--session`, `--state`, `--store-state`, `--timeout`, `--retries`). |
 | `hiro doctor` | Inspect local capabilities; `--state <dir>` / `--cert <path>` check workspace readiness; `--net` probes five remote endpoints (bag, GSA lookup, AMP web, play host, certificate CDN; supports `--timeout`, `--retries`). |

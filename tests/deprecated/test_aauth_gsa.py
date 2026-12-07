@@ -6,7 +6,7 @@ import json
 import plistlib
 
 from hiro.crypto import cbc_encrypt
-from hiro.auth.gsa import (
+from hiro.deprecated.gsa import (
     SMS,
     GrandSlamClient,
     GrandSlamError,

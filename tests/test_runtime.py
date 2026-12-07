@@ -9,7 +9,6 @@ from pathlib import Path
 from hiro.auth.adi_state import PROFILE_STORE, StateBody
 from hiro.auth.profile import DeviceProfile
 from hiro.auth.store import STORE_BAG_URL, CookieJar, StoreSession
-from hiro.backends.port import MACOS_BAG_URL
 from tests._fixtures_ckc import build_ckc_for_test, with_fixed_spc
 from hiro import spc as spc_mod
 from hiro.live import _join
@@ -188,135 +187,6 @@ class RuntimeTests(unittest.TestCase):
         runtime.save_json('probe.json', {'value': 7})
         self.assertEqual(json.loads((self.state / 'probe.json').read_text(encoding='utf-8')), {'value': 7})
 
-    def test_imported_device_login_uses_the_store_device_id(self) -> None:
-        from tests.test_aauth_state_import import DEVICE_ID, write_state_directory
-
-        with tempfile.TemporaryDirectory() as folder:
-            device = Path(folder) / 'device'
-            device.mkdir()
-            write_state_directory(device)
-            state = Path(folder) / 'state'
-            state.mkdir()
-            seen = []
-
-            def handler(url, body, headers, method):
-                seen.append((url, headers))
-                return FakeResponse(200, plistlib.dumps({'Response': {}}))
-
-            store_state = Path(folder) / 'store'
-            store_state.mkdir()
-            store_profile = DeviceProfile(
-                android_id='', guid='ABCDEF123456', store_guid='ABCDEF123456',
-                device_id='3f2504e0-4f89-11d3-9a0c-0305e82c3301',
-                state=StateBody(profile=PROFILE_STORE, profile_data=bytes(60),
-                                secondary=bytes(272), encrypted_seed=bytes(32),
-                                extra_data=bytes(8)),
-            )
-            (store_state / 'device.json').write_text(json.dumps(store_profile.to_dict()), encoding='utf-8')
-            runtime = Runtime.create(state, http=FakeHttp(handler),
-                                     clock=lambda: 1700000000.0, user_agent='ua',
-                                     store_state=store_state)
-            runtime.import_device(device)
-            with self.assertRaises(Exception):
-                runtime.login('user@example.com', 'hunter2', use_pet=True)
-            self.assertTrue(seen)
-            headers = seen[0][1]
-            device_id = headers['X-Mme-Device-Id']
-            self.assertEqual(device_id, DEVICE_ID)
-            self.assertEqual(len(device_id), 36)
-            encoded = headers['X-Apple-I-MD-LU']
-            self.assertEqual(base64.b64decode(encoded).decode('ascii'), DEVICE_ID)
-
-    def test_login_writes_structured_account_session_dict(self) -> None:
-        from hiro.auth.gsa import LoginResult
-
-        runtime = self._runtime()
-        session_data = {
-            'DsPrsId': '42',
-            'GsIdmsToken': 'tok-123',
-            't': {'com.example.gs.idms.pet': {'token': 'pet-1'}},
-            'nested': {'scope': 'store', 'flags': [1, True]},
-            'raw': b'\x01\x02\x03',
-        }
-        fake_account = LoginResult(session=session_data, adsid='adsid-1', pet='pet-1')
-        fake_store_session = StoreSession(
-            guid='g', user_agent='ua', machine_id='mid',
-            storefront='sf', cookies=CookieJar(),
-            account={'dsPersonId': '42', 'passwordToken': 'pt'},
-        )
-        fake_store_client = mock.Mock()
-        fake_store_client.login_with_pet.return_value = fake_store_session
-        with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls, \
-             mock.patch.object(runtime, 'store_client', return_value=fake_store_client):
-            gsa_cls.return_value.login.return_value = fake_account
-            result = runtime.login('user@example.com', 'secret', use_pet=True)
-
-        self.assertEqual(result['adsid'], 'adsid-1')
-        on_disk = json.loads((self.state / 'account.json').read_text(encoding='utf-8'))
-        self.assertEqual(on_disk['email'], 'user@example.com')
-        self.assertEqual(on_disk['adsid'], 'adsid-1')
-        self.assertIsInstance(on_disk['session'], dict)
-        self.assertEqual(on_disk['session'], {
-            'DsPrsId': '42',
-            'GsIdmsToken': 'tok-123',
-            't': {'com.example.gs.idms.pet': {'token': 'pet-1'}},
-            'nested': {'scope': 'store', 'flags': [1, True]},
-            'raw': base64.b64encode(b'\x01\x02\x03').decode('ascii'),
-        })
-
-    def test_login_uses_the_second_state_directory(self) -> None:
-        from hiro.auth.gsa import LoginResult
-
-        store_state = Path(self.folder.name) / 'store'
-        store_state.mkdir()
-        store_profile = DeviceProfile(
-            android_id='', guid='ABCDEF123456', store_guid='ABCDEF123456',
-            device_id='3f2504e0-4f89-11d3-9a0c-0305e82c3301',
-            state=StateBody(profile=PROFILE_STORE, profile_data=bytes(60),
-                            secondary=bytes(272), encrypted_seed=bytes(32),
-                            extra_data=bytes(8)),
-        )
-        (store_state / 'device.json').write_text(json.dumps(store_profile.to_dict()),
-                                                 encoding='utf-8')
-        runtime = self._runtime()
-        runtime.store_state_dir = store_state
-        account = LoginResult(session={'DsPrsId': '12345',
-                                       't': {'com.example.gs.idms.pet': {'token': 'pet-token'}}},
-                                 adsid='12345', pet='pet-token')
-        store_session = StoreSession(guid='ABCDEF123456', user_agent='ua', machine_id='mid',
-                                     storefront='sf', cookies=CookieJar(),
-                                     account={'dsPersonId': '12345', 'passwordToken': 'pt'})
-        fake_client = mock.Mock()
-        fake_client.login_with_pet.return_value = store_session
-        with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls, \
-             mock.patch.object(runtime, 'store_client', return_value=fake_client):
-            gsa_cls.return_value.login.return_value = account
-            result = runtime.login('user@example.com', 'secret', use_pet=True)
-
-        fake_client.login.assert_not_called()
-        _, kwargs = fake_client.login_with_pet.call_args
-        self.assertEqual(kwargs['guid'], 'ABCDEF123456')
-        args = fake_client.login_with_pet.call_args.args
-        self.assertEqual(args[0], 'user@example.com')
-        self.assertEqual(args[1], '12345')
-        self.assertEqual(args[2], 'pet-token')
-        self.assertEqual(result['dsid'], '12345')
-        self.assertEqual(kwargs.get('platform'), 'android')
-        self.assertNotIn('extra_headers', kwargs)
-
-        fake_client.login_with_pet.reset_mock()
-        with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls, \
-             mock.patch.object(runtime, 'store_client', return_value=fake_client):
-            gsa_cls.return_value.login.return_value = account
-            runtime.login('user@example.com', 'secret', use_pet=True, platform='macos')
-        _, mac_kwargs = fake_client.login_with_pet.call_args
-        self.assertTrue(callable(mac_kwargs['extra_headers']))
-        pet_headers = mac_kwargs['extra_headers']()
-        self.assertIn('X-Apple-Locale', pet_headers)
-        self.assertNotIn('X-Apple-I-Locale', pet_headers)
-        self.assertNotIn('X-Apple-Client-App-Name', pet_headers)
-        self.assertNotIn('X-Mme-Device-Id', pet_headers)
-
     def test_open_sap_strips_amd_and_storefront_headers(self) -> None:
         runtime = Runtime.create(self.state, http=FakeHttp(lambda *a: FakeResponse(404)), clock=lambda: 1700000010.0)
         fake_client = mock.Mock()
@@ -349,127 +219,9 @@ class RuntimeTests(unittest.TestCase):
                     runtime.open_sap(fake_client, platform=platform)
                 self.assertEqual(open_sap_mock.call_args.kwargs.get('platform'), platform)
 
-    def test_login_use_pet_false_skips_gsa_and_uses_password_path(self) -> None:
-        auth_url = 'https://buy.example/WebObjects/MZFinance.woa/wa/authenticate'
-        seen = []
-
-        def handler(url, body, headers, method):
-            seen.append((method, url, dict(headers), body))
-            if method == 'GET' and url == STORE_BAG_URL:
-                return FakeResponse(200, plistlib.dumps({
-                    'authenticateAccount': auth_url,
-                    'storeFrontId': '143441',
-                    'storefront-header-suffix': '-1,29',
-                }))
-            if method == 'POST' and url == auth_url:
-                return FakeResponse(
-                    200,
-                    plistlib.dumps({
-                        'm-allowed': True,
-                        'action': {'kind': 'SetUserAndReset'},
-                        'dsPersonId': '99001',
-                        'passwordToken': 'pwd-token-1',
-                    }),
-                    headers=[('x-set-apple-store-front', '143441-1,29')],
-                )
-            raise AssertionError(f'unexpected request to {url}')
-
-        (self.state / 'store.json').unlink(missing_ok=True)
-        runtime = TestRuntime.create(self.state, http=FakeHttp(handler),
-                                     clock=lambda: 1700000000.0, user_agent='ua',
-                                     store_state=self.store_state)
-        with mock.patch('hiro.backends.port.login_flow.build_store_call',
-                        side_effect=AssertionError('build_store_call must not be called')):
-            result = runtime.login('user@example.com', 'secret', use_pet=False)
-
-        urls = [url for _, url, _, _ in seen]
-        self.assertEqual(urls, [STORE_BAG_URL, auth_url])
-        for url in urls:
-            lower = url.lower()
-            self.assertNotIn('gsa', lower)
-            self.assertNotIn('grandslam', lower)
-            self.assertNotIn('idmsa', lower)
-        _, _, auth_headers, auth_body = seen[1]
-        payload = plistlib.loads(auth_body)
-        self.assertEqual(payload['why'], 'signIn')
-        self.assertEqual(payload['password'], 'secret')
-        self.assertNotIn('credentialSource', payload)
-        self.assertNotIn('X-DSID', auth_headers)
-        self.assertFalse((self.state / 'account.json').exists())
-        self.assertTrue((self.state / 'store.json').exists())
-        self.assertTrue((self.state / 'session.json').exists())
-        self.assertEqual(result, {'adsid': '', 'dsid': '99001', 'storefront': '143441-1,29',
-                                  'session': str(self.state / 'session.json')})
-        self.assertEqual(runtime.last_sap_platform, 'android')
-
-    def test_login_use_pet_true_uses_pet_path(self) -> None:
-        from hiro.auth.gsa import LoginResult
-
-        auth_url = 'https://buy.example/WebObjects/MZFinance.woa/wa/authenticate'
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / 'state'
-            state.mkdir()
-            (state / 'device.json').write_text(
-                (self.state / 'device.json').read_text(encoding='utf-8'), encoding='utf-8')
-            seen = []
-
-            def handler(url, body, headers, method):
-                seen.append((method, url, dict(headers), body))
-                if method == 'GET' and url == STORE_BAG_URL:
-                    return FakeResponse(200, plistlib.dumps({
-                        'authenticateAccount': auth_url,
-                        'storeFrontId': '143462',
-                        'storefront-header-suffix': '-1,31',
-                    }))
-                if method == 'POST' and url == auth_url:
-                    return FakeResponse(
-                        200,
-                        plistlib.dumps({
-                            'status': -128,
-                            'm-allowed': True,
-                            'action': {'kind': 'SetUserAndReset'},
-                            'dsPersonId': '12345',
-                            'passwordToken': 'pet-store-token',
-                        }),
-                        headers=[('x-set-apple-store-front', '143462-1,31'),
-                                 ('Set-Cookie', 'amp=tok-amp; Path=/; Domain=.itunes.apple.com')],
-                    )
-                raise AssertionError(f'unexpected request to {url}')
-
-            account = LoginResult(
-                session={'DsPrsId': '12345',
-                         't': {'com.example.gs.idms.pet': {'token': 'pet-token'}}},
-                adsid='12345',
-                pet='pet-token',
-            )
-            runtime = TestRuntime.create(state, http=FakeHttp(handler),
-                                         clock=lambda: 1700000000.0, user_agent='ua',
-                                         store_state=self.store_state)
-            with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                gsa_cls.return_value.login.return_value = account
-                result = runtime.login('user@example.com', 'secret', use_pet=True)
-
-            gsa_cls.return_value.login.assert_called_once()
-            self.assertEqual([url for _, url, _, _ in seen], [STORE_BAG_URL, auth_url])
-            _, _, auth_headers, auth_body = seen[1]
-            payload = plistlib.loads(auth_body)
-            self.assertEqual(payload['credentialSource'], 5)
-            self.assertEqual(payload['password'], 'pet-token')
-            self.assertEqual(payload['why'], 'signIn')
-            self.assertEqual(payload['guid'], self.identity.guid)
-            self.assertEqual(auth_headers['X-DSID'], '12345')
-            self.assertIn('X-Apple-Store-Front', auth_headers)
-            self.assertNotIn('X-Apple-Client-Application', auth_headers)
-            self.assertTrue((state / 'account.json').exists())
-            self.assertTrue((state / 'store.json').exists())
-            self.assertTrue((state / 'session.json').exists())
-            self.assertEqual(result, {'adsid': '12345', 'dsid': '12345', 'storefront': '143462-1,31',
-                                      'session': str(state / 'session.json')})
-            self.assertEqual(runtime.last_sap_platform, 'android')
-
-    def test_login_default_none_and_false_use_direct_even_with_main_device(self) -> None:
+    def test_login_always_uses_direct_even_with_main_device(self) -> None:
         auth_url = 'https://buy.example/auth/v1/native'
-        for label, kwargs in (('default', {}), ('none', {'use_pet': None}), ('false', {'use_pet': False})):
+        for label, kwargs in (('default', {}),):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 state = Path(tmp) / 'state'
                 state.mkdir()
@@ -502,10 +254,7 @@ class RuntimeTests(unittest.TestCase):
                 runtime = TestRuntime.create(state, http=FakeHttp(handler),
                                              clock=lambda: 1700000000.0, user_agent='ua',
                                              store_state=self.store_state)
-                with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                    result = runtime.login('user@example.com', 'secret', **kwargs)
-
-                gsa_cls.assert_not_called()
+                result = runtime.login('user@example.com', 'secret', **kwargs)
                 self.assertEqual([url for _, url, _, _ in seen], [STORE_BAG_URL, auth_url])
                 _, _, auth_headers, auth_body = seen[1]
                 payload = plistlib.loads(auth_body)
@@ -518,90 +267,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(result['dsid'], '99002')
                 self.assertEqual(runtime.last_sap_platform, 'android')
 
-    def test_login_use_pet_true_errors_without_gsa_profile_or_credentials(self) -> None:
-        from hiro.auth.gsa import LoginResult
-        from hiro.errors import ConfigError
-
-        with tempfile.TemporaryDirectory() as tmp:
-            # 场景 1：缺少主设备 device.json
-            missing_state = Path(tmp) / 'no_device'
-            missing_state.mkdir()
-            seen = []
-            rt_missing = TestRuntime.create(
-                missing_state, http=FakeHttp(lambda *a: seen.append(a)),
-                clock=lambda: 1700000000.0, user_agent='ua', store_state=self.store_state,
-            )
-            with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                with self.assertRaises(ConfigError) as ctx_missing:
-                    rt_missing.login('user@example.com', 'secret', use_pet=True)
-            gsa_cls.assert_not_called()
-            self.assertEqual(seen, [])
-            self.assertIn('--use-pet', str(ctx_missing.exception))
-            self.assertIn('device.json', str(ctx_missing.exception))
-
-            # 场景 2：主设备存在但 GSA 返回无 PET 凭据，必须报错而非静默回落
-            no_pet_state = Path(tmp) / 'no_pet_creds'
-            no_pet_state.mkdir()
-            (no_pet_state / 'device.json').write_text(
-                (self.state / 'device.json').read_text(encoding='utf-8'), encoding='utf-8')
-            store_seen = []
-            rt_no_creds = TestRuntime.create(
-                no_pet_state, http=FakeHttp(lambda *a: store_seen.append(a)),
-                clock=lambda: 1700000000.0, user_agent='ua', store_state=self.store_state,
-            )
-            empty_account = LoginResult(session={'GsIdmsToken': 'only-gs'}, adsid='adsid-no-pet', pet='')
-            with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                gsa_cls.return_value.login.return_value = empty_account
-                with self.assertRaises(ConfigError) as ctx_no_creds:
-                    rt_no_creds.login('user@example.com', 'secret', use_pet=True)
-            self.assertEqual(store_seen, [])
-            self.assertIn('--use-pet', str(ctx_no_creds.exception))
-            self.assertIn('PET', str(ctx_no_creds.exception))
-    def test_login_explicit_platform_macos_uses_macos_bag(self) -> None:
-        from hiro.auth.gsa import LoginResult
-
-        auth_url = 'https://buy.example/auth/v1/native/fast'
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / 'state'
-            state.mkdir()
-            (state / 'device.json').write_text(
-                (self.state / 'device.json').read_text(encoding='utf-8'), encoding='utf-8')
-            seen = []
-
-            def handler(url, body, headers, method):
-                seen.append((method, url, dict(headers), body))
-                if method == 'GET' and url == MACOS_BAG_URL:
-                    return FakeResponse(200, json.dumps({'urlBag': {
-                        'authenticateAccount': auth_url,
-                        'storeFrontId': '143441',
-                        'storefront-header-suffix': '-1,29',
-                    }}).encode('utf-8'))
-                if method == 'POST' and url == auth_url:
-                    return FakeResponse(
-                        200,
-                        plistlib.dumps({'status': 0, 'dsPersonId': '12345', 'passwordToken': 'mac-pt'}),
-                        headers=[('x-set-apple-store-front', '143441-1,29')],
-                    )
-                raise AssertionError(f'unexpected request to {url}')
-
-            account = LoginResult(
-                session={'DsPrsId': '12345',
-                         't': {'com.example.gs.idms.pet': {'token': 'pet-token'}}},
-                adsid='12345',
-                pet='pet-token',
-            )
-            runtime = TestRuntime.create(state, http=FakeHttp(handler),
-                                         clock=lambda: 1700000000.0, user_agent='ua',
-                                         store_state=self.store_state)
-            with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                gsa_cls.return_value.login.return_value = account
-                result = runtime.login('user@example.com', 'secret', use_pet=True, platform='macos')
-
-            self.assertEqual([url for _, url, _, _ in seen], [MACOS_BAG_URL, auth_url])
-            self.assertEqual(result['storefront'], '143441-1,29')
-            self.assertEqual(runtime.last_sap_platform, 'macos')
-
-    def test_login_no_pet_writes_111b_guid_into_session_json_and_handles_2fa(self) -> None:
+    def test_login_writes_111b_guid_into_session_json_and_handles_2fa(self) -> None:
         auth_url = 'https://buy.example/auth/v1/native'
         seen = []
 
@@ -641,7 +307,7 @@ class RuntimeTests(unittest.TestCase):
             self.state, http=FakeHttp(handler), clock=lambda: 1700000000.0,
             user_agent='ua', store_state=self.store_state,
         )
-        result = runtime.login('user@example.com', 'secret', two_factor=lambda: '246810', use_pet=False)
+        result = runtime.login('user@example.com', 'secret', two_factor=lambda: '246810')
         self.assertEqual(result['dsid'], '99001')
         self.assertEqual(result['storefront'], '143462-1,31')
         p1 = plistlib.loads(seen[1][3])
@@ -693,9 +359,7 @@ class RuntimeTests(unittest.TestCase):
                 empty_state, http=FakeHttp(handler), clock=lambda: 1700000000.0,
                 user_agent='ua', store_state=self.store_state,
             )
-            with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                result = runtime.login('user@example.com', 'secret')  # auto (use_pet=None)
-            gsa_cls.assert_not_called()
+            result = runtime.login('user@example.com', 'secret')  # auto (use_pet=None)
             self.assertEqual(result['adsid'], '')
             self.assertEqual(result['dsid'], '556677')
             payload = plistlib.loads(seen[1][3])
@@ -703,9 +367,9 @@ class RuntimeTests(unittest.TestCase):
             session_doc = json.loads((empty_state / 'session.json').read_text(encoding='utf-8'))
             self.assertEqual(session_doc['guid'], self.identity.guid)
 
-            # Explicit use_pet=True must NOT silently skip missing main device.json
-            with self.assertRaises(ConfigError):
-                runtime.login('user@example.com', 'secret', use_pet=True)
+            # Deprecated use_pet keyword is no longer accepted by Runtime.login
+            with self.assertRaises(TypeError):
+                runtime.login('user@example.com', 'secret', use_pet=True)  # type: ignore[call-arg]
 
     def test_run_subplayback_dispatch_3058_and_29004_friendly_hints(self) -> None:
         from hiro.errors import PlaylistError

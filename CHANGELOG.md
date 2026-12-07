@@ -6,7 +6,17 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Deprecated
+- Deprecated and archived the GrandSlam (GSA) SRP and PET store login stack (`hiro/auth/gsa.py`,
+  `hiro/auth/srp.py`, `hiro/login_flow.py`, and PET-only helpers extracted from `hiro/auth/store.py`,
+  `hiro/backends/port.py`, and `hiro/auth_types.py`) into `hiro/deprecated/` with regression tests
+  under `tests/deprecated/`. Device provisioning service discovery (`GSA_LOOKUP` in `hiro/auth/profile.py`)
+  remains active.
+
 ### Removed
+- Removed GSA + PET login entrypoints from the active CLI, config, runtime, and backend protocol:
+  `--use-pet` / `use_pet`, `--platform` / `platform`, `AuthBackend.account_login`, `StoreClient.login_with_pet`,
+  and `doctor` top-level `sms_verification` (direct Android native password login is now the sole login flow).
 - Removed standalone research subcommands (`hiro identity`, `hiro link`, `hiro spc`, `hiro ckc`);
   underlying `hiro.identity`, `hiro.spc`, and `hiro.ckc` modules remain available for the `run` pipeline and library callers.
 - Removed legacy CLI flags and config keys: `--no-pet` / `no_pet`, `--sms`, `--sms-phone`,

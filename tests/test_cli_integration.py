@@ -40,11 +40,12 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertIn('playback_sources', payload)
         self.assertIn('backends', payload)
         self.assertIn('key_sources', payload)
-        self.assertIn('sms_verification', payload)
+        self.assertNotIn('sms_verification', payload)
         self.assertIn('login', payload)
         self.assertTrue(payload['login']['available'])
         self.assertEqual(payload['login']['session_output'], 'session.json')
-        self.assertIn('gsa-pet', payload['login']['flows'])
+        self.assertEqual(payload['login']['flows'], ['store-password'])
+        self.assertEqual(payload['login']['deprecated_flows'], ['gsa-pet'])
         self.assertIn('device', payload)
         self.assertTrue(payload['device']['available'])
         self.assertEqual(
@@ -65,12 +66,11 @@ class CliIntegrationTests(unittest.TestCase):
     def test_login_session_out_forwarded_by_cli(self) -> None:
         captured = {}
 
-        def fake_login(self, email, password, two_factor=None, verification=None, *,
-                       store_state=None, use_pet=None, session_out=None):
+        def fake_login(self, email, password, two_factor=None, *,
+                       store_state=None, session_out=None):
             captured.update({
                 'email': email,
                 'store_state': store_state,
-                'use_pet': use_pet,
                 'session_out': session_out,
             })
             return {'adsid': '1', 'dsid': '2', 'storefront': '143441', 'session': str(session_out)}
@@ -125,7 +125,7 @@ class CliIntegrationTests(unittest.TestCase):
             custom_session = root / 'out' / 'run-session.json'
             rt = TestRuntime.create(state, http=FakeHttp(handler), clock=lambda: 1700000000.0,
                                     user_agent='ua', store_state=store_state)
-            res = rt.login('u@example.com', 'pw', use_pet=False, session_out=custom_session)
+            res = rt.login('u@example.com', 'pw', session_out=custom_session)
             self.assertEqual(res['session'], str(custom_session))
             self.assertTrue(custom_session.is_file())
             loaded = load_store_session(custom_session)
@@ -183,108 +183,18 @@ class CliIntegrationTests(unittest.TestCase):
             self.assertTrue(json.loads(buf.getvalue())['ok'])
 
 
-    def test_store_pet_login_handles_dict_headers_and_multi_set_cookie_raw_headers(self) -> None:
-        from hiro.net import Response
-        from hiro.auth.store import _header
-
-        self.assertEqual(_header({'X-Set-Apple-Store-Front': '143462-1,31'}, 'x-set-apple-store-front'), '143462-1,31')
-
-        class _FakeSap:
-            def sign(self, body: bytes) -> bytes:
-                return b'SIG'
-
-        def fake_http(url, body, headers, method='GET'):
-            if method == 'GET':
-                return Response(200, {'Content-Type': 'application/json'},
-                                json.dumps({'urlBag': {'authenticateAccount': 'https://auth.example/fast'}}).encode(),
-                                url)
-            reply = plistlib.dumps({'status': 0, 'dsPersonId': '555', 'passwordToken': 'pt-555'})
-            raw_hdrs = (
-                ('x-set-apple-store-front', '143462-1,31'),
-                ('Set-Cookie', 'mz_at0-555=aaa; Path=/; Domain=.apple.com'),
-                ('Set-Cookie', 'mz_at_ssl-555=bbb; Path=/; Domain=.apple.com'),
-                ('Set-Cookie', 'X-Dsid=555; Path=/; Domain=.apple.com'),
-            )
-            return Response(200, dict(raw_hdrs), reply, url, raw_headers=raw_hdrs)
-
-        client = StoreClient(fake_http, guid='AABBCCDDEEFF', machine_id_header='m', otp_header=lambda: 'o', sap=_FakeSap())
-        sess = client.login_with_pet('u@example.com', '555', 'pet-tok')
-        self.assertEqual(sess.storefront, '143462-1,31')
-        cookie_names = sorted(c.name for c in sess.cookies.cookies)
-        self.assertEqual(cookie_names, ['X-Dsid', 'mz_at0-555', 'mz_at_ssl-555'])
-
-    def test_login_platform_flag_forwarded_by_cli(self) -> None:
-        captured = {}
-
-        def fake_login(self, email, password, two_factor=None, verification=None, *,
-                       store_state=None, use_pet=None, session_out=None, platform=None):
-            captured['platform'] = platform
-            return {'adsid': '1', 'dsid': '2', 'storefront': '143462-1,31', 'session': 's.json'}
-
-        with tempfile.TemporaryDirectory() as tmp:
-            pw = Path(tmp) / 'pw.txt'
-            pw.write_text('secret', encoding='utf-8')
-            for plat in ('android', 'macos'):
-                captured.clear()
-                buf = io.StringIO()
-                with mock.patch.object(Runtime, 'login', fake_login), contextlib.redirect_stdout(buf):
-                    rc = cli.main([
-                        'login', '--email', 'u@example.com', '--password-file', str(pw),
-                        '--state', str(Path(tmp) / 'st'), '--platform', plat,
-                    ])
-                self.assertEqual(rc, 0)
-                self.assertEqual(captured['platform'], plat)
-
-    def test_port_store_login_auto_platform_selects_by_device_profile(self) -> None:
-        from types import SimpleNamespace
-        from hiro.auth.store import Cookie, CookieJar, DEFAULT_AGENT, StoreSession
-        from hiro.auth_types import AccountSession
-        from hiro.backends.port import PortBackend
-        from hiro.errors import ConfigError
-
-        seen = []
-
-        class FakeStoreClient:
-            def __init__(self, platform):
-                self.platform = platform
-                self.sap = None
-
-            def login_with_pet(self, email, dsid, pet, extra_headers=None, *, guid=None, platform=None):
-                seen.append((self.platform, self.sap, guid, platform, extra_headers is not None))
-                jar = CookieJar()
-                jar.cookies.append(Cookie('amp', 'a', '.itunes.apple.com', '/', None))
-                return StoreSession(
-                    guid=guid or 'g', user_agent=DEFAULT_AGENT, machine_id='m',
-                    storefront='143462-1,31', cookies=jar,
-                    account={'dsPersonId': dsid, 'passwordToken': 'pt'},
-                )
-
-        account = AccountSession(
-            email='u@example.com', adsid='a1',
-            store_credentials={'dsid': '777', 'pet': 'pet1', 'guid': 'SHORT12'},
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            st = Path(tmp)
-            backend = PortBackend(
-                sap_opener=lambda _c, plat: f'sap-{plat}',
-                client_factory=lambda _p, _s, platform='android': FakeStoreClient(platform),
-            )
-            backend._device = lambda _d: SimpleNamespace()  # type: ignore[method-assign]
-            backend._identity_headers = lambda _p: (lambda: {}, lambda: {'X-Test': '1'})  # type: ignore[method-assign]
-
-            # store profile -> auto selects android with full 111B guid and no macOS pet_headers
-            backend._store_profile = lambda _d: SimpleNamespace(platform_name='store', guid='LONG-GUID-111', store_id='SHORT12')  # type: ignore[method-assign]
-            backend.store_login(state_dir=st, out=st / 's1.json', account=account, email='u@example.com', mode='pet')
-            self.assertEqual(seen[-1], ('android', 'sap-android', 'LONG-GUID-111', 'android', False))
-
-            # mac profile -> auto selects macos with pet_headers
-            backend._store_profile = lambda _d: SimpleNamespace(platform_name='mac', guid='MAC12', store_id='MAC12')  # type: ignore[method-assign]
-            backend.store_login(state_dir=st, out=st / 's2.json', account=account, email='u@example.com', mode='pet')
-            self.assertEqual(seen[-1], ('macos', 'sap-macos', 'SHORT12', None, True))
-
-            # invalid platform raises ConfigError
-            with self.assertRaises(ConfigError):
-                backend.store_login(state_dir=st, out=st / 's3.json', account=account, email='u@example.com', mode='pet', platform='ios')
+    def test_login_and_run_reject_removed_pet_and_platform_flags(self) -> None:
+        parser = cli.build_parser()
+        for argv in (
+            ['login', '--email', 'u@example.com', '--use-pet'],
+            ['login', '--email', 'u@example.com', '--platform', 'macos'],
+            ['run', 'https://music.example/song/1', '--use-pet'],
+            ['run', 'https://music.example/song/1', '--platform', 'macos'],
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    parser.parse_args(argv)
+                self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == '__main__':

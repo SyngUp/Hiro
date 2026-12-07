@@ -254,12 +254,12 @@ class PipelineAndRuntimeProgressTests(unittest.TestCase):
             rt_test.tearDown()
 
     def test_runtime_login_and_provision_emit_stage_logs_without_secrets(self) -> None:
-        rt_test = _rt_tests.RuntimeTests('test_login_use_pet_false_skips_gsa_and_uses_password_path')
+        rt_test = _rt_tests.RuntimeTests('test_login_always_uses_direct_even_with_main_device')
         rt_test.setUp()
         try:
             buf = io.StringIO()
             setup_logging(verbose=False, quiet=False, stream=buf)
-            rt_test.test_login_use_pet_false_skips_gsa_and_uses_password_path()
+            rt_test.test_login_always_uses_direct_even_with_main_device()
             text = buf.getvalue()
             self.assertIn("login: starting direct sign-in", text)
             self.assertIn("login: signing in to store", text)

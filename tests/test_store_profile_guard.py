@@ -103,10 +103,8 @@ class StoreProfileGuardTests(unittest.TestCase):
             )
             http = _DummyHttp()
             runtime = Runtime.create(state_dir, http=http, clock=lambda: 1700000000.0)
-            with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                with self.assertRaises(ConfigError) as ctx:
-                    runtime.login('user@example.com', 'secret')
-            gsa_cls.assert_not_called()
+            with self.assertRaises(ConfigError) as ctx:
+                runtime.login('user@example.com', 'secret')
             self.assertEqual(http.calls, [])
             message = str(ctx.exception)
             self.assertIn('store', message)
@@ -129,10 +127,8 @@ class StoreProfileGuardTests(unittest.TestCase):
             runtime = Runtime.create(
                 main_dir, http=http, clock=lambda: 1700000000.0, store_state=store_dir
             )
-            with mock.patch('hiro.backends.port.GrandSlamClient') as gsa_cls:
-                with self.assertRaises(StoreError) as ctx:
-                    runtime.login('user@example.com', 'secret')
-            gsa_cls.assert_not_called()
+            with self.assertRaises(StoreError) as ctx:
+                runtime.login('user@example.com', 'secret')
             self.assertEqual(http.calls, [])
             message = str(ctx.exception)
             self.assertIn('Store 登录需要 store 档案', message)

@@ -8,7 +8,7 @@ from pathlib import Path
 from hiro.auth.adi_core import aes_block_decrypt, aes_block_encrypt
 from hiro.auth.adi_state import StateBody
 from hiro.auth.profile import DeviceProfile
-from hiro.auth.srp import GENERATOR, GROUP_PRIME, encode_number, password_key, sha256
+from hiro.deprecated.srp import GENERATOR, GROUP_PRIME, encode_number, password_key, sha256
 from hiro.auth.backend import _mix_columns, _shift_rows, _sub_bytes, add_round_key
 from hiro.auth.state_file import STATE_BODY_OUTPUT_MASK, StateParameters, compute_state_file_tag, derive_state_file_body_key, derive_state_file_tag_key, state_parameters
 from hiro.auth.state_import import STATE_NAME, load_state_directory, profile_from

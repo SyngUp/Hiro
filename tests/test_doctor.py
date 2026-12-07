@@ -37,18 +37,18 @@ def _sample_profile(profile_id: int) -> DeviceProfile:
 
 
 class DoctorTruthTests(unittest.TestCase):
-    def test_sms_verification_matches_login_two_factor(self) -> None:
+    def test_login_capabilities_reflect_direct_only_and_deprecated_gsa_pet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = cli.main(['doctor', '--state', tmp])
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
-        self.assertIn('sms', payload['login']['two_factor'])
-        self.assertEqual(
-            payload['sms_verification'],
-            {'available': True, 'missing': [], 'online_verified': False},
-        )
+        self.assertEqual(payload['login']['flows'], ['store-password'])
+        self.assertEqual(payload['login']['deprecated_flows'], ['gsa-pet'])
+        self.assertEqual(payload['login']['two_factor'], ['trusted-device'])
+        self.assertEqual(payload['login']['platforms'], ['android'])
+        self.assertNotIn('sms_verification', payload)
 
     def test_playback_sources_canonical_without_legacy_alias(self) -> None:
         from hiro.errors import ConfigError
