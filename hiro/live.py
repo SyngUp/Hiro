@@ -615,11 +615,12 @@ def fetch_fps_certificate(http, headers: dict | None = None) -> bytes:
 
 
 def request_ckc(store_client, session, key_uri: str, adam_id: str, cert_der: bytes, guid: str,
-                *, ckc: bytes | str | None = None) -> KeyMaterial:
+                *, ckc: bytes | str | None = None,
+                tllv_options: spc_mod.SpcTllvOptions | None = None) -> KeyMaterial:
     """Acquire and unwrap the FairPlay content key for ``key_uri`` and ``adam_id``."""
     # External CKC bypass: when ckc is already supplied (e.g. from subPlaybackDispatch),
     # skip the /fps round trip and unwrap directly with the derived SPC materials.
-    artifact = spc_mod.build_spc(cert_der, key_uri, int(adam_id))
+    artifact = spc_mod.build_spc(cert_der, key_uri, int(adam_id), tllv_options=tllv_options)
     materials = artifact.materials
     if ckc is not None:
         blob = base64.b64decode(ckc) if isinstance(ckc, str) else bytes(ckc)
