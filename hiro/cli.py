@@ -146,13 +146,14 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
             if out_dir:
                 parts.append(f"dir={out_dir}")
             lines = [f"radio: {' | '.join(parts)}"]
-            failed_items = summary.get("failed") if isinstance(summary.get("failed"), list) else []
-            for item in failed_items[:5]:
+            raw_radio_failed = summary.get("failed")
+            radio_failed: list[Any] = raw_radio_failed if isinstance(raw_radio_failed, list) else []
+            for item in radio_failed[:5]:
                 ident = item.get("title") or item.get("adam_id") or "unknown"
                 err = redact_text(str(item.get("error") or item.get("error_type") or "failed"))
                 lines.append(f"  failed: {ident}: {err}")
-            if len(failed_items) > 5:
-                lines.append(f"  ... and {len(failed_items) - 5} more failed")
+            if len(radio_failed) > 5:
+                lines.append(f"  ... and {len(radio_failed) - 5} more failed")
             return "\n".join(lines)
         parts = []
         output = summary.get("output")
@@ -437,34 +438,15 @@ def _run_inspect(
     if not url_list:
         raise ConfigError('provide at least one URL or --batch-file <path>')
 
-    ctx = runtime._prepare_run_context(
-        store_state=store_state,
-        source=kwargs.get('source', 'subplayback'),
-        session_path=kwargs.get('session_path'),
-        cert_path=kwargs.get('cert_path'),
-        relogin=bool(kwargs.get('relogin', False)),
-        email=kwargs.get('email'),
-        password_file=kwargs.get('password_file'),
-        password_provider=kwargs.get('password_provider'),
-        two_factor=kwargs.get('two_factor'),
-        skip_precheck=bool(kwargs.get('skip_precheck', False)),
-    )
-    runtime._run_subscription_precheck(ctx)
-
-    failed: list[dict] = []
-    collections: list[dict] = []
-    queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
-    is_collection_or_batch = batch_mode
-
     if not batch_mode:
-        link = parse_link(url_list[0])
-        if link.kind == 'station':
+        first_link = parse_link(url_list[0])
+        if first_link.kind == 'station':
             radio_summary = runtime.run_radio(
-                link.url,
+                first_link.url,
                 quality=quality,
                 out=args.out,
                 duration=kwargs.get('duration'),
-                storefront=link.storefront,
+                storefront=first_link.storefront,
                 store_state=store_state,
                 session_path=kwargs.get('session_path'),
                 cert_path=kwargs.get('cert_path'),
@@ -481,6 +463,28 @@ def _run_inspect(
             )
             print_json(radio_summary)
             return 0
+
+    failed: list[dict] = []
+    collections: list[dict] = []
+    queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
+    station_links: list[StoreLink] = []
+    is_collection_or_batch = batch_mode
+
+    if not batch_mode:
+        ctx = runtime._prepare_run_context(
+            store_state=store_state,
+            source=kwargs.get('source', 'subplayback'),
+            session_path=kwargs.get('session_path'),
+            cert_path=kwargs.get('cert_path'),
+            relogin=bool(kwargs.get('relogin', False)),
+            email=kwargs.get('email'),
+            password_file=kwargs.get('password_file'),
+            password_provider=kwargs.get('password_provider'),
+            two_factor=kwargs.get('two_factor'),
+            skip_precheck=bool(kwargs.get('skip_precheck', False)),
+        )
+        runtime._run_subscription_precheck(ctx)
+        link = first_link
         if link.kind == 'artist':
             raise LinkError(
                 'artist links are not directly downloadable; provide an album, playlist, or song link',
@@ -508,6 +512,7 @@ def _run_inspect(
             single_meta = runtime._resolve_song_meta(ctx, link, adam_id)
             queue.append((link, adam_id, single_meta, link.kind))
     else:
+        parsed_batch_links: list[StoreLink] = []
         for raw_url in url_list:
             try:
                 link = parse_link(raw_url)
@@ -521,6 +526,29 @@ def _run_inspect(
                     'error': str(exc),
                 })
                 continue
+            parsed_batch_links.append(link)
+
+        ctx = runtime._prepare_run_context(
+            store_state=store_state,
+            source=kwargs.get('source', 'subplayback'),
+            session_path=kwargs.get('session_path'),
+            cert_path=kwargs.get('cert_path'),
+            relogin=bool(kwargs.get('relogin', False)),
+            email=kwargs.get('email'),
+            password_file=kwargs.get('password_file'),
+            password_provider=kwargs.get('password_provider'),
+            two_factor=kwargs.get('two_factor'),
+            skip_precheck=bool(kwargs.get('skip_precheck', False)),
+        )
+        all_batch_stations = (
+            bool(parsed_batch_links)
+            and all(lk.kind == 'station' for lk in parsed_batch_links)
+            and not failed
+        )
+        if not all_batch_stations:
+            runtime._run_subscription_precheck(ctx)
+
+        for link in parsed_batch_links:
             if link.kind == 'artist':
                 err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
                 _log.error('batch input unsupported ({}): {}', link.resource_id, err_msg)
@@ -531,6 +559,9 @@ def _run_inspect(
                     'error_type': 'LinkError',
                     'error': err_msg,
                 })
+                continue
+            if link.kind == 'station':
+                station_links.append(link)
                 continue
             if _is_collection_link(link):
                 try:
@@ -735,6 +766,43 @@ def _run_inspect(
                 'error': str(exc),
             })
 
+    for station_link in station_links:
+        try:
+            radio_entry = runtime.run_radio(
+                station_link.url,
+                quality=quality,
+                out=str(out_dir) if out_dir is not None else args.out,
+                duration=kwargs.get('duration'),
+                storefront=station_link.storefront,
+                store_state=store_state,
+                session_path=kwargs.get('session_path'),
+                cert_path=kwargs.get('cert_path'),
+                relogin=bool(kwargs.get('relogin', False)),
+                email=kwargs.get('email'),
+                password_file=kwargs.get('password_file'),
+                password_provider=kwargs.get('password_provider'),
+                two_factor=kwargs.get('two_factor'),
+                skip_precheck=bool(kwargs.get('skip_precheck', False)),
+                video_quality=str(kwargs.get('video_quality', 'best')),
+                track_limit=int(kwargs.get('track_limit', DEFAULT_RADIO_TRACK_LIMIT)),
+                list_variants=bool(list_variants),
+                dry_run=not list_variants,
+            )
+            raw_ctrl = radio_entry.get('control_requests')
+            if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
+                ctx['control_requests'].extend(raw_ctrl)
+            ctx['stats']['media_request_count'] += int(radio_entry.get('media_request_count') or 0)
+            entries.append(radio_entry)
+        except Exception as exc:
+            _log.error('station inspect failed ({}): {}', station_link.resource_id, exc)
+            failed.append({
+                'url': station_link.url,
+                'adam_id': station_link.resource_id,
+                'title': '',
+                'error_type': type(exc).__name__,
+                'error': str(exc),
+            })
+
     if list_variants:
         summary = {
             'mode': 'list-variants',
@@ -742,7 +810,7 @@ def _run_inspect(
             'inputs': url_list,
             'collections': collections,
             'requested_quality': quality,
-            'total': len(queue) + len([f for f in failed if 'index' not in f]),
+            'total': len(entries) + len(failed),
             'failed_count': len(failed),
             'tracks': entries,
             'failed': failed,
@@ -836,6 +904,8 @@ def _run(args) -> int:
         kwargs['video_quality'] = args.video_quality
     if getattr(args, 'duration', None) is not None:
         kwargs['duration'] = validate_radio_duration(args.duration)
+    if getattr(args, 'limit', None) is not None:
+        kwargs['track_limit'] = validate_radio_track_limit(args.limit)
     if getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False):
         return _run_inspect(
             args,
@@ -1170,6 +1240,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         help="Manage a subscription playback lease (start -> auto-renew -> local stop) during subplayback runs.",
     )
     run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
+    run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",
@@ -1197,7 +1268,20 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
     radio.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     radio.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding station artwork.")
-    radio.add_argument("--no-lyrics", dest="fetch_lyrics", action="store_false", default=True, help="Skip fetching lyrics for tracks-based station downloads.")
+    radio_lyrics_group = radio.add_mutually_exclusive_group()
+    radio_lyrics_group.add_argument(
+        "--lyrics",
+        dest="fetch_lyrics",
+        action="store_true",
+        help="Fetch and embed TTML lyrics for tracks-based station downloads (default).",
+    )
+    radio_lyrics_group.add_argument(
+        "--no-lyrics",
+        dest="fetch_lyrics",
+        action="store_false",
+        help="Skip fetching lyrics for tracks-based station downloads.",
+    )
+    radio.set_defaults(fetch_lyrics=True)
     radio.add_argument("--no-faststart", action="store_true", help="Disable M4A/MP4 faststart remuxing (moov before mdat).")
     radio.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
     radio.add_argument("--store-state", default=None, help="Store profile directory (defaults to --state).")

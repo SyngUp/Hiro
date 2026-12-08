@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import struct
 import tempfile
@@ -10,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hiro import cli, m3u8, radio, spc as spc_mod, urls
+from hiro import cli, config as config_mod, m3u8, radio, spc as spc_mod, urls
 from hiro.crypto import cbc_encrypt
 from hiro.errors import ConfigError, FpsError, LinkError
 from hiro.media import find_path, iter_boxes, parse_tenc_entries
@@ -1127,6 +1129,336 @@ class RadioProtocolTests(unittest.TestCase):
             )
         )
         self.assertFalse(radio.is_geoblocked_radio_url("https://itsliveradio.apple.com/bb/aod/nogeo/index.m3u8"))
+
+    def test_cli_run_free_station_dry_run_and_list_variants_skip_precheck(self) -> None:
+        master_m3u8 = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=281600,CODECS=\"mp4a.40.2\"\nindex_1.m3u8\n"
+        live_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXTINF:16.0,\nseg1.m4s\n#EXTINF:16.0,\nseg2.m4s\n"
+
+        def free_http(url, body, headers, method="GET"):
+            if "/v1/catalog/jp/stations/ra.978194965" in url:
+                doc = {"data": [{
+                    "id": "ra.978194965",
+                    "type": "stations",
+                    "attributes": {
+                        "name": "Apple Music 1",
+                        "isLive": True,
+                        "kind": "streaming",
+                        "requiresSubscription": False,
+                        "playParams": {"format": "stream", "hasDrm": True, "id": "ra.978194965"},
+                    },
+                }]}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if "/v1/play/assets?" in url:
+                doc = {"results": {"assets": [{
+                    "url": "https://cdn.example/master.m3u8",
+                    "keyServerUrl": radio.RADIO_FPS_URL,
+                    "fairPlayKeyCertificateUrl": "https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+                }]}}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if url.endswith("master.m3u8"):
+                return _resp(200, {}, master_m3u8.encode("utf-8"))
+            return _resp(200, {}, live_pl.encode("utf-8"))
+
+        class FakeSession:
+            storefront = "143462-1,31"
+            user_agent = "Music/6.0 Android/14"
+
+        def make_fake_ctx(*_args, **_kwargs):
+            return {
+                "traced_http": free_http,
+                "client": object(),
+                "session": FakeSession(),
+                "api_token": "dev_tok",
+                "media_user_token": "mut_tok",
+                "control_requests": 0,
+                "stats": {"media_request_count": 0},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            for flag, expected_mode in (("--dry-run", "dry-run"), ("--list-variants", "list-variants")):
+                out_buf = io.StringIO()
+                with patch.object(Runtime, "create", return_value=rt), \
+                     patch.object(rt, "_prepare_run_context", side_effect=make_fake_ctx), \
+                     patch.object(rt, "_run_subscription_precheck", side_effect=AssertionError("should not precheck free station")), \
+                     contextlib.redirect_stdout(out_buf), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main([
+                        "run",
+                        "https://music.apple.com/jp/station/apple-music-1/ra.978194965",
+                        flag,
+                        "--state", tmp,
+                    ])
+                self.assertEqual(rc, 0)
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(payload["mode"], expected_mode)
+                self.assertEqual(payload["precheck"]["state"], "not_required")
+                self.assertFalse(payload["is_vod"])
+                self.assertEqual(payload["duration_requested"], radio.DEFAULT_RADIO_DURATION)
+
+    def test_dual_vod_alignment_with_explicit_duration_and_shared_ckc_cache(self) -> None:
+        # Video segments ~5.984s vs audio segments ~6.005s with --duration 12:
+        # naive selection takes 3 video segs (17.95s) and 2 audio segs (12.01s), leaving ~6s silence.
+        v_segs = tuple(
+            radio.RadioMediaSegment(uri=f"https://cdn.example/v/seg{i}.m4s", duration=5.984, key=None, media_sequence=i)
+            for i in range(5)
+        )
+        a_segs = tuple(
+            radio.RadioMediaSegment(uri=f"https://cdn.example/a/seg{i}.m4s", duration=6.005, key=None, media_sequence=i)
+            for i in range(5)
+        )
+        v_pl = radio.RadioMediaPlaylist(segments=v_segs, target_duration=6.0, media_sequence=0, endlist=True, playlist_type="VOD")
+        a_pl = radio.RadioMediaPlaylist(segments=a_segs, target_duration=6.0, media_sequence=0, endlist=True, playlist_type="VOD")
+        v_aligned, a_aligned = radio._align_dual_vod_playlists(v_pl, a_pl, 12.0)
+        self.assertEqual(len(v_aligned.segments), 3)
+        self.assertEqual(len(a_aligned.segments), 3)
+
+        # Reverse skew (audio slightly shorter than video) also aligns both to 3 segments.
+        v_rev, a_rev = radio._align_dual_vod_playlists(a_pl, v_pl, 12.0)
+        self.assertEqual(len(v_rev.segments), 3)
+        self.assertEqual(len(a_rev.segments), 3)
+
+        # End-to-end record_radio_dual_stream with shared skd:// URI verifies alignment + single CKC POST.
+        cert_der, _ = _make_test_cert()
+        kid = bytes.fromhex("44444444444444444444444444444444")
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        iv = bytes.fromhex("101112131415161718191a1b1c1d1e1f")
+        init_bytes = _build_cmaf_init(kid, iv)
+        key_uri = "skd://linear/44444444444444444444444444444444?e=radioEvent"
+        v_m3u8 = "\n".join([
+            "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:6", "#EXT-X-PLAYLIST-TYPE:VOD",
+            f'#EXT-X-KEY:METHOD=SAMPLE-AES,URI="{key_uri}",IV=0x{iv.hex()},KEYFORMAT="com.apple.streamingkeydelivery"',
+            '#EXT-X-MAP:URI="init.mp4"',
+            *(line for i in range(4) for line in ("#EXTINF:5.984,", f"v{i}.m4s")),
+            "#EXT-X-ENDLIST",
+        ])
+        a_m3u8 = "\n".join([
+            "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:6", "#EXT-X-PLAYLIST-TYPE:VOD",
+            f'#EXT-X-KEY:METHOD=SAMPLE-AES,URI="{key_uri}",IV=0x{iv.hex()},KEYFORMAT="com.apple.streamingkeydelivery"',
+            '#EXT-X-MAP:URI="init.mp4"',
+            *(line for i in range(4) for line in ("#EXTINF:6.005,", f"a{i}.m4s")),
+            "#EXT-X-ENDLIST",
+        ])
+        seg_payloads = {
+            f"v{i}.m4s": _build_encrypted_cmaf_segment([f"VID_SEG_{i:02d}_0123456789ABCDEF".encode("ascii")], key, iv, i * 6 * 48000)
+            for i in range(4)
+        }
+        seg_payloads.update({
+            f"a{i}.m4s": _build_encrypted_cmaf_segment([f"AUD_SEG_{i:02d}_0123456789ABCDEF".encode("ascii")], key, iv, i * 6 * 48000)
+            for i in range(4)
+        })
+
+        def dual_http(url, body, headers, method="GET"):
+            if url.endswith("video.m3u8"):
+                return _resp(200, {}, v_m3u8.encode("utf-8"))
+            if url.endswith("audio.m3u8"):
+                return _resp(200, {}, a_m3u8.encode("utf-8"))
+            if url.endswith("init.mp4"):
+                return _resp(200, {}, init_bytes)
+            for name, payload in seg_payloads.items():
+                if url.endswith(name):
+                    return _resp(200, {}, payload)
+            return _resp(404, {}, b"")
+
+        real_build_spc = spc_mod.build_spc
+        mats_holder: dict[str, spc_mod.SpcMaterials] = {}
+
+        def tracked_build_spc(cd, ku, aid, **kw):
+            art = real_build_spc(cd, ku, aid, **kw)
+            mats_holder[ku] = art.materials
+            return art
+
+        ckc_calls = 0
+
+        class CountingClient:
+            def request(self, session, url, body=b"", method="GET", headers=None, *, sign_data=None, sign=True):
+                nonlocal ckc_calls
+                ckc_calls += 1
+                req = json.loads(body.decode("utf-8"))
+                m = mats_holder[req["uri"]]
+                blob = build_ckc_for_test(
+                    r1=m.r1, anti_replay_seed=m.anti_replay_seed, sk=m.sk,
+                    content_key=key, content_iv=iv,
+                )
+                return _resp(200, {}, json.dumps({"status": 0, "license": base64.b64encode(blob).decode("ascii")}).encode("utf-8"))
+
+        def fake_mux(v_path, a_path, out_path, **_kw):
+            Path(out_path).write_bytes(Path(v_path).read_bytes() + Path(a_path).read_bytes())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_mp4 = Path(tmp) / "aligned.mp4"
+            with patch.object(spc_mod, "build_spc", side_effect=tracked_build_spc), \
+                 patch.object(radio, "mux_av_tracks", side_effect=fake_mux):
+                rec = radio.record_radio_dual_stream(
+                    dual_http, CountingClient(), object(),
+                    "https://cdn.example/v/video.m3u8",
+                    "https://cdn.example/a/audio.m3u8",
+                    cert_der, out_mp4,
+                    duration=12.0, faststart=False, concurrency=2,
+                )
+            self.assertEqual(rec["video_segments"], 3)
+            self.assertEqual(rec["audio_segments"], 3)
+            self.assertEqual(rec["duration_requested"], 12.0)
+            self.assertEqual(ckc_calls, 1)
+
+    def test_dry_run_is_live_vod_playlist_reports_null_duration_and_segments(self) -> None:
+        dual_master = "\n".join([
+            "#EXTM3U",
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-256",NAME="Audio",DEFAULT=YES,URI="audio/vod_index.m3u8"',
+            '#EXT-X-STREAM-INF:BANDWIDTH=8500000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="aud-256"',
+            "video/vod_index.m3u8",
+        ])
+        vod_pl = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-TARGETDURATION:6",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            '#EXT-X-MAP:URI="init.mp4"',
+            "#EXTINF:6.0,", "seg0.m4s",
+            "#EXTINF:6.0,", "seg1.m4s",
+            "#EXTINF:6.0,", "seg2.m4s",
+            "#EXT-X-ENDLIST",
+        ])
+
+        def vod_live_http(url, body, headers, method="GET"):
+            if "/v1/catalog/jp/stations/ra.6828534512" in url:
+                doc = {"data": [{
+                    "id": "ra.6828534512",
+                    "type": "stations",
+                    "attributes": {
+                        "name": "Apple Music Live Replay",
+                        "isLive": True,
+                        "kind": "streaming",
+                        "mediaKind": "video",
+                        "playParams": {"format": "stream", "hasDrm": True, "id": "ra.6828534512", "mediaType": 1},
+                    },
+                }]}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if "/v1/play/assets?" in url:
+                doc = {"results": {"assets": [{
+                    "url": "https://events.applemusic.com/vod/master.m3u8",
+                    "keyServerUrl": "https://play.music.apple.com/v1/hls/streaming-key-delivery",
+                    "fairPlayKeyCertificateUrl": "https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+                }]}}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if url.endswith("master.m3u8"):
+                return _resp(200, {}, dual_master.encode("utf-8"))
+            if url.endswith("vod_index.m3u8"):
+                return _resp(200, {}, vod_pl.encode("utf-8"))
+            return _resp(404, {}, b"")
+
+        class FakeSession:
+            storefront = "143462-1,31"
+            user_agent = "Music/6.0 Android/14"
+
+        fake_ctx = {
+            "traced_http": vod_live_http,
+            "client": object(),
+            "session": FakeSession(),
+            "api_token": "dev_tok",
+            "media_user_token": "mut_tok",
+            "precheck": {"status": "ok"},
+            "control_requests": 0,
+            "stats": {"media_request_count": 0},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_run_subscription_precheck", return_value={"status": "ok"}):
+                dry_full = rt.run_radio("https://music.apple.com/jp/station/ra.6828534512", dry_run=True)
+                dry_cap = rt.run_radio("https://music.apple.com/jp/station/ra.6828534512", duration=12.0, dry_run=True)
+            self.assertTrue(dry_full["is_vod"])
+            self.assertIsNone(dry_full["duration_requested"])
+            self.assertEqual(dry_full["playlist_segments"], 3)
+            self.assertEqual(dry_full["playlist_duration_sec"], 18.0)
+
+            self.assertTrue(dry_cap["is_vod"])
+            self.assertEqual(dry_cap["duration_requested"], 12.0)
+
+    def test_cli_run_limit_and_run_batch_accepts_duration_and_stations(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args([
+            "run",
+            "https://music.apple.com/jp/station/ra.978194965",
+            "https://music.apple.com/jp/station/ra.985484943",
+            "--duration", "10",
+            "--limit", "4",
+        ])
+        self.assertEqual(args.duration, 10.0)
+        self.assertEqual(args.limit, 4)
+
+        fake_ctx = {
+            "normalized_source": "subplayback",
+            "precheck": None,
+            "control_requests": [],
+            "stats": {"media_request_count": 0},
+        }
+        seen_calls: list[dict] = []
+
+        def fake_run_radio(url, **kw):
+            seen_calls.append({"url": url, **kw})
+            return {
+                "mode": "radio",
+                "station_type": "live",
+                "station_id": "ra.978194965",
+                "station_name": "Apple Music 1",
+                "output": str(Path(kw["out"]) / "Apple Music 1.m4a"),
+                "bytes": 1000,
+                "variant": "256k",
+                "key_uris": ["skd://k1"],
+                "metadata_applied": True,
+                "artwork_embedded": False,
+                "faststart": True,
+                "control_requests": [{"method": "GET", "host": "amp-api.music.apple.com", "path": "/v1/catalog/jp/stations/ra.978194965", "status": 200}],
+                "media_request_count": 3,
+                "fps_cert": {"source": "cache"},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            out_dir = Path(tmp) / "batch_out"
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_run_subscription_precheck", side_effect=AssertionError("all-station batch skips batch precheck")), \
+                 patch.object(rt, "_ensure_run_certificate", side_effect=AssertionError("all-station batch skips batch cert")), \
+                 patch.object(rt, "_stop_lease", return_value=None), \
+                 patch.object(rt, "run_radio", side_effect=fake_run_radio):
+                summary = rt.run_batch(
+                    [
+                        "https://music.apple.com/jp/station/ra.978194965",
+                        "https://music.apple.com/jp/station/ra.6822043553",
+                    ],
+                    out=str(out_dir),
+                    duration=10.0,
+                    track_limit=4,
+                )
+            self.assertEqual(summary["mode"], "batch")
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(summary["succeeded_count"], 2)
+            self.assertEqual(summary["failed_count"], 0)
+            self.assertEqual(len(seen_calls), 2)
+            self.assertEqual(seen_calls[0]["duration"], 10.0)
+            self.assertEqual(seen_calls[0]["track_limit"], 4)
+
+    def test_cli_radio_lyrics_flag_overrides_config_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "hiro.toml"
+            cfg_path.write_text("[radio]\nlyrics = false\n", encoding="utf-8")
+            cfg = config_mod.load_config(cfg_path)
+            parser = cli.build_parser(config=cfg)
+
+            args_default = parser.parse_args(["radio", "ra.985484943"])
+            self.assertFalse(args_default.fetch_lyrics)
+
+            args_override = parser.parse_args(["radio", "ra.985484943", "--lyrics"])
+            self.assertTrue(args_override.fetch_lyrics)
+
+            args_explicit_no = parser.parse_args(["radio", "ra.985484943", "--no-lyrics"])
+            self.assertFalse(args_explicit_no.fetch_lyrics)
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx_err:
+                    parser.parse_args(["radio", "ra.985484943", "--lyrics", "--no-lyrics"])
+            self.assertEqual(ctx_err.exception.code, 2)
 
 
 if __name__ == "__main__":

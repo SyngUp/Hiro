@@ -1157,6 +1157,81 @@ def rebase_fragment_timestamps(
     return bytes(buf), resolved_base
 
 
+def _select_vod_prefix(
+    segments: tuple[RadioMediaSegment, ...],
+    duration_cap: float,
+) -> list[RadioMediaSegment]:
+    """Select the shortest leading segment prefix whose cumulative duration covers ``duration_cap``."""
+    selected: list[RadioMediaSegment] = []
+    acc = 0.0
+    for seg in segments:
+        selected.append(seg)
+        acc += seg.duration
+        if acc >= duration_cap:
+            break
+    return selected
+
+
+def _align_vod_prefix_to_target(
+    segments: tuple[RadioMediaSegment, ...],
+    *,
+    min_duration: float,
+    target_duration: float,
+) -> list[RadioMediaSegment]:
+    """Select a leading prefix >= ``min_duration`` whose total duration is closest to ``target_duration``."""
+    selected = _select_vod_prefix(segments, min_duration)
+    if not selected:
+        return selected
+    acc = sum(seg.duration for seg in selected)
+    best_len = len(selected)
+    best_diff = abs(acc - target_duration)
+    for idx in range(len(selected), len(segments)):
+        acc += segments[idx].duration
+        diff = abs(acc - target_duration)
+        if diff < best_diff:
+            best_diff = diff
+            best_len = idx + 1
+        elif acc >= target_duration:
+            break
+    return list(segments[:best_len])
+
+
+def _align_dual_vod_playlists(
+    video_pl: RadioMediaPlaylist,
+    audio_pl: RadioMediaPlaylist,
+    duration_cap: float,
+) -> tuple[RadioMediaPlaylist, RadioMediaPlaylist]:
+    """Pre-slice dual-track VOD playlists to closely aligned durations when ``duration_cap`` is set."""
+    v_init = _select_vod_prefix(video_pl.segments, duration_cap)
+    a_init = _select_vod_prefix(audio_pl.segments, duration_cap)
+    target = max(
+        sum(seg.duration for seg in v_init),
+        sum(seg.duration for seg in a_init),
+    )
+    v_aligned = _align_vod_prefix_to_target(
+        video_pl.segments, min_duration=duration_cap, target_duration=target
+    )
+    a_aligned = _align_vod_prefix_to_target(
+        audio_pl.segments, min_duration=duration_cap, target_duration=target
+    )
+    return (
+        RadioMediaPlaylist(
+            segments=tuple(v_aligned),
+            target_duration=video_pl.target_duration,
+            media_sequence=video_pl.media_sequence,
+            endlist=True,
+            playlist_type=video_pl.playlist_type,
+        ),
+        RadioMediaPlaylist(
+            segments=tuple(a_aligned),
+            target_duration=audio_pl.target_duration,
+            media_sequence=audio_pl.media_sequence,
+            endlist=True,
+            playlist_type=audio_pl.playlist_type,
+        ),
+    )
+
+
 def record_radio_stream(
     http,
     store_client,
@@ -1183,6 +1258,7 @@ def record_radio_stream(
     initial_playlist: RadioMediaPlaylist | None = None,
     shared_key_cache: dict[str, KeyMaterial] | None = None,
     track_label: str = "",
+    pre_sliced: bool = False,
 ) -> dict[str, Any]:
     """Download a VOD radio episode in full or record a live-radio CMAF HLS stream to ``out_path``.
 
@@ -1314,16 +1390,10 @@ def record_radio_stream(
 
             if first_playlist.endlist:
                 is_vod = True
-                if duration_cap is None:
+                if duration_cap is None or pre_sliced:
                     selected = list(first_playlist.segments)
                 else:
-                    selected = []
-                    acc = 0.0
-                    for seg in first_playlist.segments:
-                        selected.append(seg)
-                        acc += seg.duration
-                        if acc >= duration_cap:
-                            break
+                    selected = _select_vod_prefix(first_playlist.segments, duration_cap)
                 total_planned = sum(seg.duration for seg in selected)
                 _log.info(
                     "{}: VOD playlist ({} segments, {:.1f}s{}; concurrency={})",
@@ -1530,13 +1600,20 @@ def record_radio_dual_stream(
         }
         shared_keys: dict[str, KeyMaterial] = {}
         if both_vod:
+            duration_cap = validate_radio_duration(duration) if duration is not None else None
+            if duration_cap is not None:
+                v_pl_use, a_pl_use = _align_dual_vod_playlists(video_pl, audio_pl, duration_cap)
+            else:
+                v_pl_use, a_pl_use = video_pl, audio_pl
             video_rec = record_radio_stream(
                 http, store_client, session, video_playlist_url, cert_der, video_tmp,
-                initial_playlist=video_pl, shared_key_cache=shared_keys, track_label="video", **common,
+                initial_playlist=v_pl_use, shared_key_cache=shared_keys, track_label="video",
+                pre_sliced=(duration_cap is not None), **common,
             )
             audio_rec = record_radio_stream(
                 http, store_client, session, audio_playlist_url, cert_der, audio_tmp,
-                initial_playlist=audio_pl, shared_key_cache=shared_keys, track_label="audio", **common,
+                initial_playlist=a_pl_use, shared_key_cache=shared_keys, track_label="audio",
+                pre_sliced=(duration_cap is not None), **common,
             )
         else:
             # Record both live tracks concurrently so their live windows align.
