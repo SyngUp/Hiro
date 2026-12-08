@@ -297,7 +297,7 @@ def _extract_fps_cert_url(asset: dict[str, Any]) -> str:
         if not isinstance(key, str) or not isinstance(value, str):
             continue
         low = key.lower()
-        if "cert" in low and "widevine" not in low and "playready" not in low:
+        if "cert" in low and ("fairplay" in low or "fps" in low or "skd" in low or low in {"certurl", "certificateurl", "keycertificateurl"}):
             if value.strip().startswith("https://"):
                 return value.strip()
     return ""

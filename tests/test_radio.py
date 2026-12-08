@@ -151,7 +151,7 @@ class RadioProtocolTests(unittest.TestCase):
                             "isLive": True,
                             "kind": "streaming",
                             "stationProviderName": "Radio Net",
-                            "supportedDrms": ["fairplay", "widevine"],
+                            "supportedDrms": ["fairplay"],
                             "playParams": {
                                 "format": "stream",
                                 "hasDrm": True,
@@ -275,7 +275,7 @@ class RadioProtocolTests(unittest.TestCase):
             "#EXT-X-MEDIA-SEQUENCE:100",
             '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/KEY1?e=radioEvent",IV=0x11111111111111111111111111111111,KEYFORMAT="com.apple.streamingkeydelivery"',
             '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,AAAA",KEYFORMAT="com.microsoft.playready"',
-            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,BBBB",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="data:text/plain;base64,BBBB",KEYFORMAT="urn:uuid:1077efec-c0b2-4d02-ace3-3c1e52e2fb4b"',
             '#EXT-X-MAP:URI="init_1.mp4"',
             "#EXTINF:16.0,",
             "seg_100.mp4",
