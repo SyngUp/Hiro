@@ -1115,6 +1115,19 @@ class RadioProtocolTests(unittest.TestCase):
                 )
             self.assertIn("MPEG-TS", str(ctx_err.exception))
 
+    def test_geoblocked_nogeo_detection(self) -> None:
+        self.assertTrue(
+            radio.is_geoblocked_radio_url(
+                "https://events.applemusic.com/fps/eu7/vod/ame/20261013/9_396295677/cmaf/nogeo/v1/2000_avc/vod_index.m3u8"
+            )
+        )
+        self.assertFalse(
+            radio.is_geoblocked_radio_url(
+                "https://events.applemusic.com/fps/eu7/vod/ame/20261013/9_396295677/cmaf/vod/v5/8500_avc/vod_index.m3u8"
+            )
+        )
+        self.assertFalse(radio.is_geoblocked_radio_url("https://itsliveradio.apple.com/bb/aod/nogeo/index.m3u8"))
+
 
 if __name__ == "__main__":
     unittest.main()

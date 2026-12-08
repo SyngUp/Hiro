@@ -893,6 +893,16 @@ def _is_master_playlist_text(text: str) -> bool:
     return False
 
 
+def is_geoblocked_radio_url(url: str) -> bool:
+    """Return ``True`` when an Apple event CDN playlist URL points to a ``/nogeo/`` unavailable slate."""
+    if not isinstance(url, str) or not url:
+        return False
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    return host.endswith(".applemusic.com") and "/nogeo/" in path
+
+
 def resolve_radio_playlist(
     http,
     hls_url: str,
@@ -913,6 +923,11 @@ def resolve_radio_playlist(
 
     if not _is_master_playlist_text(text):
         direct = parse_radio_media_playlist(text, hls_url)
+        if is_geoblocked_radio_url(hls_url):
+            _log.warning(
+                "radio: CDN returned a /nogeo/ unavailable placeholder stream for your current IP; "
+                "route traffic through a supported region (e.g. --proxy) to access the actual performance/replay"
+            )
         return ResolvedRadioStream(
             hls_url=hls_url,
             media_url=hls_url,
@@ -931,10 +946,16 @@ def resolve_radio_playlist(
         if chosen_video is None:
             chosen_video = max(video_variants, key=lambda v: (v.height, v.bandwidth))
         audio_rend = master.select_audio_for(chosen_video)
+        media_url = urljoin(hls_url, chosen_video.uri)
         audio_url = urljoin(hls_url, audio_rend.uri) if (audio_rend is not None and audio_rend.uri) else ""
+        if is_geoblocked_radio_url(media_url):
+            _log.warning(
+                "radio: CDN returned a /nogeo/ unavailable placeholder stream for your current IP; "
+                "route traffic through a supported region (e.g. --proxy) to access the actual performance/replay"
+            )
         return ResolvedRadioStream(
             hls_url=hls_url,
-            media_url=urljoin(hls_url, chosen_video.uri),
+            media_url=media_url,
             audio_url=audio_url,
             is_video=True,
             is_dual_track=bool(audio_url),
@@ -1160,6 +1181,8 @@ def record_radio_stream(
     key_server_query_parameters: dict[str, Any] | None = None,
     allowed_key_servers: tuple[str, ...] | None = None,
     initial_playlist: RadioMediaPlaylist | None = None,
+    shared_key_cache: dict[str, KeyMaterial] | None = None,
+    track_label: str = "",
 ) -> dict[str, Any]:
     """Download a VOD radio episode in full or record a live-radio CMAF HLS stream to ``out_path``.
 
@@ -1180,7 +1203,7 @@ def record_radio_stream(
         media_headers["Accept"] = "*/*"
 
     seen_uris: set[str] = set()
-    key_cache: dict[str, KeyMaterial] = {}
+    key_cache: dict[str, KeyMaterial] = shared_key_cache if shared_key_cache is not None else {}
     used_key_uris: list[str] = []
     init_cache: dict[str, tuple[bytes, dict[int, dict[str, Any]]]] = {}
     key_rotations = 0
@@ -1193,6 +1216,7 @@ def record_radio_stream(
     init_written = False
     is_vod = False
     target_duration_req: float | None = duration_cap
+    log_prefix = f"radio[{track_label}]" if track_label else "radio"
 
     def _get_init(map_uri: str, map_range: str, *, sample_seg_uri: str = "") -> tuple[bytes, dict[int, dict[str, Any]]]:
         cache_key = f"{map_uri}|{map_range}"
@@ -1220,6 +1244,8 @@ def record_radio_stream(
             raise FpsError("radio FPS certificate is required for encrypted segments")
         cached = key_cache.get(key_info.uri)
         if cached is not None:
+            if key_info.uri not in used_key_uris:
+                used_key_uris.append(key_info.uri)
             return cached
         material = request_radio_ckc(
             store_client,
@@ -1236,9 +1262,9 @@ def record_radio_stream(
         if key_info.uri not in used_key_uris:
             if used_key_uris:
                 key_rotations += 1
-                _log.info("radio: key rotation #{} acquired new content key", key_rotations)
+                _log.info("{}: key rotation #{} acquired new content key", log_prefix, key_rotations)
             else:
-                _log.info("radio: acquired initial FPS content key via Android native session")
+                _log.info("{}: acquired initial FPS content key via Android native session", log_prefix)
             used_key_uris.append(key_info.uri)
         return material
 
@@ -1300,7 +1326,8 @@ def record_radio_stream(
                             break
                 total_planned = sum(seg.duration for seg in selected)
                 _log.info(
-                    "radio: VOD playlist ({} segments, {:.1f}s{}; concurrency={})",
+                    "{}: VOD playlist ({} segments, {:.1f}s{}; concurrency={})",
+                    log_prefix,
                     len(selected),
                     total_planned,
                     f", capped at {duration_cap:.1f}s" if duration_cap is not None else ", full episode",
@@ -1324,7 +1351,8 @@ def record_radio_stream(
                     )
 
                 total_segs = len(selected)
-                log_step = 1 if total_segs <= 10 else max(1, total_segs // 10)
+                dl_start = time.monotonic()
+                last_log_t = dl_start
                 for idx, (seg, raw_seg) in enumerate(
                     zip(selected, iter_segments_concurrent(selected, _fetch_vod_seg, concurrency=workers)),
                     1,
@@ -1332,16 +1360,22 @@ def record_radio_stream(
                     seen_uris.add(seg.uri)
                     raw_init, tencs = _get_init(seg.map_uri, seg.map_range)
                     _write_segment(handle, seg, raw_seg, raw_init, tencs)
-                    if idx % log_step == 0 or idx == total_segs:
+                    now = time.monotonic()
+                    if idx == 1 or idx == total_segs or (now - last_log_t) >= 2.0:
+                        last_log_t = now
                         pct = int(round(idx * 100.0 / total_segs))
+                        elapsed = max(0.001, now - dl_start)
+                        speed = format_bytes(int(written_bytes / elapsed)) + "/s"
                         _log.info(
-                            "radio: segments {}/{} ({}%, {:.1f}s / {:.1f}s, {}, {} key(s))",
+                            "{}: segments {}/{} ({}%, {:.1f}s / {:.1f}s, {}, {}, {} key(s))",
+                            log_prefix,
                             idx,
                             total_segs,
                             pct,
                             recorded_duration,
                             total_planned,
                             format_bytes(written_bytes),
+                            speed,
                             len(used_key_uris),
                         )
             else:
@@ -1494,14 +1528,15 @@ def record_radio_dual_stream(
             "key_server_query_parameters": key_server_query_parameters,
             "allowed_key_servers": allowed_key_servers,
         }
+        shared_keys: dict[str, KeyMaterial] = {}
         if both_vod:
             video_rec = record_radio_stream(
                 http, store_client, session, video_playlist_url, cert_der, video_tmp,
-                initial_playlist=video_pl, **common,
+                initial_playlist=video_pl, shared_key_cache=shared_keys, track_label="video", **common,
             )
             audio_rec = record_radio_stream(
                 http, store_client, session, audio_playlist_url, cert_der, audio_tmp,
-                initial_playlist=audio_pl, **common,
+                initial_playlist=audio_pl, shared_key_cache=shared_keys, track_label="audio", **common,
             )
         else:
             # Record both live tracks concurrently so their live windows align.
@@ -1509,12 +1544,12 @@ def record_radio_dual_stream(
                 vf = pool.submit(
                     record_radio_stream,
                     http, store_client, session, video_playlist_url, cert_der, video_tmp,
-                    initial_playlist=video_pl, **common,
+                    initial_playlist=video_pl, track_label="video", **common,
                 )
                 af = pool.submit(
                     record_radio_stream,
                     http, store_client, session, audio_playlist_url, cert_der, audio_tmp,
-                    initial_playlist=audio_pl, **common,
+                    initial_playlist=audio_pl, track_label="audio", **common,
                 )
                 video_rec = vf.result()
                 audio_rec = af.result()
