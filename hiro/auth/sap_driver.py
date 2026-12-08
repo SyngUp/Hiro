@@ -28,6 +28,7 @@ def _decode(body: bytes):
 SAP_CONTENT_TYPES = {
     'android': 'application/x-apple-plist',
     'macos': 'application/x-plist',
+    'windows': 'application/x-plist',
 }
 
 

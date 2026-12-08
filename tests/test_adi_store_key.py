@@ -67,13 +67,28 @@ class StoreDeviceKeyPathTests(unittest.TestCase):
         )
         self.assertEqual(mac_profile.device_key(), decode_mac_device_key(mac_sec))
 
+        from hiro.auth.adi_windows import decode_windows_device_key
+        win_sec = bytes((i * 19 + 5) & 0xFF for i in range(208))
+        win_profile = DeviceProfile(
+            android_id='0' * 16,
+            guid='x',
+            state=StateBody(
+                profile=PROFILE_STORE - 1,
+                profile_data=bytes(60),
+                secondary=win_sec,
+                encrypted_seed=bytes(32),
+                extra_data=bytes(8),
+            ),
+        )
+        self.assertEqual(win_profile.device_key(), decode_windows_device_key(win_sec))
+
         unsupported_profile = DeviceProfile(
             android_id='0' * 16,
             guid='x',
             state=StateBody(
                 profile=PROFILE_STORE - 1,
                 profile_data=bytes(60),
-                secondary=bytes(208),
+                secondary=bytes(224),
                 encrypted_seed=bytes(32),
                 extra_data=bytes(8),
             ),

@@ -12,15 +12,20 @@ from .adi_arithmetic import generate_store_otp
 from .adi_core import generate_android_otp, otp_header as encode_otp_header, time_counter
 from .adi_device import decode_android_device_key
 from .adi_mac import decode_mac_device_key, generate_mac_otp
-from .adi_state import PROFILE_STORE, StateBody
+from .adi_state import PROFILE_GRANDSLAM, PROFILE_STORE, StateBody
 from .adi_store import decode_store_device_key, decode_store_secondary
+from .adi_windows import decode_windows_device_key, generate_windows_otp, windows_machine_guid
 from ..identity import (
     DeviceIdentity,
     STORE_GUID_LEN,
     device_id_from_android_id,
     store_guid_from_android_id,
 )
-from .provisioning_session import StoreProvisioningSession
+from .provisioning_session import (
+    GrandSlamProvisioningSession,
+    PLATFORM_WINDOWS,
+    StoreProvisioningSession,
+)
 from .provisioning_messages import BodyEntropy
 
 GSA_LOOKUP = 'https://gsa.apple.com/grandslam/GsService2/lookup'
@@ -112,6 +117,8 @@ class DeviceProfile:
             return decode_android_device_key(self.state.secondary)
         if len(self.state.secondary) == 400:
             return decode_mac_device_key(self.state.secondary)
+        if len(self.state.secondary) == 208:
+            return decode_windows_device_key(self.state.secondary)
         raise ValueError(
             'device key decoding is not implemented for a %d-byte GSA profile'
             % len(self.state.secondary)
@@ -132,10 +139,38 @@ class DeviceProfile:
         if len(self.state.secondary) == 400:
             payload = generate_mac_otp(self.state.seed(), time_counter(int(now)), self.device_key())
             return encode_otp_header(payload, grandslam=True, platform=1)
+        if len(self.state.secondary) == 208:
+            payload = generate_windows_otp(self.state.seed(), time_counter(int(now)), self.device_key())
+            return encode_otp_header(payload, grandslam=True, platform=2)
         payload = generate_android_otp(self.state.seed(), time_counter(int(now)), self.device_key())
         grandslam = self.state.profile != PROFILE_STORE
         platform = 4 if len(self.state.secondary) == 384 else 1
         return encode_otp_header(payload, grandslam=grandslam, platform=platform)
+
+    def anisette_headers(self, seconds: float | None = None) -> dict[str, str]:
+        """Build the GrandSlam anisette header bundle (X-Apple-I-MD*) for this profile."""
+        import time
+        if self.state.profile != PROFILE_GRANDSLAM:
+            raise ValueError('anisette_headers requires a GrandSlam ADI profile')
+        now = time.time() if seconds is None else seconds
+        user_agent, client_info, app_name = self.client_environment()
+        headers = {
+            'X-Apple-I-MD': self.otp_header(now),
+            'X-Apple-I-MD-M': self.machine_id_header(),
+            'X-Apple-I-Client-Time': _utc(now),
+            'X-Apple-I-TimeZone': 'UTC',
+            'X-Apple-Locale': 'en_US',
+            'X-MMe-Client-Info': client_info,
+            'X-Apple-Client-App-Name': app_name,
+            'User-Agent': user_agent,
+        }
+        if self.routing_info:
+            headers['X-Apple-I-MD-RINFO'] = self.routing_info
+        if self.device_id:
+            headers['X-Mme-Device-Id'] = self.device_id
+        if self.local_user_hash:
+            headers['X-Apple-I-MD-LU'] = self.local_user_hash
+        return headers
 
     def to_dict(self) -> dict:
         """Serialize the device profile and embedded state body to a dictionary."""
@@ -259,6 +294,99 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
         android_id=identity.android_id, guid=identity.guid, state=state, storefront=storefront,
         store_guid=store_guid,
         device_id=device_id,
+    )
+
+
+def provision_windows_device(
+    http,
+    *,
+    device_id: str | None = None,
+    local_user_hash: str | None = None,
+    hardware: bytes | None = None,
+    machine_guid: str | None = None,
+    storefront: str = '143441-1,29',
+    now: float | None = None,
+    start_url: str | None = None,
+    finish_url: str | None = None,
+    entropy: BodyEntropy | None = None,
+    start_headers: dict | None = None,
+) -> DeviceProfile:
+    """Provision a fresh Windows GrandSlam ADI device profile (platform=2, 208-byte secondary)."""
+    import time
+    import uuid
+
+    if now is None:
+        now = time.time()
+    resolved_device_id = (device_id or str(uuid.uuid4())).upper()
+    resolved_lu_hash = (local_user_hash or os.urandom(32).hex()).upper()
+    if hardware is None:
+        hardware = hashlib.sha1(('hiro:win-hardware:v1:' + resolved_device_id).encode('utf-8')).digest()
+    if len(hardware) != 20:
+        raise ValueError('windows hardware hash must be 20 bytes')
+    resolved_guid = machine_guid or windows_machine_guid(hardware)
+    if entropy is None:
+        entropy = BodyEntropy(os.urandom(32), os.urandom(20), os.urandom(20), os.urandom(12))
+    user_agent, client_info, app_name = CLIENT_ENVIRONMENTS['windows']
+    control = {
+        'User-Agent': user_agent,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Mme-Device-Id': resolved_device_id,
+        'X-Apple-I-MD-LU': resolved_lu_hash,
+        'X-MMe-Client-Info': client_info,
+        'X-Apple-Client-App-Name': app_name,
+        'X-Apple-I-Client-Time': _utc(now),
+        'X-Apple-I-TimeZone': 'UTC',
+        'X-Apple-Locale': 'en_US',
+    }
+    if start_headers:
+        control.update(start_headers)
+    if start_url is None or finish_url is None:
+        lookup_response = http(GSA_LOOKUP, b'', control, 'GET')
+        if lookup_response.status != 200:
+            raise ValueError('GS lookup failed (HTTP %d)' % lookup_response.status)
+        urls = _decode(lookup_response.body).get('urls') or {}
+        start_url = start_url or urls.get('midStartProvisioning')
+        finish_url = finish_url or urls.get('midFinishProvisioning')
+    if not start_url or not finish_url:
+        raise ValueError('windows provisioning endpoints are missing')
+    empty = plistlib.dumps({'Header': {}, 'Request': {}}, fmt=plistlib.FMT_XML)
+    start_response = http(start_url, empty, control, 'POST')
+    if start_response.status != 200:
+        raise ValueError('windows start provisioning failed (HTTP %d)' % start_response.status)
+    started = _decode(start_response.body).get('Response') or {}
+    _status_ok(started)
+    spim = _bytes_field(started, 'spim')
+    session = GrandSlamProvisioningSession(
+        spim, os.urandom(64), hardware, entropy, os.urandom(16), int(now),
+        platform=PLATFORM_WINDOWS,
+    )
+    finish_body = plistlib.dumps({
+        'Header': {},
+        'Request': {'cpim': base64.b64encode(session.request()).decode('ascii')},
+    }, fmt=plistlib.FMT_XML)
+    finish_response = http(finish_url, finish_body, control, 'POST')
+    if finish_response.status != 200:
+        raise ValueError('windows finish provisioning failed (HTTP %d)' % finish_response.status)
+    finished = _decode(finish_response.body).get('Response') or {}
+    _status_ok(finished)
+    trust_key = _bytes_field(finished, 'tk')
+    ptm = _bytes_field(finished, 'ptm')
+    if len(trust_key) != 16:
+        raise ValueError('trust key must be 16 bytes')
+    routing_info = str(finished.get('X-Apple-I-MD-RINFO') or '')
+    if not routing_info:
+        raise ValueError('windows finish provisioning missing X-Apple-I-MD-RINFO')
+    state = session.finish(ptm, trust_key)
+    return DeviceProfile(
+        android_id='',
+        guid=resolved_guid,
+        state=state,
+        storefront=storefront,
+        store_guid='',
+        device_id=resolved_device_id,
+        local_user_hash=resolved_lu_hash,
+        routing_info=routing_info,
+        platform_name='windows',
     )
 
 

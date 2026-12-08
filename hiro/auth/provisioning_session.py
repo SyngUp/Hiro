@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import dataclass
 
 from .adi_core import aes_block_encrypt
-from .adi_state import PROFILE_STORE, StateBody
+from .adi_state import PROFILE_GRANDSLAM, PROFILE_STORE, StateBody
 from .parameters import Reader
 from .provisioning import (
     ResponseKeyParameters,
@@ -294,3 +294,102 @@ def _end_packet_parameters(end: EndPacketParametersFull):
         ),
         authentication_key=end.authentication_key,
     )
+
+
+GSA_PACKET_LEN = 276
+PLATFORM_MAC = 1
+PLATFORM_WINDOWS = 2
+PLATFORM_ANDROID = 4
+SUPPORTED_GSA_PLATFORMS = (PLATFORM_MAC, PLATFORM_WINDOWS, PLATFORM_ANDROID)
+_GSA_SECONDARY_SIZES = {
+    PLATFORM_MAC: 400,
+    PLATFORM_WINDOWS: 208,
+    PLATFORM_ANDROID: 384,
+}
+
+
+class GrandSlamProvisioningSession:
+    """Stateful GrandSlam (Mac/Windows/Android) ADI provisioning session (276-byte CPIM)."""
+
+    def __init__(
+        self,
+        challenge: bytes,
+        selector_random: bytes,
+        hardware_hash: bytes,
+        entropy: BodyEntropy,
+        nonce: bytes,
+        seconds: int,
+        *,
+        platform: int = PLATFORM_WINDOWS,
+    ) -> None:
+        if platform not in SUPPORTED_GSA_PLATFORMS:
+            raise ValueError('unsupported GrandSlam provisioning platform: %r' % (platform,))
+        if len(nonce) != 16 or len(hardware_hash) != 20:
+            raise ValueError('nonce must be 16 bytes and the hardware hash 20 bytes')
+        end = parse_end_parameters()
+        if not verify_challenge(challenge, end.authentication_key):
+            raise ValueError('SPIM challenge framing or authentication is invalid')
+        start = parse_start_parameters()
+        source_key, source_iv = parse_selector_source()
+        selected = take_selector_entropy(selector_random)
+        selector_input = make_selector_input(selected, source_key, source_iv, start.selector.input_mask)
+        self.challenge = bytes(challenge)
+        self.platform = int(platform)
+        self.start_body = make_start_body(
+            selector_input, hardware_hash, entropy, -2, seconds, start, self.platform
+        )
+        fields = read_challenge_fields(self.challenge)
+        material = decode_spim_material(fields.encrypted_material, start.spim)
+        response_key = decode_response_key(material, start.response_key)
+        previous = bytes(nonce)
+        cipher = bytearray(160)
+        for offset in range(0, 160, 16):
+            block = bytes(previous[i] ^ self.start_body[offset + i] for i in range(16))
+            previous = aes_block_encrypt(response_key, block)
+            cipher[offset:offset + 16] = previous
+        from .provisioning_messages import decrypt_digest_parameter
+        parameter = decrypt_digest_parameter(fields.encrypted_digest_parameter, start.digest_key)
+        tag = hashlib.sha256(bytes(cipher) + parameter + start.hash_suffix).digest()
+        packet = bytearray(GSA_PACKET_LEN)
+        packet[3] = 5
+        packet[4:20] = nonce
+        packet[23] = 160
+        packet[24:184] = cipher
+        packet[184:216] = tag
+        packet[216:276] = fields.echoed_server_field
+        self.packet = bytes(packet)
+
+    def request(self) -> bytes:
+        """Return the 276-byte CPIM provisioning packet for ``midFinishProvisioning``."""
+        return self.packet
+
+    def finish(self, ptm: bytes, trust_key: bytes) -> StateBody:
+        """Verify the PTM response and return the resulting GrandSlam ``StateBody``."""
+        end = parse_end_parameters()
+        if not verify_end_packet(ptm, end.authentication_key):
+            raise ValueError('PTM packet framing or authentication is invalid')
+        payload = decrypt_authenticated_end_packet(
+            self.challenge[8:248], ptm, trust_key,
+            _end_packet_parameters(end),
+        )
+        platform = int.from_bytes(self.start_body[144:148], 'big')
+        secondary_size = _GSA_SECONDARY_SIZES.get(platform)
+        if secondary_size is None or len(payload) != secondary_size + 48:
+            raise ValueError('unsupported GrandSlam provisioning payload length')
+        if (
+            int.from_bytes(payload[0:4], 'big') != secondary_size
+            or int.from_bytes(payload[secondary_size + 4:secondary_size + 8], 'big') != 32
+        ):
+            raise ValueError('unsupported GrandSlam provisioning payload fields')
+        difference = 0
+        for index in range(32):
+            difference |= self.start_body[40 + index] ^ payload[secondary_size + 8 + index]
+        if difference:
+            raise ValueError('GrandSlam response belongs to a different start session')
+        return StateBody(
+            profile=PROFILE_GRANDSLAM,
+            profile_data=self.start_body[72:132],
+            secondary=payload[4:4 + secondary_size],
+            encrypted_seed=self.start_body[4:36],
+            extra_data=bytes(8),
+        )

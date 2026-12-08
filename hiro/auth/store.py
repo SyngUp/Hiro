@@ -254,11 +254,14 @@ class StoreClient:
         self.bag: dict | None = None
         self.storefront = DEFAULT_STOREFRONT
 
-    def load_bag(self) -> dict:
+    def load_bag(self, extra_headers: dict[str, str] | None = None) -> dict:
         """Fetch and cache the store URL bag dictionary and storefront identifier."""
         if self.bag is not None:
             return self.bag
-        response = self.http(self.bag_url, b'', {'User-Agent': self.user_agent}, 'GET')
+        headers = {'User-Agent': self.user_agent}
+        if extra_headers:
+            headers.update(extra_headers)
+        response = self.http(self.bag_url, b'', headers, 'GET')
         if response.status != 200:
             raise StoreError('bag request failed (HTTP %d)' % response.status)
         bag = decode_store_body(response.body)

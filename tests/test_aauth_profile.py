@@ -50,13 +50,22 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(len(base64.b64decode(header)), 28)
         self.assertEqual(base64.b64decode(header)[:4], bytes([0, 0, 0, 5]))
 
-    def test_windows_grand_slam_profile_is_rejected(self) -> None:
+    def test_windows_grand_slam_profile_decodes_key_and_otp(self) -> None:
         profile = DeviceProfile(android_id='0' * 16, guid='x', state=StateBody(
             profile=PROFILE_STORE - 1, profile_data=bytes(60), secondary=bytes(208),
             encrypted_seed=bytes(32), extra_data=bytes(8),
         ))
+        self.assertEqual(len(profile.device_key()), 16)
+        header = base64.b64decode(profile.otp_header(1700000000))
+        self.assertEqual(len(header), 28)
+        self.assertEqual(header[:4], bytes([0, 0, 0, 5]))
+        self.assertEqual(header[24:28], bytes([0, 0, 0, 2]))
+        unsupported = DeviceProfile(android_id='0' * 16, guid='x', state=StateBody(
+            profile=PROFILE_STORE - 1, profile_data=bytes(60), secondary=bytes(224),
+            encrypted_seed=bytes(32), extra_data=bytes(8),
+        ))
         with self.assertRaises(ValueError):
-            profile.device_key()
+            unsupported.device_key()
     def test_round_trip(self) -> None:
         restored = DeviceProfile.from_dict(self.profile.to_dict())
         self.assertEqual(restored.android_id, self.profile.android_id)
