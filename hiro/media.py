@@ -248,7 +248,7 @@ def decrypt_fragment(moof: bytes, mdat: bytes, *, key: bytes, tenc: dict, iv: by
                 position += 4
             if flags & 0x000004:
                 position += 4
-            if cursor is None:
+            if (flags & 0x000001) or cursor is None:
                 # trun data_offset is relative to the moof; the mdat payload starts
                 # right after the moof box header.
                 cursor = offset - (len(moof) + 8)

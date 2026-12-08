@@ -6,6 +6,8 @@ import contextlib
 import contextvars
 import errno
 import os
+import subprocess
+import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -667,5 +669,141 @@ def download_and_decrypt_classic(
         'chunk_verification': chunk_report,
         'faststart': bool(faststart),
         'metadata_applied': bool(apply_meta),
+    }
+    return target, info
+
+
+def mux_av_tracks(
+    video_path,
+    audio_path,
+    out_path,
+    *,
+    overwrite: bool = False,
+    faststart: bool = True,
+    ffmpeg_bin: str = 'ffmpeg',
+) -> Path:
+    """Remux separate decrypted video and audio MP4 tracks into one container via ffmpeg stream copy."""
+    target = Path(out_path)
+    _check_output_target(target, overwrite=overwrite)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = part_path_for(target)
+    cmd = [
+        ffmpeg_bin,
+        '-y',
+        '-v',
+        'error',
+        '-i',
+        str(Path(video_path)),
+        '-i',
+        str(Path(audio_path)),
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-c',
+        'copy',
+    ]
+    if faststart:
+        cmd.extend(['-movflags', '+faststart'])
+    cmd.extend(['-f', 'mp4', str(part)])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except FileNotFoundError as exc:
+        raise MediaError('ffmpeg is required to mux dual-track HLS media', binary=ffmpeg_bin) from exc
+    if proc.returncode != 0:
+        _cleanup_part(part)
+        raise MediaError(
+            'ffmpeg failed while muxing video and audio tracks',
+            returncode=proc.returncode,
+            stderr=(proc.stderr or '').strip()[:400],
+        )
+    try:
+        _commit_part(part, target, overwrite=overwrite)
+    except BaseException:
+        _cleanup_part(part)
+        raise
+    return target
+
+
+def download_and_decrypt_dual_hls(
+    http,
+    video_media,
+    video_base_url: str,
+    video_key: bytes,
+    audio_media,
+    audio_base_url: str,
+    audio_key: bytes,
+    out_path,
+    *,
+    video_iv: bytes | None = None,
+    audio_iv: bytes | None = None,
+    video_keys_by_uri: dict | None = None,
+    audio_keys_by_uri: dict | None = None,
+    headers: dict | None = None,
+    overwrite: bool = False,
+    faststart: bool = True,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    segment_retries: int = DEFAULT_SEGMENT_RETRIES,
+    segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
+    ffmpeg_bin: str = 'ffmpeg',
+    sleep_fn=time.sleep,
+) -> tuple[Path, dict]:
+    """Download and decrypt separate HLS video and audio tracks with cbcs, then mux into one MP4."""
+    target = Path(out_path)
+    _check_output_target(target, overwrite=overwrite)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='hiro_dual_hls_', dir=str(target.parent)) as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        video_tmp = tmp_root / 'video.mp4'
+        audio_tmp = tmp_root / 'audio.m4a'
+        download_and_decrypt_segments(
+            http,
+            video_media,
+            video_key,
+            video_iv or b'',
+            video_base_url,
+            video_tmp,
+            headers=headers,
+            keys_by_uri=video_keys_by_uri,
+            overwrite=True,
+            faststart=False,
+            concurrency=concurrency,
+            segment_retries=segment_retries,
+            segment_backoff=segment_backoff,
+            sleep_fn=sleep_fn,
+        )
+        download_and_decrypt_segments(
+            http,
+            audio_media,
+            audio_key,
+            audio_iv or b'',
+            audio_base_url,
+            audio_tmp,
+            headers=headers,
+            keys_by_uri=audio_keys_by_uri,
+            overwrite=True,
+            faststart=False,
+            concurrency=concurrency,
+            segment_retries=segment_retries,
+            segment_backoff=segment_backoff,
+            sleep_fn=sleep_fn,
+        )
+        mux_av_tracks(
+            video_tmp,
+            audio_tmp,
+            target,
+            overwrite=overwrite,
+            faststart=faststart,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        video_bytes = video_tmp.stat().st_size
+        audio_bytes = audio_tmp.stat().st_size
+    info = {
+        'video_segments': len(getattr(video_media, 'parts', ()) or getattr(video_media, 'segments', ())),
+        'audio_segments': len(getattr(audio_media, 'parts', ()) or getattr(audio_media, 'segments', ())),
+        'video_bytes': video_bytes,
+        'audio_bytes': audio_bytes,
+        'total_bytes': target.stat().st_size,
+        'faststart': bool(faststart),
     }
     return target, info

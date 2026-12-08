@@ -78,3 +78,80 @@ class MediaTests(unittest.TestCase):
     def test_empty_playlist_rejected(self) -> None:
         with self.assertRaises(PlaylistError):
             parse_media('#EXTM3U')
+
+
+VIDEO_MASTER = '\n'.join([
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-MEDIA:TYPE=AUDIO,LANGUAGE="en",GROUP-ID="audio-stereo-128",NAME="English",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="audio_128.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,LANGUAGE="en",GROUP-ID="audio-stereo-256",NAME="English",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="audio_256.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1500000,AVERAGE-BANDWIDTH=1200000,HDCP-LEVEL=NONE,ALLOWED-CPC="com.apple.streamingkeydelivery:Baseline/AppleBaseline",VIDEO-RANGE=SDR,CODECS="avc1.64001f",RESOLUTION=864x486,AUDIO="audio-stereo-128"',
+    'video_480p.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,AVERAGE-BANDWIDTH=5500000,HDCP-LEVEL=TYPE-0,ALLOWED-CPC="com.apple.streamingkeydelivery:Baseline/AppleBaseline",VIDEO-RANGE=SDR,CODECS="avc1.640028",RESOLUTION=1920x1080,AUDIO="audio-stereo-256"',
+    'video_1080p_avc.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=5200000,AVERAGE-BANDWIDTH=4800000,HDCP-LEVEL=TYPE-0,ALLOWED-CPC="com.apple.streamingkeydelivery:Baseline/AppleBaseline",VIDEO-RANGE=SDR,CODECS="hvc1.2.20000000.L123.B0",RESOLUTION=1920x1080,AUDIO="audio-stereo-256"',
+    'video_1080p_hevc.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=18000000,AVERAGE-BANDWIDTH=16000000,HDCP-LEVEL=TYPE-1,ALLOWED-CPC="com.apple.streamingkeydelivery:Main/AppleMain",VIDEO-RANGE=SDR,CODECS="hvc1.2.20000000.L150.B0",RESOLUTION=3840x2160,AUDIO="audio-stereo-256"',
+    'video_4k.m3u8',
+])
+
+
+class VideoMasterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.master = parse_master(VIDEO_MASTER)
+
+    def test_parses_ext_x_media_audio_renditions(self) -> None:
+        renditions = self.master.audio_renditions()
+        self.assertEqual(len(renditions), 2)
+        self.assertEqual(renditions[1].group_id, 'audio-stereo-256')
+        self.assertEqual(renditions[1].bitrate_hint, 256)
+        self.assertTrue(renditions[1].default)
+
+    def test_select_video_tiers_and_codec_preference(self) -> None:
+        v_best = self.master.select_video('best')
+        self.assertIsNotNone(v_best)
+        assert v_best is not None
+        self.assertEqual(v_best.uri, 'video_4k.m3u8')
+        self.assertEqual((v_best.width, v_best.height), (3840, 2160))
+        self.assertEqual(v_best.hdcp_level, 'TYPE-1')
+        self.assertIn('Main', v_best.allowed_cpc)
+
+        v_1080_hevc = self.master.select_video('1080p', prefer_hevc=True)
+        assert v_1080_hevc is not None
+        self.assertEqual(v_1080_hevc.uri, 'video_1080p_hevc.m3u8')
+
+        v_1080_avc = self.master.select_video('1080p', prefer_hevc=False)
+        assert v_1080_avc is not None
+        self.assertEqual(v_1080_avc.uri, 'video_1080p_avc.m3u8')
+
+        v_480 = self.master.select_video('480p')
+        assert v_480 is not None
+        self.assertEqual(v_480.uri, 'video_480p.m3u8')
+
+        with self.assertRaises(PlaylistError):
+            self.master.select_video('8k')
+
+    def test_select_audio_for_variant_matches_group(self) -> None:
+        v_1080 = self.master.select_video('1080p')
+        assert v_1080 is not None
+        aud = self.master.select_audio_for(v_1080)
+        self.assertIsNotNone(aud)
+        assert aud is not None
+        self.assertEqual(aud.uri, 'audio_256.m3u8')
+
+        v_480 = self.master.select_video('480p')
+        assert v_480 is not None
+        aud480 = self.master.select_audio_for(v_480)
+        assert aud480 is not None
+        self.assertEqual(aud480.uri, 'audio_128.m3u8')
+
+    def test_parse_media_captures_keyformat_versions(self) -> None:
+        text = '\n'.join([
+            '#EXTM3U',
+            '#EXT-X-MAP:URI="init.mp4"',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://example/p1/c2",KEYFORMAT="com.apple.streamingkeydelivery",KEYFORMATVERSIONS="2"',
+            'seg0.m4s',
+        ])
+        media = parse_media(text)
+        assert media.key is not None
+        self.assertEqual(media.key.keyformat_versions, '2')
