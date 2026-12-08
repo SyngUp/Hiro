@@ -48,28 +48,37 @@ def segment_progress_context(total_segments: int | None):
     finally:
         _STREAM_TOTAL_SEGMENTS.reset(token)
 
-def parse_segment(segment: bytes):
-    """Extract ``(moof_bytes, mdat_payload_offset, mdat_bytes)`` from one fMP4 media segment."""
+def parse_segment_fragments(segment: bytes) -> list[tuple[bytes, int, bytes]]:
+    """Extract all sequential ``(moof_bytes, mdat_payload_offset, mdat_bytes)`` pairs from an fMP4 segment."""
     boxes = list(iter_boxes(segment))
-    moof = None
-    mdat_offset = None
-    mdat_size = None
+    fragments: list[tuple[bytes, int, bytes]] = []
+    pending_moof: bytes | None = None
     for box in boxes:
         if box.type == 'moof':
-            moof = segment[box.start:box.end]
-        elif box.type == 'mdat':
+            pending_moof = segment[box.start:box.end]
+        elif box.type == 'mdat' and pending_moof is not None:
             mdat_offset = box.payload_start
             mdat_size = box.end - box.payload_start
-    if moof is None or mdat_offset is None:
+            fragments.append((pending_moof, mdat_offset, segment[mdat_offset:mdat_offset + mdat_size]))
+            pending_moof = None
+    if not fragments:
         raise MediaError('segment needs both moof and mdat')
-    return moof, mdat_offset, segment[mdat_offset:mdat_offset + mdat_size]
+    return fragments
+
+
+def parse_segment(segment: bytes):
+    """Extract ``(moof_bytes, mdat_payload_offset, mdat_bytes)`` from one fMP4 media segment."""
+    return parse_segment_fragments(segment)[-1]
 
 
 def decrypt_segment(segment: bytes, key: bytes, tenc: dict, iv: bytes | None = None) -> bytes:
-    """Decrypt a single fMP4 media segment and return the plaintext segment bytes."""
-    moof, offset, mdat = parse_segment(segment)
-    plain = decrypt_fragment(moof, mdat, key=key, tenc=tenc, iv=iv)
-    return segment[:offset] + plain + segment[offset + len(mdat):]
+    """Decrypt all ``(moof, mdat)`` fragments in one fMP4 media segment and return plaintext bytes."""
+    fragments = parse_segment_fragments(segment)
+    out = bytearray(segment)
+    for moof, offset, mdat in fragments:
+        plain = decrypt_fragment(moof, mdat, key=key, tenc=tenc, iv=iv)
+        out[offset:offset + len(mdat)] = plain
+    return bytes(out)
 
 
 def _require_tenc_entries(init: bytes) -> dict:

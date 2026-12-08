@@ -1,9 +1,12 @@
+import struct
 import unittest
 
 from tests._fixtures_mp4 import build_init, build_segment, decrypt_media
+from hiro.crypto import cbc_encrypt
 from hiro.media_pipeline import (
     decrypt_segment,
     parse_segment,
+    parse_segment_fragments,
 )
 from hiro.errors import MediaError
 from hiro.media import parse_tenc, strip_protection
@@ -511,3 +514,48 @@ class DualTrackHlsPipelineTests(unittest.TestCase):
             a.write_bytes(b'y')
             with self.assertRaises(MediaError):
                 mux_av_tracks(v, a, root_p / 'out.mp4', ffmpeg_bin='nonexistent_ffmpeg_binary_xyz')
+
+
+def _make_box(box_type: bytes, payload: bytes) -> bytes:
+    return struct.pack('>I', 8 + len(payload)) + box_type + payload
+
+
+def _make_moof_mdat(sample_plain: bytes, *, key: bytes, iv: bytes) -> tuple[bytes, bytes]:
+    encrypted = cbc_encrypt(key, iv, sample_plain)
+    tfhd = _make_box(b'tfhd', struct.pack('>II', 0, 1))
+    trun_flags = 0x000201  # data_offset + sample_size
+    senc = _make_box(b'senc', struct.pack('>II', 0, 1) + iv)
+    trun_placeholder = _make_box(b'trun', struct.pack('>IIiI', trun_flags, 1, 0, len(encrypted)))
+    traf_placeholder = _make_box(b'traf', tfhd + senc + trun_placeholder)
+    moof_size = 8 + len(traf_placeholder)
+    data_offset = moof_size + 8
+    trun = _make_box(b'trun', struct.pack('>IIiI', trun_flags, 1, data_offset, len(encrypted)))
+    moof = _make_box(b'moof', _make_box(b'traf', tfhd + senc + trun))
+    mdat = _make_box(b'mdat', encrypted)
+    return moof, mdat
+
+
+class MultiMoofSegmentTests(unittest.TestCase):
+    def test_parse_and_decrypt_multi_moof_segment(self) -> None:
+        key = bytes(range(16))
+        iv1 = bytes(range(16, 32))
+        iv2 = bytes(range(32, 48))
+        plain1 = b'A' * 32
+        plain2 = b'B' * 48
+        moof1, mdat1 = _make_moof_mdat(plain1, key=key, iv=iv1)
+        moof2, mdat2 = _make_moof_mdat(plain2, key=key, iv=iv2)
+        segment = moof1 + mdat1 + moof2 + mdat2
+
+        frags = parse_segment_fragments(segment)
+        self.assertEqual(len(frags), 2)
+        self.assertEqual(parse_segment(segment), frags[-1])
+
+        tenc = {'is_protected': True, 'iv_size': 16, 'crypt_byte_block': 0, 'skip_byte_block': 0}
+        decrypted = decrypt_segment(segment, key, tenc)
+        dec_frags = parse_segment_fragments(decrypted)
+        self.assertEqual(dec_frags[0][2], plain1)
+        self.assertEqual(dec_frags[1][2], plain2)
+
+    def test_parse_segment_fragments_missing_mdat_raises(self) -> None:
+        with self.assertRaises(MediaError):
+            parse_segment_fragments(_make_box(b'moof', b''))
