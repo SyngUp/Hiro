@@ -127,19 +127,26 @@ hiro run "https://music.apple.com/us/music-video/example-video/1270000000" --vid
 
 Available resolutions: `best` (default), `1080p`, `720p`, `480p`, `sd`, `hdmv`, `sdmv`.
 
-### Live Radio Recording
+### Radio & Broadcast Shows
 
-Record with `hiro radio` (station ID or link) or by passing a station link to `hiro run`; set the recording duration in seconds with `--duration` (default: `30`):
+Use `hiro radio` (station ID or link) or pass any `ra.` station link directly to `hiro run`. Hiro automatically dispatches by station kind:
+
+- **Radio Episodes (VOD, audio or video)**: Downloads the **full episode** concurrently when `--duration` is omitted (`.m4a` for audio, muxed `.mp4` for video, tagged with show name and air date). Pass `--duration <sec>` explicitly to cap the download.
+- **Live Radio Streams**: Records from the live edge for `--duration` seconds (defaults to `30` when omitted). Free stations declaring `requiresSubscription: false` bypass the subscription precheck automatically.
+- **Personal / Editorial / Seeded Stations (`tracks` queues)**: Fetches upcoming tracks via `next-tracks` and downloads them through the standard song pipeline; control the count with `--limit <N>` (default: `10`).
 
 ```bash
-# Record Beats 1 for 60 seconds by station ID
-hiro radio ra.978194965 --duration 60 -o beats1.m4a
+# Download a full on-demand radio episode
+hiro radio "https://music.apple.com/cn/station/matchbox/ra.6822043553"
 
-# Record directly from a station link
-hiro run "<URL>" --duration 60 -o beats1.m4a
+# Record Apple Music 1 live for 60 seconds by station ID
+hiro radio ra.978194965 --duration 60 -o am1.m4a
+
+# Fetch and download 5 tracks from an editorial or personal station
+hiro radio ra.985484943 --limit 5 -o <out-dir>/
 ```
 
-`hiro radio` defaults to `--quality auto` and accepts a two-letter region code via `--storefront <code2>` (defaults to the region of the current session).
+`hiro radio` defaults to `--quality auto` (and `--video-quality best` for video broadcasts/episodes), supports `--concurrency` (default: `4`), and accepts a two-letter region code via `--storefront <code2>` (defaults to the session region).
 
 ### Output Naming and Metadata
 

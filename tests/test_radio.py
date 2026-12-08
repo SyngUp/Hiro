@@ -518,6 +518,603 @@ class RadioProtocolTests(unittest.TestCase):
             self.assertEqual(len(res["variants"]), 2)
             self.assertEqual(res["selected_variant"]["bandwidth"], 281600)
 
+    def test_classify_station_all_kinds_and_video(self) -> None:
+        cases = [
+            (
+                radio.StationInfo("ra.985484943", "Chill", "cn", False, "editorial", {"format": "tracks", "hasDrm": False}),
+                ("tracks", False),
+            ),
+            (
+                radio.StationInfo("ra.159260351", "Artist", "cn", False, "artistSeeded", {"format": "tracks"}),
+                ("tracks", False),
+            ),
+            (
+                radio.StationInfo("ra.q-MLzEBw", "Mood", "cn", False, "query", {"format": "tracks"}),
+                ("tracks", False),
+            ),
+            (
+                radio.StationInfo("ra.u-abc", "Personal", "cn", False, "user", {"format": "tracks"}),
+                ("tracks", False),
+            ),
+            (
+                radio.StationInfo(
+                    "ra.6822043553", "Matchbox", "cn", False, "streaming",
+                    {"format": "stream", "hasDrm": True, "mediaType": 0},
+                    streaming_radio_subtype="Episode", media_kind="audio",
+                ),
+                ("episode", False),
+            ),
+            (
+                radio.StationInfo(
+                    "ra.700001", "Video Interview", "us", False, "streaming",
+                    {"format": "stream", "hasDrm": True, "mediaType": 1},
+                    streaming_radio_subtype="Episode", media_kind="video",
+                ),
+                ("episode", True),
+            ),
+            (
+                radio.StationInfo(
+                    "ra.978194965", "Apple Music 1", "us", True, "streaming",
+                    {"format": "stream", "hasDrm": True},
+                    media_kind="audio",
+                ),
+                ("live", False),
+            ),
+            (
+                radio.StationInfo(
+                    "ra.1655246731", "BBC", "us", True, "streaming",
+                    {"format": "stream", "hasDrm": False, "streamingKind": 2},
+                    streaming_radio_subtype="Shoutcast", media_kind="audio",
+                ),
+                ("live", False),
+            ),
+            (
+                radio.StationInfo(
+                    "ra.700002", "Live Concert", "us", True, "streaming",
+                    {"format": "stream", "hasDrm": True, "mediaType": 1},
+                    media_kind="video",
+                ),
+                ("live", True),
+            ),
+        ]
+        for info, expected in cases:
+            self.assertEqual(radio.classify_station(info), expected, msg=info.station_id)
+            self.assertEqual(info.station_type, expected[0])
+            self.assertEqual(info.is_video, expected[1])
+
+    def test_fetch_station_info_parses_episode_and_radio_show_metadata(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_http(url, body, headers, method="GET"):
+            seen_urls.append(url)
+            doc = {
+                "data": [{
+                    "id": "ra.6822043553",
+                    "type": "stations",
+                    "attributes": {
+                        "name": "Matchbox",
+                        "isLive": False,
+                        "kind": "streaming",
+                        "mediaKind": "audio",
+                        "streamingRadioSubType": "Episode",
+                        "durationInMillis": 505000,
+                        "airTime": {"start": "2026-10-15T12:00:00Z", "end": "2026-10-15T14:00:00Z"},
+                        "playParams": {"format": "stream", "hasDrm": True, "id": "ra.6822043553", "mediaType": 0},
+                    },
+                    "relationships": {
+                        "radio-show": {
+                            "data": [{
+                                "id": "1481636844",
+                                "type": "apple-curators",
+                                "attributes": {
+                                    "name": "The Rebecca Judd Show",
+                                    "showHostName": "Rebecca Judd",
+                                },
+                            }]
+                        }
+                    },
+                }]
+            }
+            return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+
+        info = radio.fetch_station_info(fake_http, "ra.6822043553", "cn", "api_tok", "mut_tok")
+        self.assertTrue(any("include=radio-show" in u for u in seen_urls))
+        self.assertEqual(info.station_type, "episode")
+        self.assertFalse(info.is_video)
+        self.assertEqual(info.duration_ms, 505000)
+        self.assertEqual(info.show_name, "The Rebecca Judd Show")
+        self.assertEqual(info.show_host, "Rebecca Judd")
+        meta = info.to_track_metadata()
+        self.assertEqual(meta.title, "Matchbox")
+        self.assertEqual(meta.artist, "The Rebecca Judd Show")
+        self.assertEqual(meta.album, "The Rebecca Judd Show")
+        self.assertEqual(meta.genre, "Radio Episode")
+        self.assertEqual(meta.release_date, "2026-10-15")
+        self.assertEqual(meta.year, "2026")
+
+    def test_allowed_key_servers_multi_dialect_licenses_and_clear_stream(self) -> None:
+        self.assertTrue(radio.is_allowed_radio_key_server("https://linear.tv.apple.com/v1/radio/streaming-key-delivery"))
+        self.assertTrue(radio.is_allowed_radio_key_server("https://play.music.apple.com/v1/hls/streaming-key-delivery"))
+        self.assertTrue(radio.is_allowed_radio_key_server("https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/fpsRequest"))
+        self.assertTrue(radio.is_allowed_radio_key_server("https://play.itunes.apple.com/WebObjects/MZPlay.woa/podcast/hls/license/streaming/start"))
+        self.assertFalse(radio.is_allowed_radio_key_server("http://linear.tv.apple.com/v1/radio/streaming-key-delivery"))
+        self.assertFalse(radio.is_allowed_radio_key_server("https://apple.com.evil.example/v1/radio/streaming-key-delivery"))
+        self.assertFalse(radio.is_allowed_radio_key_server("https://linear.tv.apple.com/unknown/endpoint"))
+
+        # Clear stream (hasDrm=False, no keyServerUrl) is accepted with has_drm=False.
+        def clear_http(url, body, headers, method="GET"):
+            return _resp(200, {}, json.dumps({
+                "results": {"assets": [{"url": "https://cdn.example/shoutcast/index.m3u8"}]}
+            }).encode("utf-8"))
+
+        clear_asset = radio.fetch_radio_play_asset(
+            clear_http,
+            {"id": "ra.1655246731", "format": "stream", "hasDrm": False},
+            "api_tok",
+            "mut_tok",
+        )
+        self.assertFalse(clear_asset.has_drm)
+        self.assertEqual(clear_asset.key_server_url, "")
+        self.assertEqual(clear_asset.cert_url, "")
+
+        # Streaming dialect (/v1/hls/streaming-key-delivery) + podcast dialect
+        cert_der, _ = _make_test_cert()
+        key_uri = "skd://itunes.apple.com/P000000000/s1/e1"
+        expected_key = bytes.fromhex("11223344556677889900aabbccddeeff")
+        expected_iv = bytes.fromhex("aabbccddeeff00112233445566778899")
+        seed = 99991
+        preview = spc_mod.build_spc(cert_der, key_uri, 0, seed=seed)
+        ckc_blob = build_ckc_for_test(
+            r1=preview.materials.r1,
+            anti_replay_seed=preview.materials.anti_replay_seed,
+            sk=preview.materials.sk,
+            content_key=expected_key,
+            content_iv=expected_iv,
+        )
+        ckc_b64 = base64.b64encode(ckc_blob).decode("ascii")
+        seen_bodies: list[dict] = []
+
+        class StreamingDialectClient:
+            def request(self, session, url, body=b"", method="GET", headers=None, *, sign_data=None, sign=True):
+                req = json.loads(body.decode("utf-8"))
+                seen_bodies.append(req)
+                if "streaming-request" in req:
+                    reply = {"streaming-response": {"streaming-keys": [{"status": 0, "ckc": ckc_b64}]}}
+                else:
+                    reply = {"license-responses": [{"status": 0, "license": ckc_b64}]}
+                return _resp(200, {}, json.dumps(reply).encode("utf-8"))
+
+        mat_stream = radio.request_radio_ckc(
+            StreamingDialectClient(),
+            object(),
+            key_uri,
+            cert_der,
+            key_server_url="https://play.music.apple.com/v1/hls/streaming-key-delivery",
+            spc_seed=seed,
+            key_server_query_parameters={"extra-param": "abc"},
+        )
+        self.assertEqual(mat_stream.key, expected_key)
+        self.assertEqual(seen_bodies[0]["streaming-request"]["streaming-keys"][0]["extra-param"], "abc")
+
+        mat_pod = radio.request_radio_ckc(
+            StreamingDialectClient(),
+            object(),
+            key_uri,
+            cert_der,
+            key_server_url="https://play.itunes.apple.com/WebObjects/MZPlay.woa/podcast/hls/license/streaming/start",
+            spc_seed=seed,
+            station_id="ra.777",
+        )
+        self.assertEqual(mat_pod.key, expected_key)
+        self.assertEqual(seen_bodies[1]["license-requests"][0]["adam-id"], "ra.777")
+
+    def test_resolve_radio_playlist_direct_media_and_video_dual_track(self) -> None:
+        direct_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:10",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            '#EXT-X-MAP:URI="init.mp4"',
+            "#EXTINF:10.0,",
+            "seg1.m4s",
+            "#EXT-X-ENDLIST",
+        ])
+        dual_master = "\n".join([
+            "#EXTM3U",
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-aac",NAME="English",DEFAULT=YES,URI="audio/index.m3u8"',
+            '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="aud-aac"',
+            "video/1080p.m3u8",
+            '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",AUDIO="aud-aac"',
+            "video/720p.m3u8",
+        ])
+        muxed_master = "\n".join([
+            "#EXTM3U",
+            '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2"',
+            "muxed/720p.m3u8",
+        ])
+
+        def fake_http(url, body, headers, method="GET"):
+            if "direct" in url:
+                return _resp(200, {}, direct_m3u8.encode("utf-8"))
+            if "dual" in url:
+                return _resp(200, {}, dual_master.encode("utf-8"))
+            return _resp(200, {}, muxed_master.encode("utf-8"))
+
+        res_direct = radio.resolve_radio_playlist(fake_http, "https://cdn.example/direct/prog.m3u8")
+        self.assertTrue(res_direct.is_direct_media)
+        self.assertIsNotNone(res_direct.direct_playlist)
+        assert res_direct.direct_playlist is not None
+        self.assertEqual(res_direct.direct_playlist.playlist_type, "VOD")
+        self.assertTrue(res_direct.direct_playlist.endlist)
+
+        res_dual = radio.resolve_radio_playlist(fake_http, "https://cdn.example/dual/master.m3u8", video_quality="720p")
+        self.assertTrue(res_dual.is_video)
+        self.assertTrue(res_dual.is_dual_track)
+        self.assertEqual(res_dual.media_url, "https://cdn.example/dual/video/720p.m3u8")
+        self.assertEqual(res_dual.audio_url, "https://cdn.example/dual/audio/index.m3u8")
+
+        res_muxed = radio.resolve_radio_playlist(fake_http, "https://cdn.example/muxed/master.m3u8")
+        self.assertTrue(res_muxed.is_video)
+        self.assertFalse(res_muxed.is_dual_track)
+        self.assertEqual(res_muxed.media_url, "https://cdn.example/muxed/muxed/720p.m3u8")
+
+    def test_record_radio_stream_vod_full_episode_by_default_and_explicit_cap(self) -> None:
+        cert_der, _ = _make_test_cert()
+        kid = bytes.fromhex("33333333333333333333333333333333")
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        iv = bytes.fromhex("101112131415161718191a1b1c1d1e1f")
+        init_bytes = _build_cmaf_init(kid, iv)
+        plains = [f"EPISODE_BLOCK_{i:02d}_0123456789ABCDEF".encode("ascii") for i in range(4)]
+        segs = {
+            f"seg{i + 1}.m4s": _build_encrypted_cmaf_segment([plains[i]], key, iv, i * 16 * 48000)
+            for i in range(4)
+        }
+        key_uri = "skd://linear/33333333333333333333333333333333?e=radioEvent"
+        vod_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-TARGETDURATION:16",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            f'#EXT-X-KEY:METHOD=SAMPLE-AES,URI="{key_uri}",IV=0x{iv.hex()},KEYFORMAT="com.apple.streamingkeydelivery"',
+            '#EXT-X-MAP:URI="init.mp4"',
+            "#EXTINF:16.0,", "seg1.m4s",
+            "#EXTINF:16.0,", "seg2.m4s",
+            "#EXTINF:16.0,", "seg3.m4s",
+            "#EXTINF:16.0,", "seg4.m4s",
+            "#EXT-X-ENDLIST",
+        ])
+
+        def fake_http(url, body, headers, method="GET"):
+            if url.endswith("prog_index.m3u8"):
+                return _resp(200, {}, vod_m3u8.encode("utf-8"))
+            if url.endswith("init.mp4"):
+                return _resp(200, {}, init_bytes)
+            for name, payload in segs.items():
+                if url.endswith(name):
+                    return _resp(200, {}, payload)
+            return _resp(404, {}, b"")
+
+        real_build_spc = spc_mod.build_spc
+        mats_holder: dict[str, spc_mod.SpcMaterials] = {}
+
+        def tracked_build_spc(cd, ku, aid, **kw):
+            art = real_build_spc(cd, ku, aid, **kw)
+            mats_holder[ku] = art.materials
+            return art
+
+        class VodClient:
+            def request(self, session, url, body=b"", method="GET", headers=None, *, sign_data=None, sign=True):
+                req = json.loads(body.decode("utf-8"))
+                m = mats_holder[req["uri"]]
+                blob = build_ckc_for_test(
+                    r1=m.r1, anti_replay_seed=m.anti_replay_seed, sk=m.sk,
+                    content_key=key, content_iv=iv,
+                )
+                return _resp(200, {}, json.dumps({"status": 0, "license": base64.b64encode(blob).decode("ascii")}).encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            full_out = Path(tmp) / "full.m4a"
+            cap_out = Path(tmp) / "capped.m4a"
+            with patch.object(spc_mod, "build_spc", side_effect=tracked_build_spc):
+                full_res = radio.record_radio_stream(
+                    fake_http, VodClient(), object(),
+                    "https://cdn.example/aod/prog_index.m3u8", cert_der, full_out,
+                    duration=None, faststart=False, concurrency=2,
+                )
+                cap_res = radio.record_radio_stream(
+                    fake_http, VodClient(), object(),
+                    "https://cdn.example/aod/prog_index.m3u8", cert_der, cap_out,
+                    duration=30.0, faststart=False, concurrency=2,
+                )
+            self.assertTrue(full_res["is_vod"])
+            self.assertIsNone(full_res["duration_requested"])
+            self.assertEqual(full_res["segments_recorded"], 4)
+            self.assertEqual(full_res["duration_recorded"], 64.0)
+            full_bytes = full_out.read_bytes()
+            for p in plains:
+                self.assertIn(p, full_bytes)
+
+            self.assertTrue(cap_res["is_vod"])
+            self.assertEqual(cap_res["duration_requested"], 30.0)
+            self.assertEqual(cap_res["segments_recorded"], 2)
+            self.assertEqual(cap_res["duration_recorded"], 32.0)
+
+    def test_record_radio_stream_live_defaults_to_30s_from_live_edge_clear(self) -> None:
+        # Unencrypted live stream sliding window without EXT-X-ENDLIST: duration=None defaults to 30s.
+        ftyp = _box("ftyp", b"cmfc" + (0).to_bytes(4, "big") + b"iso6cmfc")
+        entry_hdr = (
+            bytes(6) + (1).to_bytes(2, "big") + bytes(8)
+            + (2).to_bytes(2, "big") + (16).to_bytes(2, "big")
+            + bytes(4) + (48000 << 16).to_bytes(4, "big")
+        )
+        mp4a = _box("mp4a", entry_hdr)
+        stsd = _fullbox("stsd", 0, 0, (1).to_bytes(4, "big") + mp4a)
+        mdhd = _fullbox("mdhd", 0, 0, (0).to_bytes(4, "big") + (0).to_bytes(4, "big") + (48000).to_bytes(4, "big") + (0).to_bytes(4, "big") + bytes(4))
+        trak = _box("trak", _box("mdia", mdhd + _box("minf", _box("stbl", stsd))))
+        mvhd = _fullbox("mvhd", 0, 0, bytes(8) + (48000).to_bytes(4, "big") + (0).to_bytes(4, "big") + bytes(80))
+        clear_init = ftyp + _box("moov", mvhd + trak)
+        key_unused = bytes(16)
+        iv_unused = bytes(16)
+        seg_payloads = {
+            f"live{i}.m4s": _build_encrypted_cmaf_segment([f"LIVE_SEG_{i:02d}_CLEAR_0123456789".encode("ascii")], key_unused, iv_unused, i * 16 * 48000)
+            for i in range(1, 7)
+        }
+        poll = 0
+
+        def fake_http(url, body, headers, method="GET"):
+            nonlocal poll
+            if url.endswith("live.m3u8"):
+                poll += 1
+                start = poll
+                lines = [
+                    "#EXTM3U",
+                    "#EXT-X-VERSION:7",
+                    "#EXT-X-TARGETDURATION:16",
+                    f"#EXT-X-MEDIA-SEQUENCE:{start}",
+                    '#EXT-X-MAP:URI="init.mp4"',
+                ]
+                for i in range(start, start + 3):
+                    lines.extend(["#EXTINF:16.0,", f"live{i}.m4s"])
+                return _resp(200, {}, "\n".join(lines).encode("utf-8"))
+            if url.endswith("init.mp4"):
+                return _resp(200, {}, clear_init)
+            for name, payload in seg_payloads.items():
+                if url.endswith(name):
+                    return _resp(200, {}, payload)
+            return _resp(404, {}, b"")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "clear_live.m4a"
+            res = radio.record_radio_stream(
+                fake_http, object(), object(),
+                "https://cdn.example/live.m3u8", None, out_file,
+                duration=None, key_server_url="", faststart=False, sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(res["is_vod"])
+            self.assertEqual(res["duration_requested"], radio.DEFAULT_RADIO_DURATION)
+            self.assertEqual(res["segments_recorded"], 2)
+            self.assertEqual(res["duration_recorded"], 32.0)
+            self.assertEqual(res["key_uris"], [])
+
+    def test_fetch_station_next_tracks_deduplicates_and_runtime_handles_tracks_station(self) -> None:
+        calls = 0
+
+        def next_tracks_http(url, body, headers, method="GET"):
+            nonlocal calls
+            if "/v1/catalog/cn/stations/ra.985484943" in url:
+                doc = {"data": [{
+                    "id": "ra.985484943",
+                    "type": "stations",
+                    "attributes": {
+                        "name": "Chill Station",
+                        "isLive": False,
+                        "kind": "editorial",
+                        "playParams": {"format": "tracks", "hasDrm": False, "id": "ra.985484943", "kind": "radioStation"},
+                    },
+                }]}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if "/v1/me/stations/next-tracks/ra.985484943" in url:
+                self.assertEqual(method, "POST")
+                calls += 1
+                batch = [
+                    {"id": "1001", "type": "songs", "attributes": {"name": "Song A", "artistName": "Artist A"}},
+                    {"id": "1002", "type": "songs", "attributes": {"name": "Song B", "artistName": "Artist B"}},
+                ] if calls == 1 else [
+                    {"id": "1002", "type": "songs", "attributes": {"name": "Song B", "artistName": "Artist B"}},
+                    {"id": "1003", "type": "songs", "attributes": {"name": "Song C", "artistName": "Artist C"}},
+                ]
+                return _resp(200, {}, json.dumps({"data": batch}).encode("utf-8"))
+            return _resp(404, {}, b"")
+
+        tracks = radio.fetch_station_next_tracks(next_tracks_http, "ra.985484943", "api_tok", "mut_tok", limit=3)
+        self.assertEqual([t.adam_id for t in tracks], ["1001", "1002", "1003"])
+
+        calls = 0
+
+        class FakeSession:
+            storefront = "143465-1,31"
+            user_agent = "Music/6.0 Android/14"
+
+        fake_ctx = {
+            "traced_http": next_tracks_http,
+            "client": object(),
+            "session": FakeSession(),
+            "api_token": "dev_tok",
+            "media_user_token": "mut_tok",
+            "precheck": {"status": "ok"},
+            "control_requests": 0,
+            "stats": {"media_request_count": 0},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_run_subscription_precheck", return_value={"status": "ok"}):
+                dry = rt.run_radio("ra.985484943", dry_run=True, track_limit=3)
+            self.assertEqual(dry["mode"], "dry-run")
+            self.assertEqual(dry["station_type"], "tracks")
+            self.assertEqual(dry["total"], 3)
+            self.assertEqual([t["adam_id"] for t in dry["tracks"]], ["1001", "1002", "1003"])
+
+            calls = 0
+            out_dir = Path(tmp) / "station_dl"
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_run_subscription_precheck", return_value={"status": "ok"}), \
+                 patch.object(rt, "_ensure_run_certificate", return_value=(b"\x30\x00", {"source": "cache"})), \
+                 patch.object(rt, "_start_lease", return_value=None), \
+                 patch.object(rt, "_renew_lease_if_needed", return_value=None), \
+                 patch.object(rt, "_stop_lease", return_value=None), \
+                 patch.object(rt, "_execute_single_track", side_effect=lambda _ctx, **kw: {
+                     "output": str(kw["target"]),
+                     "bytes": 1234,
+                     "variant": "alac",
+                     "key_uri": "skd://x",
+                     "metadata_applied": True,
+                     "artwork_embedded": False,
+                     "lyrics_status": "skipped",
+                     "faststart": True,
+                 }) as mock_exec:
+                res = rt.run_radio("ra.985484943", out=str(out_dir), track_limit=2)
+            self.assertEqual(res["mode"], "radio")
+            self.assertEqual(res["station_type"], "tracks")
+            self.assertEqual(res["succeeded_count"], 2)
+            self.assertEqual(res["failed_count"], 0)
+            self.assertEqual(mock_exec.call_count, 2)
+
+            summary_line = cli._format_run_summary(res)
+            self.assertIn("Chill Station (ra.985484943)", summary_line)
+            self.assertIn("2/2 tracks", summary_line)
+
+    def test_cli_radio_defaults_and_new_options(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["radio", "ra.6822043553"])
+        self.assertIsNone(args.duration)
+        self.assertEqual(args.limit, radio.DEFAULT_RADIO_TRACK_LIMIT)
+        self.assertEqual(args.video_quality, "best")
+
+        args2 = parser.parse_args(["radio", "ra.985484943", "--limit", "5", "--concurrency", "2", "--no-lyrics"])
+        self.assertEqual(args2.limit, 5)
+        self.assertEqual(args2.concurrency, 2)
+        self.assertFalse(args2.fetch_lyrics)
+
+    def test_runtime_run_radio_video_episode_dual_track_and_direct_media(self) -> None:
+        dual_master = "\n".join([
+            "#EXTM3U",
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-256",NAME="English",DEFAULT=YES,URI="audio/prog.m3u8"',
+            '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="aud-256"',
+            "video/1080p.m3u8",
+        ])
+
+        def fake_http(url, body, headers, method="GET"):
+            if "/v1/catalog/us/stations/ra.700001" in url:
+                doc = {"data": [{
+                    "id": "ra.700001",
+                    "type": "stations",
+                    "attributes": {
+                        "name": "Video Show",
+                        "isLive": False,
+                        "kind": "streaming",
+                        "mediaKind": "video",
+                        "streamingRadioSubType": "Episode",
+                        "playParams": {"format": "stream", "hasDrm": True, "id": "ra.700001", "mediaType": 1},
+                    },
+                }]}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if "/v1/play/assets?" in url:
+                doc = {"results": {"assets": [{
+                    "url": "https://cdn.example/vid/master.m3u8",
+                    "keyServerUrl": "https://play.music.apple.com/v1/hls/streaming-key-delivery",
+                    "fairPlayKeyCertificateUrl": "https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+                }]}}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if url.endswith("master.m3u8"):
+                return _resp(200, {}, dual_master.encode("utf-8"))
+            return _resp(404, {}, b"")
+
+        class FakeSession:
+            storefront = "143441-1,31"
+            user_agent = "Music/6.0 Android/14"
+
+        fake_ctx = {
+            "traced_http": fake_http,
+            "client": object(),
+            "session": FakeSession(),
+            "api_token": "dev_tok",
+            "media_user_token": "mut_tok",
+            "precheck": {"status": "ok"},
+            "control_requests": 0,
+            "stats": {"media_request_count": 0},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_run_subscription_precheck", return_value={"status": "ok"}):
+                dry = rt.run_radio("https://music.apple.com/us/station/video-show/ra.700001", dry_run=True)
+            self.assertEqual(dry["station_type"], "episode")
+            self.assertTrue(dry["is_video"])
+            self.assertTrue(dry["is_dual_track"])
+            self.assertIsNone(dry["duration_requested"])
+            self.assertTrue(dry["planned_output"].endswith("Video Show.mp4"))
+            self.assertEqual(dry["selected_audio_rendition"]["uri"], "https://cdn.example/vid/audio/prog.m3u8")
+
+    def test_free_station_skips_subscription_precheck_and_legacy_ts_reports_clear_error(self) -> None:
+        master_m3u8 = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=281600,CODECS=\"mp4a.40.2\"\nindex_1.m3u8\n"
+
+        def free_http(url, body, headers, method="GET"):
+            if "/v1/catalog/jp/stations/ra.978194965" in url:
+                doc = {"data": [{
+                    "id": "ra.978194965",
+                    "type": "stations",
+                    "attributes": {
+                        "name": "Apple Music 1",
+                        "isLive": True,
+                        "kind": "streaming",
+                        "requiresSubscription": False,
+                        "playParams": {"format": "stream", "hasDrm": True, "id": "ra.978194965"},
+                    },
+                }]}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            if "/v1/play/assets?" in url:
+                doc = {"results": {"assets": [{
+                    "url": "https://cdn.example/master.m3u8",
+                    "keyServerUrl": radio.RADIO_FPS_URL,
+                    "fairPlayKeyCertificateUrl": "https://s.mzstatic.com/skdtool_2021_certbundle.bin",
+                }]}}
+                return _resp(200, {}, json.dumps(doc).encode("utf-8"))
+            return _resp(200, {}, master_m3u8.encode("utf-8"))
+
+        class FakeSession:
+            storefront = "143462-1,31"
+            user_agent = "Music/6.0 Android/14"
+
+        fake_ctx = {
+            "traced_http": free_http,
+            "client": object(),
+            "session": FakeSession(),
+            "api_token": "dev_tok",
+            "media_user_token": "mut_tok",
+            "control_requests": 0,
+            "stats": {"media_request_count": 0},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_run_subscription_precheck", side_effect=AssertionError("should not precheck free station")):
+                dry = rt.run_radio("ra.978194965", dry_run=True)
+            self.assertEqual(dry["precheck"]["state"], "not_required")
+            self.assertFalse(dry["station"]["requires_subscription"])
+
+            # Legacy MPEG-TS playlist without EXT-X-MAP gives an explicit error.
+            ts_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+            out_file = Path(tmp) / "legacy.mp4"
+            with self.assertRaises(radio.MediaError) as ctx_err:
+                radio.record_radio_stream(
+                    lambda u, b, h, m="GET": _resp(200, {}, ts_m3u8.encode("utf-8")),
+                    object(), object(),
+                    "https://cdn.example/legacy.m3u8", None, out_file,
+                    key_server_url="", faststart=False,
+                )
+            self.assertIn("MPEG-TS", str(ctx_err.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

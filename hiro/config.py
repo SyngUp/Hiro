@@ -11,7 +11,8 @@ from typing import Any, Sequence
 
 from .errors import ConfigError
 from .media_pipeline import validate_concurrency
-from .urls import parse_track_selection, validate_name_template, validate_quality
+from .radio import validate_radio_duration, validate_radio_track_limit
+from .urls import parse_track_selection, validate_name_template, validate_quality, validate_video_quality
 
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
@@ -38,6 +39,7 @@ _STRING_KEYS = frozenset({
     "pod",
     "bag_url",
     "start_url",
+    "storefront",
 })
 
 _NON_EMPTY_STRING_KEYS = frozenset({"state"})
@@ -214,6 +216,19 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
         if key == "quality":
             raw_quality = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["quality"] = validate_quality(raw_quality)
+            continue
+
+        if key == "video_quality":
+            raw_vq = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["video_quality"] = validate_video_quality(raw_vq)
+            continue
+
+        if key == "duration":
+            parsed["duration"] = validate_radio_duration(value)
+            continue
+
+        if key == "limit":
+            parsed["limit"] = validate_radio_track_limit(value)
             continue
 
         if key == "concurrency":

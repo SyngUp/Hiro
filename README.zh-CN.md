@@ -127,19 +127,26 @@ hiro run "https://music.apple.com/cn/music-video/example-video/1270000000" --vid
 
 可选清晰度包括：`best`（默认）、`1080p`、`720p`、`480p`、`sd`、`hdmv`、`sdmv`。
 
-### 直播电台录制
+### 电台与广播节目
 
-可通过 `hiro radio`（传入电台 ID 或电台链接）或直接向 `hiro run` 传入电台链接执行录制，使用 `--duration` 指定录制时长（单位：秒，默认 `30`）：
+可通过 `hiro radio`（传入电台 ID 或电台链接）或直接向 `hiro run` 传入 `ra.` 链接，程序会自动按电台类型分发处理：
+
+- **广播单集（点播 VOD，音频或视频）**：未指定 `--duration` 时默认并发下载**整期完整节目**（音频保存为 `.m4a`，视频保存为 `.mp4` 并自动合流，写入所属节目与播出日期标签）；如需截取前 N 秒可显式传入 `--duration <sec>`。
+- **直播电台（Live）**：从直播前沿按 `--duration` 录制指定时长（未指定时默认 `30` 秒）；不要求付费订阅的官方直播台会自动跳过订阅预检。
+- **个人 / 风格 / 艺人电台（`tracks` 队列）**：通过 `next-tracks` 批量拉取曲目并走常规单曲下载流程，可用 `--limit <N>` 指定拉取首数（默认 `10`）。
 
 ```bash
-# 使用电台 ID 录制 Beats 1，时长 60 秒
-hiro radio ra.978194965 --duration 60 -o beats1.m4a
+# 下载整期点播广播单集（默认下载完整时长）
+hiro radio "https://music.apple.com/cn/station/matchbox/ra.6822043553"
 
-# 直接使用电台链接录制
-hiro run "<URL>" --duration 60 -o beats1.m4a
+# 使用电台 ID 录制 Apple Music 1 直播，时长 60 秒
+hiro radio ra.978194965 --duration 60 -o am1.m4a
+
+# 从风格/个人电台拉取 5 首歌曲下载到指定目录
+hiro radio ra.985484943 --limit 5 -o <out-dir>/
 ```
 
-`hiro radio` 的 `--quality` 默认值为 `auto`，并支持通过 `--storefront <code2>` 指定两位地区代码（默认沿用当前会话所属地区）。
+`hiro radio` 的 `--quality` 默认值为 `auto`（视频单集可用 `--video-quality` 选择清晰度，默认 `best`），并支持 `--concurrency`（默认 `4`）与 `--storefront <code2>`（默认沿用当前会话所属地区）。
 
 ### 输出命名与元数据
 
