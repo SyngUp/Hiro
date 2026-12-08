@@ -13,6 +13,7 @@ from tests.helpers import REPO
 COVERED_MODULES: tuple[str, ...] = (
     "hiro/__init__.py",
     "hiro/__main__.py",
+    "hiro/alac_repair.py",
     "hiro/auth/__init__.py",
     "hiro/auth/adi_arithmetic.py",
     "hiro/auth/adi_core.py",
