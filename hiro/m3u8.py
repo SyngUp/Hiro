@@ -5,12 +5,37 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .errors import PlaylistError
+from .errors import ConfigError, PlaylistError
 
 ATTR_RE = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
 
 QUALITIES = ('alac', 'hi-res', 'atmos', 'ac3', 'aac', 'auto')
 VIDEO_QUALITIES = ('best', '4k', '2160p', '1080p', '720p', '480p', 'sd')
+
+ALAC_GROUP_RE = re.compile(r'audio-alac-(?:stereo-)?([0-9]+(?:[.][0-9]+)?)-(16|20|24|32)', re.IGNORECASE)
+
+
+def parse_alac_audio_group(audio_group: str) -> tuple[int, int] | None:
+    '''Parse an ``audio-alac-*`` HLS group into ``(sample_rate, bit_depth)``.
+
+    Handles kHz tokens such as ``44``/``44.1``/``48``/``96`` as well as fully
+    spelled rates such as ``44100``; returns ``None`` for any group that does
+    not match the ALAC layout or whose rate falls outside the supported
+    8 kHz-384 kHz range.
+    '''
+    if not isinstance(audio_group, str):
+        return None
+    match = ALAC_GROUP_RE.fullmatch(audio_group)
+    if match is None:
+        return None
+    number = float(match.group(1))
+    if number == 44:
+        number = 44.1
+    sample_rate = round(number * 1000) if number < 1000 else int(number)
+    if not 8000 <= sample_rate <= 384000:
+        return None
+    return sample_rate, int(match.group(2))
+
 
 
 def _attrs(line: str, tag: str) -> dict:
@@ -111,6 +136,9 @@ class Variant:
     @property
     def sample_rate(self) -> int:
         """Parse the audio sample rate in Hz from ``audio``, or return ``0``."""
+        parsed = parse_alac_audio_group(self.audio)
+        if parsed is not None:
+            return parsed[0]
         parts = self.audio.split('-')
         for part in reversed(parts):
             if part.isdigit() and int(part) in (44100, 48000, 88200, 96000, 176400, 192000):
@@ -120,6 +148,9 @@ class Variant:
     @property
     def bit_depth(self) -> int:
         """Parse the audio bit depth from ``audio``, or return ``0``."""
+        parsed = parse_alac_audio_group(self.audio)
+        if parsed is not None:
+            return parsed[1]
         parts = self.audio.split('-')
         for part in reversed(parts):
             if part.isdigit() and int(part) in (16, 24, 32):

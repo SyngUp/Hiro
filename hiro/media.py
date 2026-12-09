@@ -153,9 +153,34 @@ def decrypt_subsamples(sample: bytes, iv: bytes, key: bytes, subsamples, crypt_b
     if len(iv) not in (8, 16):
         raise MediaError('sample IV must be 8 or 16 bytes', length=len(iv))
     full_iv = iv + b'\x00' * (BLOCK - len(iv)) if len(iv) == 8 else iv
-    out = bytearray()
     if not subsamples:
         subsamples = ((0, len(sample)),)
+    if crypt_blocks == 0 and skip_blocks == 0 and len(subsamples) > 1:
+        # Unpatterned CBCS: ``senc`` subsample ranges may split a 16-byte CBC
+        # block across boundaries. Compact every encrypted region into one
+        # continuous stream, decrypt it as a single CBC chain, then scatter the
+        # same-length result back so all clear regions stay byte-identical.
+        encrypted = bytearray()
+        positions: list[tuple[int, int]] = []
+        cursor = 0
+        for clear_bytes, encrypted_bytes in subsamples:
+            cursor += clear_bytes
+            start = cursor
+            cursor += encrypted_bytes
+            if cursor > len(sample):
+                raise MediaError('subsample range exceeds sample', offset=cursor, length=len(sample))
+            encrypted += sample[start:cursor]
+            positions.append((start, encrypted_bytes))
+        aligned = len(encrypted) // BLOCK * BLOCK
+        if aligned:
+            encrypted[:aligned] = cbc_decrypt(key, full_iv, bytes(encrypted[:aligned]))
+        out = bytearray(sample)
+        offset = 0
+        for start, size in positions:
+            out[start:start + size] = encrypted[offset:offset + size]
+            offset += size
+        return bytes(out)
+    out = bytearray()
     cursor = 0
     for clear_bytes, encrypted_bytes in subsamples:
         out += sample[cursor:cursor + clear_bytes]
