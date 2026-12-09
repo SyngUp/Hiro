@@ -1728,6 +1728,7 @@ class Runtime:
                 fetch_lyrics=fetch_lyrics,
                 source=source,
                 lease=lease,
+                muxer=muxer,
             )
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
@@ -1958,6 +1959,7 @@ class Runtime:
         source: str = 'subplayback',
         lease: bool = False,
         used_names: set[str] | None = None,
+        muxer: str = 'none',
     ) -> dict:
         """Resolve any Apple Music ``ra.`` station (tracks queue, VOD episode, or live stream)."""
         station_id, url_storefront = normalize_station_id(station)
@@ -2394,7 +2396,7 @@ class Runtime:
                 concurrency=concurrency_val,
                 station_id=station_info.station_id,
                 key_server_query_parameters=asset.key_server_query_parameters,
-                muxer=ctx.get('muxer_backend', 'python'),
+                muxer=ctx.get('muxer_backend', resolve_muxer(muxer)),
             )
         else:
             rec = record_radio_stream(
@@ -2693,6 +2695,7 @@ class Runtime:
                     source=source,
                     lease=lease,
                     used_names=used_names,
+                    muxer=muxer,
                 )
                 raw_ctrl = station_res.get('control_requests')
                 if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):

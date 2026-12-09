@@ -252,5 +252,55 @@ class MuxerWiringTests(unittest.TestCase):
         self.assertEqual(muxer.call_args.kwargs.get("muxer"), "auto")
 
 
+class RadioMuxerForwardingTests(unittest.TestCase):
+    def _run_dual(self, muxer: str):
+        from hiro import radio as radio_mod
+
+        class _RadioResp:
+            status = 200
+            body = b"#EXTM3U\n"
+
+        class _Pl:
+            endlist = True
+            segments: list = []
+
+        def fake_http(url, body=b"", headers=None, method="GET"):
+            return _RadioResp()
+
+        calls: list[dict] = []
+
+        def fake_stream(http, store_client, session, url, cert_der, out_path, **kwargs):
+            Path(out_path).write_bytes(b"track")
+            return {
+                "key_uris": ["k"], "duration_requested": 1.0, "duration_recorded": 1.0,
+                "segments_recorded": 1, "key_rotations": 0, "polls": 0,
+                "base_decode_time": 0.0, "is_vod": True,
+            }
+
+        def fake_mux(video, audio, target, **kwargs):
+            calls.append(kwargs)
+            Path(target).write_bytes(b"muxed")
+
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch("hiro.radio.parse_radio_media_playlist", return_value=_Pl()), \
+                mock.patch("hiro.radio.record_radio_stream", side_effect=fake_stream), \
+                mock.patch("hiro.radio.mux_av_tracks", side_effect=fake_mux):
+            radio_mod.record_radio_dual_stream(
+                fake_http, None, None, "https://cdn.example/v.m3u8", "https://cdn.example/a.m3u8",
+                None, Path(td) / "out.mp4", muxer=muxer,
+            )
+        return calls
+
+    def test_dual_stream_forwards_muxer_python(self) -> None:
+        calls = self._run_dual("python")
+        self.assertTrue(calls)
+        self.assertTrue(all(c.get("muxer") == "python" for c in calls))
+
+    def test_dual_stream_forwards_muxer_auto(self) -> None:
+        calls = self._run_dual("auto")
+        self.assertTrue(calls)
+        self.assertTrue(all(c.get("muxer") == "auto" for c in calls))
+
+
 if __name__ == "__main__":
     unittest.main()
