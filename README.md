@@ -73,7 +73,7 @@ First-time use consists of three steps: initialize a device identity, sign in, a
 
 ### Albums and Playlists
 
-To download an entire album or playlist, specify an output directory (default file naming is `{artist} - {title}`; without `-o`, output goes to the `out` directory):
+To download an entire album or playlist, specify an output directory (default file naming is `{disc}-{track:02d} {title}`; without `-o`, albums/artists go to `downloads/<album_artist>/<album>/`, while playlists and single links stay flat under `downloads/`):
 
 ```bash
 # Download a full album into a directory
@@ -130,7 +130,7 @@ Select the preferred video resolution with `--video-quality` (default: `best`):
 hiro run "https://music.apple.com/us/music-video/example-video/1270000000" --video-quality 1080p -o mv.m4v
 ```
 
-Available resolutions: `best` (default), `1080p`, `720p`, `480p`, `sd`, `hdmv`, `sdmv`.
+Available resolutions: `best` (default), `1080p`, `720p`, `480p`, `sd`, `hdmv`, `sdmv`. Without `-o`, video downloads default to `downloads/music-videos/`.
 
 ### Radio & Broadcast Shows
 
@@ -155,7 +155,7 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 ### Output Naming and Metadata
 
-For batch or directory output, customize file naming with `--name-template` (default: `{artist} - {title}`). Available fields: `artist`, `title`, `album`, `track`, `disc`, `year`, `adam_id`.
+For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields: `artist`, `title`, `album`, `track`, `disc`, `year`, `adam_id`. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`); playlists and single links stay flat under `downloads/`.
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
@@ -185,7 +185,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 
 | Option | Description |
 |---|---|
-| `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (default directory: `out`) |
+| `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (default directory: `downloads`) |
 | `--overwrite` | Overwrite existing output files (refused by default) |
 | `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
 | `--no-alac-repair` | Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks |

@@ -391,7 +391,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(summary['total'], 3)
             self.assertEqual(summary['succeeded_count'], 3)
             self.assertEqual(summary['failed_count'], 0)
-            for name in ('Track One.m4a', 'Track Two.m4a', 'Track Three.m4a'):
+            for name in ('1-01 Track One.m4a', '1-02 Track Two.m4a', '1-03 Track Three.m4a'):
                 f = out_dir / name
                 self.assertTrue(f.is_file(), msg=f'missing {f}')
                 self.assertGreater(f.stat().st_size, 0)
@@ -411,9 +411,9 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(summary['total'], 2)
             self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['1001', '1003'])
-            self.assertTrue((out_dir / 'Track One.m4a').is_file())
-            self.assertFalse((out_dir / 'Track Two.m4a').exists())
-            self.assertTrue((out_dir / 'Track Three.m4a').is_file())
+            self.assertTrue((out_dir / '1-01 Track One.m4a').is_file())
+            self.assertFalse((out_dir / '1-02 Track Two.m4a').exists())
+            self.assertTrue((out_dir / '1-03 Track Three.m4a').is_file())
 
     @with_fixed_spc(SPCK, SEED)
     def test_run_album_with_track_query_keeps_single_track_mode(self) -> None:
@@ -470,7 +470,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             out_dir = root / 'partial'
             out_dir.mkdir()
             sentinel = b'ORIGINAL-KEEP'
-            (out_dir / 'Track One.m4a').write_bytes(sentinel)
+            (out_dir / '1-01 Track One.m4a').write_bytes(sentinel)
             summary = rt.run(
                 'https://music.apple.com/jp/album/demo/9000',
                 'alac', str(out_dir),
@@ -480,7 +480,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(summary['failed_count'], 2)
             self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['1003'])
             self.assertEqual([x['adam_id'] for x in summary['failed']], ['1001', '1002'])
-            self.assertEqual((out_dir / 'Track One.m4a').read_bytes(), sentinel)
+            self.assertEqual((out_dir / '1-01 Track One.m4a').read_bytes(), sentinel)
 
             summary2 = rt.run(
                 'https://music.apple.com/jp/album/demo/9000',
@@ -488,7 +488,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(summary2['succeeded_count'], 2)
             self.assertEqual(summary2['failed_count'], 1)
-            self.assertNotEqual((out_dir / 'Track One.m4a').read_bytes(), sentinel)
+            self.assertNotEqual((out_dir / '1-01 Track One.m4a').read_bytes(), sentinel)
 
     @with_fixed_spc(SPCK, SEED)
     def test_run_batch_mixed_urls_and_invalid_entry_continues(self) -> None:
@@ -511,7 +511,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(summary['failed_count'], 1)
             self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['5001', '1002'])
             self.assertTrue((out_dir / '5001.m4a').is_file())
-            self.assertTrue((out_dir / 'Track Two.m4a').is_file())
+            self.assertTrue((out_dir / '1-02 Track Two.m4a').is_file())
 
     def test_batch_rejects_regular_file_as_output_dir(self) -> None:
         world = BatchMockWorld()

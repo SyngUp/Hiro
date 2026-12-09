@@ -59,6 +59,7 @@ from .subplayback import (
     playlist_url as dispatch_playlist_url,
 )
 from .urls import (
+    DEFAULT_DIR_TEMPLATE,
     DEFAULT_NAME_TEMPLATE,
     SUPPORTED_QUALITIES,
     SUPPORTED_VIDEO_QUALITIES,
@@ -67,6 +68,7 @@ from .urls import (
     parse_track_selection,
     read_batch_file,
     select_tracks,
+    validate_dir_template,
     validate_name_template,
     validate_quality,
     validate_video_quality,
@@ -351,9 +353,8 @@ def _plan_single_output_path(
 ) -> Path:
     """Compute single-track output path without creating directories on disk."""
     if out is None:
-        if name_template is not None:
-            return Path(_track_filename(adam_id, kind, track=track, name_template=name_template))
-        return Path('out.mp4')
+        base = Path('downloads/music-videos') if kind in ('music-video', 'music-videos') else Path('downloads')
+        return base / _track_filename(adam_id, kind, track=track, name_template=name_template)
     raw = str(out)
     path = Path(raw).expanduser()
     if _is_directory_output(out):
@@ -606,7 +607,7 @@ def _run_inspect(
 
     out_dir: Path | None = None
     if not list_variants and is_collection_or_batch:
-        out_dir = Path('out') if args.out is None else Path(args.out).expanduser()
+        out_dir = Path('downloads') if args.out is None else Path(args.out).expanduser()
         if out_dir.exists() and not out_dir.is_dir():
             raise ConfigError(
                 'output path for album/playlist/batch download must be a directory',
@@ -887,6 +888,8 @@ def _run(args) -> int:
         kwargs['overwrite'] = True
     if getattr(args, 'name_template', None) is not None:
         kwargs['name_template'] = args.name_template
+    if getattr(args, 'dir_template', None):
+        kwargs['dir_template'] = args.dir_template
     if getattr(args, 'no_metadata', False):
         kwargs['embed_metadata'] = False
     if getattr(args, 'no_artwork', False):
@@ -1021,6 +1024,8 @@ def _radio(args) -> int:
         kwargs['video_quality'] = args.video_quality
     if getattr(args, 'name_template', None):
         kwargs['name_template'] = validate_name_template(args.name_template)
+    if getattr(args, 'dir_template', None):
+        kwargs['dir_template'] = args.dir_template
     if getattr(args, 'fetch_lyrics', True) is False:
         kwargs['fetch_lyrics'] = False
     if getattr(args, 'relogin', False):
@@ -1236,7 +1241,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         default="subplayback",
         help="Playback dispatch source (default: subplayback).",
     )
-    run.add_argument("-o", "--out", help="Output file path (single track) or directory (album/playlist/batch; default dir: out).")
+    run.add_argument("-o", "--out", help="Output file path (single track) or directory (album/playlist/batch; default dir: downloads).")
     run.add_argument("--overwrite", action="store_true", help="Overwrite existing output files instead of refusing.")
     run.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
     run.add_argument(

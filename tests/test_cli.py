@@ -114,7 +114,7 @@ class CliStoreStateTests(unittest.TestCase):
         calls = []
 
         def fake_run(self, url, quality='alac', out=None, *, spck=None, seed=None,
-                     store_state=None, source='subplayback', session_path=None, cert_path=None):
+                     store_state=None, source='subplayback', session_path=None, cert_path=None, **kwargs):
             calls.append({'url': url, 'quality': quality, 'out': out, 'store_state': store_state, 'source': source})
             return {'done': True}
 

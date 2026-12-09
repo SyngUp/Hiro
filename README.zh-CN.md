@@ -72,7 +72,7 @@ hiro doctor
 
 ### 专辑与歌单
 
-下载整张专辑或歌单时，指定输出目录路径（默认文件命名格式为 `{artist} - {title}`；省略 `-o` 时默认输出至 `out` 目录）：
+下载整张专辑或歌单时，指定输出目录路径（默认文件命名格式为 `{disc}-{track:02d} {title}`；省略 `-o` 时专辑/艺人输出至 `downloads/<album_artist>/<album>/`，歌单与单曲直链保持 `downloads/` 平铺）：
 
 ```bash
 # 下载整张专辑至指定目录
@@ -129,7 +129,7 @@ hiro run "<URL>" --quality audio-HE-stereo-64
 hiro run "https://music.apple.com/cn/music-video/example-video/1270000000" --video-quality 1080p -o mv.m4v
 ```
 
-可选清晰度包括：`best`（默认）、`1080p`、`720p`、`480p`、`sd`、`hdmv`、`sdmv`。
+可选清晰度包括：`best`（默认）、`1080p`、`720p`、`480p`、`sd`、`hdmv`、`sdmv`。省略 `-o` 时视频默认输出至 `downloads/music-videos/`。
 
 ### 电台与广播节目
 
@@ -154,7 +154,7 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 ### 输出命名与元数据
 
-批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{artist} - {title}`）。可用占位字段包括：`artist`、`title`、`album`、`track`、`disc`、`year`、`adam_id`。
+批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`track`、`disc`、`year`、`adam_id`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`）；歌单与单曲直链保持 `downloads/` 平铺。
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
@@ -184,7 +184,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 
 | 选项 | 说明 |
 |---|---|
-| `-o, --out <path>` | 单曲输出文件路径，或专辑/歌单/批量输出目录（默认目录：`out`） |
+| `-o, --out <path>` | 单曲输出文件路径，或专辑/歌单/批量输出目录（默认目录：`downloads`） |
 | `--overwrite` | 覆盖已存在的输出文件（默认拒绝覆盖） |
 | `--concurrency <N>` | 分段下载并发数，取值范围 `1`–`8`（默认：`4`） |
 | `--relogin` | 会话过期时自动重新登录一次（需配合 `--email` 与 `--password-file`，不缓存密码） |

@@ -14,10 +14,17 @@ from .m3u8 import QUALITIES, is_audio_group_quality, validate_audio_group_name
 STORE_HOST = 'music.apple.com'
 SUPPORTED_KINDS = ('album', 'song', 'playlist', 'artist', 'music-video', 'station')
 SUPPORTED_QUALITIES = QUALITIES
-DEFAULT_NAME_TEMPLATE = '{artist} - {title}'
+DEFAULT_NAME_TEMPLATE = '{disc}-{track:02d} {title}'
+DEFAULT_DIR_TEMPLATE = '{album_artist}/{album}'
+DEFAULT_PLAYLIST_DIR_TEMPLATE = 'playlists/{playlist}'
 NAME_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
     'track', 'disc', 'year', 'id', 'adam_id', 'genre',
+})
+DIR_TEMPLATE_FIELDS = frozenset({
+    'title', 'artist', 'album', 'album_artist',
+    'track', 'disc', 'year', 'id', 'adam_id', 'genre',
+    'playlist', 'playlist_artist',
 })
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WHITESPACE_RE = re.compile(r'\s+')
@@ -257,6 +264,41 @@ def validate_name_template(template: str) -> str:
     return template
 
 
+def validate_dir_template(template: str) -> str:
+    """Validate a directory template (relative path pattern) and its placeholders."""
+    if not isinstance(template, str) or not template.strip():
+        raise ConfigError('empty --dir-template')
+    if '\\' in template:
+        raise ConfigError('--dir-template must use "/" separators, not backslashes', template=template)
+    if template.startswith('/'):
+        raise ConfigError('--dir-template must be a relative path', template=template)
+    for segment in template.split('/'):
+        if segment.strip() in ('.', '..'):
+            raise ConfigError('--dir-template must not contain "." or ".." path segments', template=template)
+    try:
+        parsed = list(Formatter().parse(template))
+    except ValueError as exc:
+        raise ConfigError(f'invalid --dir-template syntax: {exc}', template=template) from exc
+    for _literal, field_name, _format_spec, _conv in parsed:
+        if field_name is None:
+            continue
+        if not field_name or '.' in field_name or '[' in field_name:
+            raise ConfigError(
+                f'unsupported placeholder {{{field_name}}} in --dir-template; '
+                f"allowed fields: {', '.join(sorted(DIR_TEMPLATE_FIELDS))}",
+                template=template,
+                field=field_name,
+            )
+        if field_name not in DIR_TEMPLATE_FIELDS:
+            raise ConfigError(
+                f'unknown placeholder {{{field_name}}} in --dir-template; '
+                f"allowed fields: {', '.join(sorted(DIR_TEMPLATE_FIELDS))}",
+                template=template,
+                field=field_name,
+            )
+    return template
+
+
 def sanitize_filename(value: str, *, max_length: int = 180) -> str:
     """Sanitize a filename stem for safe cross-platform (Windows/POSIX) use."""
     cleaned = _INVALID_FILENAME_RE.sub('_', str(value or ''))
@@ -266,6 +308,67 @@ def sanitize_filename(value: str, *, max_length: int = 180) -> str:
     if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
         cleaned = cleaned + '_'
     return cleaned
+
+
+def format_dir_name(track, *, template: str = DEFAULT_DIR_TEMPLATE) -> str:
+    """Render a sanitized relative directory path from metadata and a --dir-template pattern."""
+    tmpl = validate_dir_template(template)
+
+    def _get(name: str, default=''):
+        if isinstance(track, dict):
+            return track.get(name, default)
+        return getattr(track, name, default)
+
+    title = str(_get('title', '') or '').strip()
+    artist = str(_get('artist', '') or '').strip()
+    album = str(_get('album', '') or '').strip()
+    album_artist = str(_get('album_artist', '') or artist).strip()
+    genre = str(_get('genre', '') or '').strip()
+    raw_year = str(_get('year', '') or '').strip()
+    track_num = _get('track_number', None)
+    disc_num = _get('disc_number', None)
+    playlist = str(_get('playlist', '') or _get('playlistName', '') or album).strip()
+    playlist_artist = str(_get('playlist_artist', '') or _get('playlistCuratorName', '') or '').strip()
+    adam_id = str(_get('adam_id', '') or _get('id', '') or '').strip()
+    values = {
+        'title': title,
+        'artist': artist,
+        'album': album,
+        'album_artist': album_artist,
+        'track': track_num,
+        'disc': disc_num,
+        'year': raw_year,
+        'id': adam_id,
+        'adam_id': adam_id,
+        'genre': genre,
+        'playlist': playlist,
+        'playlist_artist': playlist_artist,
+    }
+    pieces: list[str] = []
+    for literal, field_name, format_spec, conv in Formatter().parse(tmpl):
+        if literal:
+            pieces.append(literal)
+        if field_name is None:
+            continue
+        val = values.get(field_name, '')
+        if val is None:
+            val = ''
+        if conv == 's':
+            val = str(val)
+        elif conv == 'r':
+            val = repr(val)
+        elif conv == 'a':
+            val = ascii(val)
+        try:
+            pieces.append(sanitize_filename(str(format(val, format_spec or ''))))
+        except (ValueError, TypeError) as exc:
+            raise ConfigError(
+                f'invalid format specifier {{{field_name}:{format_spec}}} in --dir-template: {exc}',
+                template=tmpl,
+            ) from exc
+    rendered = ''.join(pieces)
+    segments = [sanitize_filename(part) for part in rendered.split('/')]
+    return '/'.join(part for part in segments if part)
 
 
 def _clean_template_separators(text: str) -> str:
@@ -310,15 +413,22 @@ def format_track_filename(
     track_num = _get('track_number', None)
     disc_num = _get('disc_number', None)
 
+    def _as_positive_int(value):
+        if value is None or value == '' or isinstance(value, bool):
+            return None
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
     if tmpl == DEFAULT_NAME_TEMPLATE:
-        if artist and title:
-            rendered = f'{artist} - {title}'
-        elif title:
+        track_index = _as_positive_int(track_num)
+        if track_index is None:
             rendered = title
-        elif artist and adam_id:
-            rendered = f'{artist} - {adam_id}'
         else:
-            rendered = artist or adam_id
+            disc_index = _as_positive_int(disc_num) or 1
+            rendered = f'{disc_index}-{track_index:02d} {title}'
     else:
         values = {
             'title': title,

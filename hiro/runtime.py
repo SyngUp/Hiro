@@ -115,13 +115,16 @@ from .subplayback import (
 )
 from .tokens import scrape_developer_token
 from .urls import (
+    DEFAULT_DIR_TEMPLATE,
     DEFAULT_NAME_TEMPLATE,
     StoreLink,
+    format_dir_name,
     format_track_filename,
     parse_link,
     parse_track_selection,
     sanitize_filename,
     select_tracks,
+    validate_dir_template,
     validate_name_template,
     validate_quality,
     validate_quality_priority,
@@ -1725,6 +1728,7 @@ class Runtime:
                 concurrency=concurrency,
                 track_limit=track_limit,
                 name_template=name_template,
+                dir_template=dir_template,
                 fetch_lyrics=fetch_lyrics,
                 source=source,
                 lease=lease,
@@ -1735,6 +1739,8 @@ class Runtime:
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
             validate_name_template(name_template)
+        if dir_template is not None:
+            validate_dir_template(dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state, source=source,
@@ -1775,6 +1781,12 @@ class Runtime:
             _, cert_info = self._ensure_run_certificate(ctx)
             collection = self._resolve_catalog(ctx, link)
             selected = select_tracks(collection.tracks, tracks)
+            collection_dir = out_dir
+            if selected:
+                collection_dir = _track_output_dir(
+                    out_dir, selected[0], collection.kind,
+                    is_default=(out is None), dir_template=dir_template,
+                )
             _log.info(
                 'catalog: {} {} ({}) -> {}/{} tracks via {}',
                 collection.kind,
@@ -1793,7 +1805,7 @@ class Runtime:
                     self._start_lease(ctx)
                 for pos, track in enumerate(selected, 1):
                     self._renew_lease_if_needed(ctx)
-                    target = _unique_batch_target(out_dir, track, effective_template, used_names)
+                    target = _unique_batch_target(collection_dir, track, effective_template, used_names)
                     _log.info(
                         'track {}/{}: id={}{} -> {}',
                         pos,
@@ -1852,7 +1864,7 @@ class Runtime:
                         })
             finally:
                 lease_summary = self._stop_lease(ctx)
-            playlist_path = _write_batch_playlist(out_dir, succeeded, ctx)
+            playlist_path = _write_batch_playlist(collection_dir, succeeded, ctx)
             _log.info(
                 'batch done: {}/{} succeeded, {} failed (dir={})',
                 len(succeeded),
@@ -1870,7 +1882,7 @@ class Runtime:
                 },
                 'quality': quality,
                 'name_template': effective_template,
-                'output_dir': str(out_dir),
+                'output_dir': str(collection_dir),
                 'total': len(selected),
                 'succeeded_count': len(succeeded),
                 'failed_count': len(failed),
@@ -1955,6 +1967,7 @@ class Runtime:
         concurrency: int = DEFAULT_CONCURRENCY,
         track_limit: int = DEFAULT_RADIO_TRACK_LIMIT,
         name_template: str | None = None,
+        dir_template: str | None = None,
         fetch_lyrics: bool = True,
         source: str = 'subplayback',
         lease: bool = False,
@@ -1970,6 +1983,8 @@ class Runtime:
         limit_val = validate_radio_track_limit(track_limit)
         if name_template is not None:
             validate_name_template(name_template)
+        if dir_template is not None:
+            validate_dir_template(dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state,
@@ -2073,7 +2088,7 @@ class Runtime:
                 else:
                     raise
 
-            planned_dir = Path('out') if out is None else Path(out).expanduser()
+            planned_dir = Path('downloads') if out is None else Path(out).expanduser()
             if list_variants or dry_run:
                 return {
                     'mode': 'list-variants' if list_variants else 'dry-run',
@@ -2111,7 +2126,13 @@ class Runtime:
                     self._start_lease(ctx)
                 for pos, track in enumerate(tracks, 1):
                     self._renew_lease_if_needed(ctx)
-                    target = _unique_batch_target(out_dir, track, effective_template, local_used_names)
+                    target = _unique_batch_target(
+                        _track_output_dir(
+                            out_dir, track, 'playlist',
+                            is_default=(out is None), dir_template=dir_template,
+                        ),
+                        track, effective_template, local_used_names,
+                    )
                     _log.info(
                         'track {}/{}: id={}{} -> {}',
                         pos,
@@ -2529,6 +2550,7 @@ class Runtime:
         failed: list[dict] = []
         collections: list[dict] = []
         queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
+        queue_dirs: list[Path] = []
         station_links: list[StoreLink] = []
         parsed_links: list[StoreLink] = []
 
@@ -2593,10 +2615,17 @@ class Runtime:
                         track_id=track.adam_id,
                     )
                     queue.append((track_link, track.adam_id, track, track.kind))
+                    queue_dirs.append(
+                        _track_output_dir(
+                            out_dir, track, collection.kind,
+                            is_default=(out is None), dir_template=dir_template,
+                        )
+                    )
             else:
                 adam_id = link.track_id or link.resource_id
                 single_meta = self._resolve_song_meta(ctx, link, adam_id)
                 queue.append((link, adam_id, single_meta, link.kind))
+                queue_dirs.append(out_dir)
 
         prefetch_pairs = [
             (track_link, adam_id)
@@ -2610,11 +2639,12 @@ class Runtime:
         try:
             if queue:
                 self._start_lease(ctx)
-            for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
+            def _run_queue_item(pos, track_link, adam_id, track_meta, kind):
                 self._renew_lease_if_needed(ctx)
                 title = track_meta.title if track_meta is not None else ''
                 naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
-                target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
+                with names_lock:
+                    target = _unique_batch_target(queue_dirs[pos - 1], naming_track, effective_template, used_names)
                 _log.info(
                     'track {}/{}: id={}{} -> {}',
                     pos,
@@ -2691,6 +2721,7 @@ class Runtime:
                     concurrency=concurrency,
                     track_limit=limit_val,
                     name_template=name_template,
+                    dir_template=dir_template,
                     fetch_lyrics=fetch_lyrics,
                     source=source,
                     lease=lease,
@@ -3095,9 +3126,8 @@ def _resolve_single_output(
     name_template: str | None = None,
 ) -> Path:
     if out is None:
-        if name_template is not None:
-            return Path(_track_filename(adam_id, kind, track=track, name_template=name_template))
-        return Path('out.mp4')
+        base = Path('downloads/music-videos') if kind in ('music-video', 'music-videos') else Path('downloads')
+        return base / _track_filename(adam_id, kind, track=track, name_template=name_template)
     raw = str(out)
     path = Path(raw).expanduser()
     if raw.endswith(('/', '\\')) or path.is_dir():
@@ -3107,7 +3137,7 @@ def _resolve_single_output(
 
 
 def _resolve_batch_output_dir(out: str | None) -> Path:
-    target = Path('out') if out is None else Path(out).expanduser()
+    target = Path('downloads') if out is None else Path(out).expanduser()
     if target.exists() and not target.is_dir():
         raise ConfigError(
             'output path for album/playlist/batch download must be a directory',
@@ -3115,6 +3145,27 @@ def _resolve_batch_output_dir(out: str | None) -> Path:
         )
     target.mkdir(parents=True, exist_ok=True)
     return target
+
+
+def _track_output_dir(
+    base: Path,
+    track: CatalogTrack,
+    collection_kind: str,
+    *,
+    is_default: bool,
+    dir_template: str | None = None,
+) -> Path:
+    """Resolve a collection track's directory, applying the album/artist template only for default output."""
+    if not is_default:
+        return base
+    if collection_kind in ('music-video', 'music-videos'):
+        return base / 'music-videos'
+    if collection_kind in ('album', 'artist'):
+        template = DEFAULT_DIR_TEMPLATE if dir_template is None else dir_template
+        name = format_dir_name(track, template=template)
+        if name:
+            return base / name
+    return base
 
 
 def _normalize_run_source(source: str) -> str:
