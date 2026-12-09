@@ -346,8 +346,26 @@ class StoreClient:
             if not isinstance(result, dict):
                 raise StoreError('store authentication response is not a dictionary')
             action = result.get('action') or {}
-            accepted = bool(result.get('m-allowed')) and action.get('kind') == 'SetUserAndReset'
+            # The native endpoint may confirm a session directly (m-allowed
+            # plus dsPersonId/passwordToken) without a SetUserAndReset action.
+            accepted = bool(result.get('m-allowed')) and (
+                action.get('kind') == 'SetUserAndReset' or not action
+            )
             if accepted and 'dsPersonId' in result and 'passwordToken' in result:
+                body_cookies = result.get('cookies')
+                if isinstance(body_cookies, dict):
+                    for cname, cdata in body_cookies.items():
+                        if not isinstance(cdata, dict):
+                            continue
+                        cvalue = cdata.get('value')
+                        if not isinstance(cvalue, str) or not cvalue:
+                            continue
+                        cdomain = str(cdata.get('domain') or urlparse(url).hostname or '')
+                        cpath = str(cdata.get('path') or '/')
+                        expires = _parse_cookie_time(str(cdata.get('expires') or ''))
+                        with jar._lock:
+                            jar.cookies = [c for c in jar.cookies if c.name != cname or c.domain != cdomain]
+                            jar.cookies.append(Cookie(name=cname, value=cvalue, domain=cdomain, path=cpath, expires=expires))
                 storefront = _header(_response_headers(response), 'x-set-apple-store-front')
                 if not storefront:
                     storefront = _header(_response_headers(response), 'x-apple-store-front') or self.storefront
