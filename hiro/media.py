@@ -419,6 +419,25 @@ class TrackMetadata:
     lyrics: str = ''
     artwork: bytes | None = None
     artwork_mime: str = ''
+    sort_title: str = ''
+    sort_artist: str = ''
+    sort_album: str = ''
+    sort_album_artist: str = ''
+    sort_composer: str = ''
+    copyright: str = ''
+    publisher: str = ''
+    purchase_date: str = ''
+    track_title: str = ''
+    comment: str = ''
+    upc: str = ''
+    isrc: str = ''
+    rating: int = 0
+    catalog_id: int = 0
+    playlist_id: int = 0
+    artist_id: int = 0
+    composer_id: int = 0
+    genre_id: int = 0
+    storefront_id: int = 0
 
     def is_empty(self) -> bool:
         """Return ``True`` if no metadata tags or cover artwork are populated."""
@@ -435,6 +454,25 @@ class TrackMetadata:
             self.composer,
             self.lyrics,
             self.artwork,
+            self.sort_title,
+            self.sort_artist,
+            self.sort_album,
+            self.sort_album_artist,
+            self.sort_composer,
+            self.copyright,
+            self.publisher,
+            self.purchase_date,
+            self.track_title,
+            self.comment,
+            self.upc,
+            self.isrc,
+            self.rating,
+            self.catalog_id,
+            self.playlist_id,
+            self.artist_id,
+            self.composer_id,
+            self.genre_id,
+            self.storefront_id,
         ))
 
 
@@ -489,6 +527,45 @@ def _build_data_atom(data_type: int, value: bytes) -> bytes:
     return _pack_box(b'data', payload)
 
 
+DATA_TYPE_UTF8 = 1
+DATA_TYPE_INT = 21
+FREE_FORM_MEAN = 'com.apple.iTunes'
+_MP4_INT32_MAX = 0x7FFFFFFF
+_MP4_INT64_MAX = 0x7FFFFFFFFFFFFFFF
+
+
+def _build_freeform_atom(name: str, value: str) -> bytes:
+    """Build a ``----`` freeform atom (mean/name/data) carrying a text value."""
+    mean = _pack_box(b'mean', b'\x00\x00\x00\x00' + FREE_FORM_MEAN.encode('utf-8'))
+    label = _pack_box(b'name', b'\x00\x00\x00\x00' + name.encode('utf-8'))
+    data = _build_data_atom(DATA_TYPE_UTF8, value.encode('utf-8'))
+    return _pack_box(b'----', mean + label + data)
+
+
+def _build_integer_atom(value: int, minimum_bytes: int = 4) -> bytes:
+    """Build a big-endian signed integer ``data`` atom, widening past i32::MAX.
+
+    Catalog IDs (``cnID``/``atID``) of newer entries exceed the 32-bit range the
+    original tag writer assumed, so values above ``2**31 - 1`` are stored as
+    8-byte big-endian integers instead of being truncated or rejected.
+    """
+    if value < 0:
+        raise MediaError('MP4 integer atom must be non-negative', value=value)
+    if value > _MP4_INT64_MAX:
+        raise MediaError('MP4 integer atom exceeds 8-byte signed limit', value=value)
+    width = max(4, int(minimum_bytes))
+    if value > _MP4_INT32_MAX:
+        width = max(width, 8)
+    return _build_data_atom(DATA_TYPE_INT, value.to_bytes(width, 'big'))
+
+
+def _build_byte_atom(value: int) -> bytes:
+    """Build a single-byte integer ``data`` atom (advisory rating, media kind)."""
+    if not 0 <= value <= 0xFF:
+        raise MediaError('MP4 byte atom exceeds limit', value=value)
+    return _build_data_atom(DATA_TYPE_INT, bytes((value,)))
+
+
 def build_ilst_box(metadata: TrackMetadata) -> bytes:
     """Build an iTunes-compatible MP4 ilst box from TrackMetadata."""
     items: list[bytes] = []
@@ -502,6 +579,16 @@ def build_ilst_box(metadata: TrackMetadata) -> bytes:
         (b'\xa9gen', metadata.genre),
         (b'\xa9wrt', metadata.composer),
         (b'\xa9lyr', metadata.lyrics),
+        (b'sonm', metadata.sort_title),
+        (b'soar', metadata.sort_artist),
+        (b'soal', metadata.sort_album),
+        (b'soaa', metadata.sort_album_artist),
+        (b'soco', metadata.sort_composer),
+        (b'cprt', metadata.copyright),
+        (b'\xa9pub', metadata.publisher),
+        (b'purd', metadata.purchase_date),
+        (b'\xa9trk', metadata.track_title),
+        (b'\xa9cmt', metadata.comment),
     )
     for atom, raw_value in text_fields:
         text = (raw_value or '').strip() if atom != b'\xa9lyr' else (raw_value or '').strip('\r\n')
@@ -522,6 +609,26 @@ def build_ilst_box(metadata: TrackMetadata) -> bytes:
         img_type = detect_image_type(metadata.artwork, metadata.artwork_mime)
         if img_type is not None:
             items.append(_pack_box(b'covr', _build_data_atom(img_type, bytes(metadata.artwork))))
+
+    integer_fields = (
+        (b'cnID', metadata.catalog_id, 4),
+        (b'plID', metadata.playlist_id, 8),
+        (b'atID', metadata.artist_id, 4),
+        (b'cmID', metadata.composer_id, 4),
+        (b'geID', metadata.genre_id, 4),
+        (b'sfID', metadata.storefront_id, 4),
+    )
+    for atom, number, minimum in integer_fields:
+        if number:
+            items.append(_pack_box(atom, _build_integer_atom(int(number), minimum)))
+
+    if metadata.rating:
+        items.append(_pack_box(b'rtng', _build_byte_atom(int(metadata.rating))))
+
+    for freeform_name, freeform_value in (('BARCODE', metadata.upc), ('ISRC', metadata.isrc)):
+        freeform_text = (freeform_value or '').strip()
+        if freeform_text:
+            items.append(_build_freeform_atom(freeform_name, freeform_text))
 
     return _pack_box(b'ilst', b''.join(items))
 

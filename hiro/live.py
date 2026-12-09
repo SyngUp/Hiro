@@ -8,7 +8,9 @@ import json
 import plistlib
 import re
 import struct
+import threading
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1298,18 +1300,59 @@ def extract_dispatch_metadata(document: dict | None, adam_id: str = '') -> Catal
     )
 
 
+_MAX_ARTWORK_TOKEN = '10000x0w-999'
+_ARTWORK_THUMB_RE = re.compile(r'^https?://is\d-ssl\.mzstatic\.com/image/thumb')
+_ARTWORK_ORIGINAL_BASE = 'https://a5.mzstatic.com/us/r1000/0'
+
+
+def _max_artwork_url(url: str) -> str:
+    """Rewrite an artwork URL to request the largest rendition (``10000x0w-999``)."""
+    if '{w}x{h}' in url:
+        return re.sub(r'\{w\}x\{h\}[^/?#]*', _MAX_ARTWORK_TOKEN + '.jpg', url, count=1)
+    match = _LOOKUP_ARTWORK_DIM_RE.search(url)
+    if match is not None:
+        return url[:match.start()] + '/' + _MAX_ARTWORK_TOKEN + '.jpg'
+    return url
+
+
+def _original_artwork_url(url: str) -> str:
+    """Rewrite a thumbnail URL to the un-resampled master rendition."""
+    rewritten = _ARTWORK_THUMB_RE.sub(_ARTWORK_ORIGINAL_BASE, url, count=1)
+    if rewritten == url:
+        return url
+    head, separator, _tail = rewritten.rpartition('/')
+    return head if separator else rewritten
+
+
 def format_artwork_url(
     template: str,
-    size: int = DEFAULT_ARTWORK_SIZE,
+    size: int | str = DEFAULT_ARTWORK_SIZE,
     *,
     max_width: int = 0,
     max_height: int = 0,
+    variant: str = '',
 ) -> str:
-    """Expand an artwork URL template ({w}/{h}/{f}) or lookup dimension suffix to concrete dimensions."""
+    """Expand an artwork URL template ({w}/{h}/{f}) or lookup dimension suffix to concrete dimensions.
+
+    ``size='max'`` (or ``variant='max'``) asks for the maximum-resolution
+    rendition (``10000x0w-999``) instead of a square resize; ``variant='original'``
+    rewrites an ``is*-ssl`` thumbnail URL to the master image and drops the
+    size/file segment.
+    """
     if not isinstance(template, str) or not template.strip():
         return ''
     url = template.strip()
-    target = max(1, int(size or DEFAULT_ARTWORK_SIZE))
+    mode = (variant or '').strip().lower()
+    if isinstance(size, str) and size.strip().lower() == 'max':
+        mode = 'max'
+    if mode == 'original':
+        return _original_artwork_url(url)
+    if mode == 'max':
+        return _max_artwork_url(url)
+    try:
+        target = max(1, int(size or DEFAULT_ARTWORK_SIZE))
+    except (TypeError, ValueError):
+        target = DEFAULT_ARTWORK_SIZE
     width = min(target, max_width) if max_width > 0 else target
     height = min(target, max_height) if max_height > 0 else target
     if '{w}' in url or '{h}' in url or '{f}' in url:
@@ -1336,18 +1379,8 @@ def _response_header(response, name: str) -> str:
     return ''
 
 
-def fetch_artwork(
-    http,
-    artwork_url: str,
-    *,
-    size: int = DEFAULT_ARTWORK_SIZE,
-    max_width: int = 0,
-    max_height: int = 0,
-) -> tuple[bytes, str] | None:
-    """Download cover artwork bytes and MIME type; returns None on invalid/failed response."""
-    concrete = format_artwork_url(artwork_url, size=size, max_width=max_width, max_height=max_height)
-    if not concrete:
-        return None
+def _fetch_concrete_artwork(http, concrete: str) -> tuple[bytes, str] | None:
+    """Download one already-expanded artwork URL; None on invalid/failed response."""
     response = http(concrete, b'', {'Accept': 'image/*'}, 'GET')
     if response.status != 200 or not response.body:
         return None
@@ -1357,6 +1390,165 @@ def fetch_artwork(
         return None
     normalized_mime = 'image/png' if img_type == 14 else 'image/jpeg'
     return bytes(response.body), normalized_mime
+
+
+def _fallback_artwork_url(artwork_url: str, size, max_width: int, max_height: int) -> str:
+    """Return the square-resize URL used when a ``max``/``original`` request fails."""
+    fallback_size = size if isinstance(size, int) else DEFAULT_ARTWORK_SIZE
+    return format_artwork_url(
+        artwork_url, size=fallback_size, max_width=max_width, max_height=max_height
+    )
+
+
+def _fetch_artwork_variant(
+    http,
+    artwork_url: str,
+    *,
+    size,
+    max_width: int,
+    max_height: int,
+    variant: str,
+) -> tuple[bytes, str] | None:
+    """Fetch one artwork rendition, falling back to the sized URL on failure."""
+    concrete = format_artwork_url(
+        artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+    )
+    if not concrete:
+        return None
+    fetched = _fetch_concrete_artwork(http, concrete)
+    if fetched is not None:
+        return fetched
+    fallback = _fallback_artwork_url(artwork_url, size, max_width, max_height)
+    if fallback and fallback != concrete:
+        return _fetch_concrete_artwork(http, fallback)
+    return None
+
+
+def fetch_artwork(
+    http,
+    artwork_url: str,
+    *,
+    size: int | str = DEFAULT_ARTWORK_SIZE,
+    max_width: int = 0,
+    max_height: int = 0,
+    variant: str = '',
+) -> tuple[bytes, str] | None:
+    """Download cover artwork bytes and MIME type; returns None on invalid/failed response."""
+    return _fetch_artwork_variant(
+        http, artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+    )
+
+
+class CoverCache:
+    """Thread-safe in-process cache that de-duplicates cover artwork downloads.
+
+    Concurrent lookups of the same concrete artwork URL issue exactly one HTTP
+    request: the first caller fetches while the others wait on an event and then
+    read the stored result.  Misses are cached as well, so a broken URL is not
+    re-fetched for every track of the same album.
+    """
+
+    def __init__(self, max_entries: int = 64) -> None:
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[bytes, str] | None] = OrderedDict()
+        self._pending: dict[str, threading.Event] = {}
+        self._max_entries = max(1, int(max_entries))
+        self._hits = 0
+        self._misses = 0
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        """Drop every cached entry (in-flight requests are unaffected)."""
+        with self._lock:
+            self._entries.clear()
+
+    def stats(self) -> dict[str, int]:
+        """Return counters: ``hits``, ``misses``, and ``entries``."""
+        with self._lock:
+            return {'hits': self._hits, 'misses': self._misses, 'entries': len(self._entries)}
+
+    def get(
+        self,
+        http,
+        artwork_url: str,
+        *,
+        size: int | str = DEFAULT_ARTWORK_SIZE,
+        max_width: int = 0,
+        max_height: int = 0,
+        variant: str = '',
+    ) -> tuple[bytes, str] | None:
+        """Return artwork bytes for ``artwork_url``, fetching at most once."""
+        key = format_artwork_url(
+            artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+        )
+        if not key:
+            return None
+        while True:
+            with self._lock:
+                if key in self._entries:
+                    value = self._entries[key]
+                    self._entries.move_to_end(key)
+                    self._hits += 1
+                    return value
+                pending = self._pending.get(key)
+                owner = pending is None
+                if pending is None:
+                    pending = threading.Event()
+                    self._pending[key] = pending
+            if not owner:
+                pending.wait()
+                continue
+            fetched: tuple[bytes, str] | None = None
+            failure: BaseException | None = None
+            try:
+                fetched = _fetch_artwork_variant(
+                    http,
+                    artwork_url,
+                    size=size,
+                    max_width=max_width,
+                    max_height=max_height,
+                    variant=variant,
+                )
+            except BaseException as exc:
+                failure = exc
+            with self._lock:
+                self._pending.pop(key, None)
+                if failure is None:
+                    self._store(key, fetched)
+                    if fetched is None:
+                        self._misses += 1
+                pending.set()
+            if failure is not None:
+                raise failure
+            return fetched
+
+    def _store(self, key: str, value: tuple[bytes, str] | None) -> None:
+        self._entries[key] = value
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+
+COVER_CACHE = CoverCache()
+
+
+def fetch_artwork_cached(
+    cache: CoverCache,
+    http,
+    artwork_url: str,
+    *,
+    size: int | str = DEFAULT_ARTWORK_SIZE,
+    max_width: int = 0,
+    max_height: int = 0,
+    variant: str = '',
+) -> tuple[bytes, str] | None:
+    """Fetch artwork through a shared ``CoverCache`` (one request per album cover)."""
+    return cache.get(
+        http, artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+    )
 
 
 def fetch_amp_lyrics(
@@ -1402,51 +1594,296 @@ def fetch_amp_lyrics(
     }
 
 
-def parse_ttml_lyrics(ttml: str) -> str:
-    """Convert an AMP TTML XML lyrics document into clean newline-separated plain text."""
+@dataclass(frozen=True)
+class TtmlSegment:
+    """One text run of a TTML lyric line, optionally carrying word timing."""
+    text: str
+    begin_ms: int | None = None
+    end_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class TtmlLine:
+    """One ``<p>`` lyric line with its timing, word segments, and translation extras."""
+    text: str
+    begin_ms: int | None = None
+    end_ms: int | None = None
+    segments: tuple[TtmlSegment, ...] = ()
+    key: str = ''
+    translation: str = ''
+    transliteration: str = ''
+
+
+@dataclass(frozen=True)
+class TtmlLyrics:
+    """A parsed TTML lyric document grouped into stanzas (one per ``<div>``)."""
+    stanzas: tuple[tuple[TtmlLine, ...], ...] = ()
+    language: str = ''
+    translation_type: str = ''
+    source: str = ''
+
+    @property
+    def lines(self) -> tuple[TtmlLine, ...]:
+        """Flatten every stanza into one line sequence."""
+        return tuple(line for stanza in self.stanzas for line in stanza)
+
+    def is_empty(self) -> bool:
+        """Return ``True`` when no lyric line was parsed."""
+        return not self.stanzas
+
+
+LYRICS_FORMATS = ('plain', 'lrc', 'karaoke', 'ttml')
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit('}', 1)[-1] if '}' in tag else tag
+
+
+def _ttml_attr(element, name: str) -> str:
+    """Read an attribute by local name, ignoring any XML namespace prefix."""
+    value = element.get(name)
+    if value:
+        return value.strip()
+    for attr_name, attr_value in element.attrib.items():
+        if attr_value and _local_tag(attr_name) == name:
+            return attr_value.strip()
+    return ''
+
+
+def _ttml_ms(value: str | None) -> int | None:
+    """Convert a TTML clock value to milliseconds (``hh:mm:ss.mmm``, ``12.5s``, ``250ms``)."""
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith('ms'):
+            return int(round(float(text[:-2])))
+        if text.endswith('s'):
+            return int(round(float(text[:-1]) * 1000))
+        fields = text.split(':')
+        if len(fields) == 3:
+            return int(round((int(fields[0]) * 3600 + int(fields[1]) * 60 + float(fields[2])) * 1000))
+        if len(fields) == 2:
+            return int(round((int(fields[0]) * 60 + float(fields[1])) * 1000))
+        return int(round(float(text) * 1000))
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_text(value: str) -> str:
+    return ' '.join((value or '').split())
+
+
+def _index_extra_text(element, target: dict[str, str]) -> None:
+    """Record ``<text for="...">`` (or the element itself) under its line key."""
+    for child in element.iter():
+        if _local_tag(child.tag) != 'text':
+            continue
+        key = _ttml_attr(child, 'for')
+        if key and key not in target:
+            target[key] = _normalize_text(''.join(child.itertext()))
+    key = _ttml_attr(element, 'for')
+    if key and key not in target:
+        target[key] = _normalize_text(''.join(element.itertext()))
+
+
+def _collect_lyrics_extras(root) -> tuple[dict[str, str], dict[str, str], str]:
+    """Index ``<translation>``/``<transliteration>`` lines by their ``for`` key."""
+    translations: dict[str, str] = {}
+    transliterations: dict[str, str] = {}
+    translation_type = ''
+    for element in root.iter():
+        name = _local_tag(element.tag)
+        if name == 'translations':
+            translation_type = translation_type or _ttml_attr(element, 'type')
+        elif name == 'translation':
+            translation_type = translation_type or _ttml_attr(element, 'type')
+            _index_extra_text(element, translations)
+        elif name == 'transliteration':
+            _index_extra_text(element, transliterations)
+    return translations, transliterations, translation_type
+
+
+def _parse_ttml_line(
+    paragraph,
+    translations: dict[str, str],
+    transliterations: dict[str, str],
+) -> TtmlLine:
+    """Walk one ``<p>`` once, collecting ``text``/``tail`` runs (no nested-span duplicates)."""
+    parts: list[TtmlSegment] = []
+
+    def collect(element) -> None:
+        timed = _local_tag(element.tag) == 'span'
+        begin = _ttml_ms(element.get('begin')) if timed else None
+        end = _ttml_ms(element.get('end')) if timed else None
+        if element.text:
+            parts.append(TtmlSegment(element.text, begin, end))
+        for child in element:
+            if _local_tag(child.tag) == 'br':
+                parts.append(TtmlSegment('\n'))
+            else:
+                collect(child)
+            if child.tail:
+                if parts:
+                    previous = parts[-1]
+                    parts[-1] = TtmlSegment(previous.text + child.tail, previous.begin_ms, previous.end_ms)
+                else:
+                    parts.append(TtmlSegment(child.tail))
+
+    collect(paragraph)
+    key = _ttml_attr(paragraph, 'key')
+    return TtmlLine(
+        text=''.join(part.text for part in parts),
+        begin_ms=_ttml_ms(paragraph.get('begin')),
+        end_ms=_ttml_ms(paragraph.get('end')),
+        segments=tuple(parts),
+        key=key,
+        translation=translations.get(key, '') if key else '',
+        transliteration=transliterations.get(key, '') if key else '',
+    )
+
+
+def parse_ttml(ttml: str) -> TtmlLyrics:
+    """Parse a TTML lyric document into timed lines, stanzas, and translation extras."""
     if not isinstance(ttml, str) or not ttml.strip():
-        return ''
+        return TtmlLyrics()
     try:
         root = ET.fromstring(ttml.strip())
     except ET.ParseError:
-        return ''
-    def _local(tag: str) -> str:
-        return tag.rsplit('}', 1)[-1] if '}' in tag else tag
-
-    def _p_text(elem) -> str:
-        parts: list[str] = []
-        if elem.text:
-            parts.append(elem.text)
-        for child in elem:
-            if _local(child.tag) == 'br':
-                parts.append('\n')
-            else:
-                parts.append(''.join(child.itertext()))
-            if child.tail:
-                parts.append(child.tail)
-        lines = [' '.join(seg.split()) for seg in ''.join(parts).splitlines()]
-        return '\n'.join(line for line in lines if line)
-
-    paragraphs_by_div: list[list[str]] = []
+        return TtmlLyrics()
+    translations, transliterations, translation_type = _collect_lyrics_extras(root)
     body = None
-    for elem in root.iter():
-        if _local(elem.tag) == 'body':
-            body = elem
+    for element in root.iter():
+        if _local_tag(element.tag) == 'body':
+            body = element
             break
     container = body if body is not None else root
-    divs = [el for el in container if _local(el.tag) == 'div']
+    stanzas: list[tuple[TtmlLine, ...]] = []
+    divs = [child for child in container if _local_tag(child.tag) == 'div']
     if divs:
         for div in divs:
-            lines = [_p_text(p) for p in div.iter() if _local(p.tag) == 'p']
-            cleaned = [ln for ln in lines if ln]
-            if cleaned:
-                paragraphs_by_div.append(cleaned)
+            lines = tuple(
+                _parse_ttml_line(p, translations, transliterations)
+                for p in div.iter()
+                if _local_tag(p.tag) == 'p'
+            )
+            if lines:
+                stanzas.append(lines)
     else:
-        lines = [_p_text(p) for p in container.iter() if _local(p.tag) == 'p']
-        cleaned = [ln for ln in lines if ln]
-        if cleaned:
-            paragraphs_by_div.append(cleaned)
-    return '\n\n'.join('\n'.join(group) for group in paragraphs_by_div)
+        lines = tuple(
+            _parse_ttml_line(p, translations, transliterations)
+            for p in container.iter()
+            if _local_tag(p.tag) == 'p'
+        )
+        if lines:
+            stanzas.append(lines)
+    return TtmlLyrics(
+        stanzas=tuple(stanzas),
+        language=_ttml_attr(root, 'lang'),
+        translation_type=translation_type,
+        source=ttml,
+    )
+
+
+def _lrc_stamp(milliseconds: int | None) -> str:
+    """Format milliseconds as an LRC ``mm:ss.xx`` timestamp."""
+    if milliseconds is None or milliseconds < 0:
+        return ''
+    centiseconds = int(round(milliseconds / 10.0))
+    minutes, remainder = divmod(centiseconds, 6000)
+    seconds, fraction = divmod(remainder, 100)
+    return '%02d:%02d.%02d' % (minutes, seconds, fraction)
+
+
+def _plain_lines(line: TtmlLine) -> list[str]:
+    cleaned = [_normalize_text(raw) for raw in line.text.splitlines()]
+    return [text for text in cleaned if text]
+
+
+def _lrc_line(
+    line: TtmlLine,
+    *,
+    karaoke: bool,
+    translation: bool,
+    transliteration: bool,
+    translation_type: str,
+) -> list[str]:
+    stamp = _lrc_stamp(line.begin_ms)
+    prefix = '[%s]' % stamp if stamp else ''
+    body = ' '.join(_plain_lines(line))
+    replacement = bool(translation and line.translation and translation_type == 'replacement')
+    if replacement:
+        body = line.translation
+    if karaoke:
+        timed = [segment for segment in line.segments if segment.begin_ms is not None and segment.text]
+        if timed:
+            pieces: list[str] = []
+            for segment in line.segments:
+                if not segment.text:
+                    continue
+                segment_stamp = _lrc_stamp(segment.begin_ms)
+                pieces.append(('<%s>' % segment_stamp if segment_stamp else '') + segment.text)
+            body = ''.join(pieces).strip()
+    rendered = [prefix + body] if (body or prefix) else []
+    if translation and not replacement and line.translation:
+        rendered.append(prefix + line.translation)
+    if transliteration and line.transliteration:
+        rendered.append(prefix + line.transliteration)
+    return rendered
+
+
+def render_lyrics(
+    ttml: str,
+    fmt: str = 'plain',
+    *,
+    translation: bool = True,
+    transliteration: bool = False,
+) -> str:
+    """Render a TTML lyric document as plain text, LRC, karaoke LRC, or raw TTML."""
+    requested = (fmt or 'plain').strip().lower()
+    if requested not in LYRICS_FORMATS:
+        raise ValueError('unsupported lyrics format: %r' % (fmt,))
+    if requested == 'ttml':
+        return ttml if isinstance(ttml, str) else ''
+    document = parse_ttml(ttml)
+    if requested == 'plain':
+        blocks: list[str] = []
+        for stanza in document.stanzas:
+            lines: list[str] = []
+            for line in stanza:
+                lines.extend(_plain_lines(line))
+            if lines:
+                blocks.append('\n'.join(lines))
+        return '\n\n'.join(blocks)
+    karaoke = requested == 'karaoke'
+    rendered: list[str] = []
+    for stanza in document.stanzas:
+        for line in stanza:
+            rendered.extend(_lrc_line(
+                line,
+                karaoke=karaoke,
+                translation=translation,
+                transliteration=transliteration,
+                translation_type=document.translation_type,
+            ))
+    return '\n'.join(rendered)
+
+
+def lyrics_sidecar_name(audio_path: str, fmt: str = 'plain') -> str:
+    """Return the sidecar file name holding lyrics for ``audio_path``."""
+    requested = (fmt or 'plain').strip().lower()
+    if requested not in LYRICS_FORMATS:
+        raise ValueError('unsupported lyrics format: %r' % (fmt,))
+    suffix = {'plain': '.txt', 'lrc': '.lrc', 'karaoke': '.lrc', 'ttml': '.ttml'}[requested]
+    stem = Path(audio_path).stem if audio_path else ''
+    return (stem or 'lyrics') + suffix
+
+
+def parse_ttml_lyrics(ttml: str) -> str:
+    """Convert an AMP TTML XML lyrics document into clean newline-separated plain text."""
+    return render_lyrics(ttml, 'plain')
 
 
 def _positive_int(value) -> int | None:
