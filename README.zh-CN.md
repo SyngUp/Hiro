@@ -104,7 +104,11 @@ hiro run "<URL>" --quality alac
 hiro run "<URL>" --quality hi-res
 hiro run "<URL>" --quality atmos
 hiro run "<URL>" --quality aac
+hiro run "<URL>" --quality audio-alac-stereo-192000-24   # 直接指定 HLS GROUP-ID
+hiro run "<URL>" --quality audio-HE-stereo-64
 ```
+
+`--quality` 也可直接传入 HLS 音频 GROUP-ID（例如 `audio-alac-stereo-192000-24`、`audio-HE-stereo-64`、`audio-stereo-256`）；组名不存在时会报错并列出可用组名。
 
 | 取值 | 说明 |
 |---|---|

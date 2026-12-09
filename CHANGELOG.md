@@ -9,6 +9,9 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - Added live-radio decryption and recording over the Android native session path (`hiro/radio.py`, `Runtime.run_radio`, `hiro radio <station> --duration <sec>`, and `hiro run <station-url>` support including `--list-variants` and `--dry-run`): station discovery, CMAF asset/certificate resolution with licence server allowlist validation, `skd://linear/` FPS SPC/CKC unwrapping via `kotone`, multi-DRM `#EXT-X-KEY` filtering, automatic key-rotation handling, and fMP4 `tfdt`/`sidx` timestamp rebasing.
 
+- Added automatic ALAC damaged-frame repair to the download pipeline: `hiro run` scans and repairs finished lossless tracks (`--no-alac-repair` disables it), `--ffmpeg-verify` adds an optional full decode check, and `hiro repair-alac <file> [--dry-run] [-o <out>]` scans or repairs a local file. The scanner now streams with bounded reads instead of loading whole files.
+- Added `--lyrics-format plain|lrc|karaoke|ttml` and `--save-sidecars` to `hiro run`, wired to the TTML renderer and sidecar naming helpers.
+- Made the finished-download commit use a cross-platform no-replace atomic rename (`renameat2` / `renamex_np` / Windows `os.rename`) so concurrent writers cannot clobber an existing output, and switched tag/faststart rewrites to fixed 8 KiB streaming copies with a `moov` size guard.
 ### Deprecated
 - Deprecated and archived the GrandSlam (GSA) SRP and PET store login stack (`hiro/auth/gsa.py`,
   `hiro/auth/srp.py`, `hiro/login_flow.py`, and PET-only helpers extracted from `hiro/auth/store.py`,

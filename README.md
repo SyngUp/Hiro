@@ -104,7 +104,11 @@ hiro run "<URL>" --quality alac
 hiro run "<URL>" --quality hi-res
 hiro run "<URL>" --quality atmos
 hiro run "<URL>" --quality aac
+hiro run "<URL>" --quality audio-alac-stereo-192000-24   # exact HLS GROUP-ID
+hiro run "<URL>" --quality audio-HE-stereo-64
 ```
+
+Any HLS audio GROUP-ID (e.g. `audio-alac-stereo-192000-24`, `audio-HE-stereo-64`, `audio-stereo-256`) may also be passed to `--quality`; an unknown group fails with the list of available group ids.
 
 | Value | Description |
 |---|---|
@@ -183,6 +187,10 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (default directory: `out`) |
 | `--overwrite` | Overwrite existing output files (refused by default) |
 | `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
+| `--no-alac-repair` | Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks |
+| `--ffmpeg-verify` | Decode the finished file once with `ffmpeg` (when installed) to prove it plays |
+| `--lyrics-format <fmt>` | Lyrics tag and sidecar format: `plain` (default), `lrc`, `karaoke`, or `ttml` |
+| `--save-sidecars` | Write a lyrics sidecar (`.txt` / `.lrc` / `.ttml`) next to each downloaded track |
 | `--relogin` | Re-authenticate once automatically when the session expires (requires `--email` and `--password-file`; the password is not cached) |
 | `--json` | Print the full JSON result to stdout (a human-readable summary is printed by default) |
 | `-v` / `-q` | Verbose debug logging / quiet mode (errors only) |
@@ -196,6 +204,9 @@ state = "state"
 out = "downloads/"  # trailing slash marks a directory; without it a single track is saved as a file named "downloads"
 quality = "alac"
 concurrency = 4
+# alac_repair = true       # scan and repair damaged ALAC escape frames after each download
+# lyrics_format = "plain"  # plain | lrc | karaoke | ttml
+# save_sidecars = false    # also write a lyrics sidecar next to each track
 # proxy = "http://127.0.0.1:7890"
 ```
 

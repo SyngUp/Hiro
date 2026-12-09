@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
 from urllib.parse import urlparse
@@ -24,9 +26,10 @@ from .backends.port import (
     require_store_profile,
 )
 from .auth_types import SessionProfile
-from .errors import ConfigError, FpsError, LinkError, PlaylistError, service_error_hint
+from .errors import ConfigError, FpsError, LinkError, MediaError, PlaylistError, service_error_hint
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media import TrackMetadata
+from .alac_repair import repair_alac_file, scan_alac_file
 from .media_pipeline import (
     DEFAULT_CONCURRENCY,
     download_and_decrypt_classic,
@@ -49,11 +52,15 @@ from .live import (
     extract_dispatch_verification_meta,
     fetch_amp_lyrics,
     fetch_artwork,
+    fetch_artwork_cached,
+    COVER_CACHE,
     fetch_fps_certificate,
     fetch_media_playlist,
     fetch_media_playlist_with_info,
     inspect_mp4_artifact,
     verify_downloaded_artifact,
+    lyrics_sidecar_name,
+    render_lyrics,
     request_ckc,
     request_developer_token,
     request_master_playlist,
@@ -950,6 +957,7 @@ class Runtime:
         embed_artwork: bool = True,
         artwork_size: int = DEFAULT_ARTWORK_SIZE,
         fetch_lyrics: bool = True,
+        lyrics_format: str | None = None,
     ) -> tuple[TrackMetadata | None, dict]:
         if not embed_metadata and not embed_artwork and not fetch_lyrics:
             return None, {
@@ -960,27 +968,25 @@ class Runtime:
         artwork_bytes: bytes | None = None
         artwork_mime = ''
         if embed_artwork and track is not None and track.artwork_url:
-            cache_key = (track.artwork_url, int(artwork_size or DEFAULT_ARTWORK_SIZE))
-            cache = ctx.setdefault('artwork_cache', {})
-            if cache_key in cache:
-                cached = cache[cache_key]
-            else:
-                try:
-                    cached = fetch_artwork(
-                        ctx['traced_http'],
-                        track.artwork_url,
-                        size=artwork_size,
-                        max_width=track.artwork_width,
-                        max_height=track.artwork_height,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    _log.warning('artwork fetch failed (id={}): {}', adam_id, exc)
-                    cached = None
-                cache[cache_key] = cached
+            try:
+                cached = fetch_artwork_cached(
+                    COVER_CACHE,
+                    ctx['traced_http'],
+                    track.artwork_url,
+                    size=artwork_size,
+                    max_width=track.artwork_width,
+                    max_height=track.artwork_height,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.warning('artwork fetch failed (id={}): {}', adam_id, exc)
+                cached = None
             if cached is not None:
                 artwork_bytes, artwork_mime = cached
 
         lyrics_text = ''
+        lyrics_ttml = ''
+        if lyrics_format is None:
+            lyrics_format = str(ctx.get('lyrics_format') or 'plain')
         lyrics_status = 'disabled'
         if fetch_lyrics:
             dev_tok, mut, skip_reason = self._ensure_amp_lyrics_tokens(ctx)
@@ -1017,9 +1023,14 @@ class Runtime:
                     lyrics_status = f'skipped: {exc}'
                     _log.warning('lyrics fetch skipped (id={}): {}', adam_id, exc)
                 if lyrics_status == 'disabled':
-                    if lyric_doc and lyric_doc.get('plain'):
-                        lyrics_text = lyric_doc['plain']
-                        lyrics_status = 'embedded'
+                    raw_ttml = str(lyric_doc.get('ttml') or '') if lyric_doc else ''
+                    if raw_ttml:
+                        lyrics_ttml = raw_ttml
+                        try:
+                            lyrics_text = render_lyrics(raw_ttml, lyrics_format)
+                        except ValueError:
+                            lyrics_text = str(lyric_doc.get('plain') or '') if lyric_doc else ''
+                        lyrics_status = 'embedded' if lyrics_text else 'unavailable'
                     else:
                         lyrics_status = 'unavailable'
 
@@ -1042,6 +1053,8 @@ class Runtime:
             'metadata_applied': bool(media_meta is not None and embed_metadata and track is not None),
             'artwork_embedded': bool(artwork_bytes),
             'lyrics_status': lyrics_status,
+            'lyrics_ttml': lyrics_ttml,
+            'lyrics_format': lyrics_format,
         }
 
     def _ensure_amp_lyrics_tokens(
@@ -1392,8 +1405,10 @@ class Runtime:
                     path = download_and_decrypt_segments(
                         traced_http, media, primary.key, primary.iv, variant_url, target,
                         headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
-                        metadata=media_meta, faststart=faststart, concurrency=concurrency,
+                        metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, concurrency=concurrency,
                     )
+                alac_info = _finalize_alac_output(path, quality, ctx)
+                sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
                 out_bytes = path.stat().st_size
                 dispatch_vmeta = extract_dispatch_verification_meta(doc)
                 declared_dur = (merged_track.duration_ms if merged_track else None) or dispatch_vmeta.get('duration_ms')
@@ -1432,6 +1447,8 @@ class Runtime:
                     'metadata_applied': meta_info['metadata_applied'],
                     'artwork_embedded': meta_info['artwork_embedded'],
                     'lyrics_status': meta_info['lyrics_status'],
+                    'alac_repair': alac_info,
+                    'lyrics_sidecar': sidecar_path,
                     'faststart': bool(faststart),
                     'concurrency': concurrency,
                     'relogged_in': bool(ctx.get('relogged_in', False)),
@@ -1510,8 +1527,10 @@ class Runtime:
                 path = download_and_decrypt_segments(
                     traced_http, media, material.key, material.iv,
                     variant_url, target, overwrite=overwrite,
-                    metadata=media_meta, faststart=faststart, concurrency=concurrency,
+                    metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, concurrency=concurrency,
                 )
+            alac_info = _finalize_alac_output(path, quality, ctx)
+            sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
             out_bytes = path.stat().st_size
             declared_dur = resolved_track.duration_ms if resolved_track else None
             declared_sr = resolved_track.sample_rate if resolved_track else None
@@ -1547,6 +1566,8 @@ class Runtime:
                 'metadata_applied': meta_info['metadata_applied'],
                 'artwork_embedded': meta_info['artwork_embedded'],
                 'lyrics_status': meta_info['lyrics_status'],
+                'alac_repair': alac_info,
+                'lyrics_sidecar': sidecar_path,
                 'faststart': bool(faststart),
                 'concurrency': concurrency,
                 'relogged_in': bool(ctx.get('relogged_in', False)),
@@ -1565,6 +1586,8 @@ class Runtime:
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
             fetch_lyrics: bool = True, media_user_token: str | None = None,
+            lyrics_format: str = 'plain', save_sidecars: bool = False,
+            alac_repair: bool = True, ffmpeg_verify: bool = False,
             faststart: bool = True,
             concurrency: int = DEFAULT_CONCURRENCY,
             relogin: bool = False, email: str | None = None,
@@ -1622,6 +1645,10 @@ class Runtime:
             skip_precheck=skip_precheck,
             lease=lease,
         )
+        ctx['lyrics_format'] = lyrics_format
+        ctx['save_sidecars'] = bool(save_sidecars)
+        ctx['alac_repair'] = bool(alac_repair)
+        ctx['ffmpeg_verify'] = bool(ffmpeg_verify)
         self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
@@ -2337,6 +2364,8 @@ class Runtime:
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
                   fetch_lyrics: bool = True, media_user_token: str | None = None,
+                  lyrics_format: str = 'plain', save_sidecars: bool = False,
+                  alac_repair: bool = True, ffmpeg_verify: bool = False,
                   faststart: bool = True,
                   concurrency: int = DEFAULT_CONCURRENCY,
                   relogin: bool = False, email: str | None = None,
@@ -2371,6 +2400,10 @@ class Runtime:
             skip_precheck=skip_precheck,
             lease=lease,
         )
+        ctx['lyrics_format'] = lyrics_format
+        ctx['save_sidecars'] = bool(save_sidecars)
+        ctx['alac_repair'] = bool(alac_repair)
+        ctx['ffmpeg_verify'] = bool(ffmpeg_verify)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
@@ -2630,6 +2663,122 @@ class Runtime:
 
 def _is_collection_link(link: StoreLink) -> bool:
     return (link.kind == 'album' and link.track_id is None) or link.kind == 'playlist'
+
+
+def _enrich_track_metadata(
+    meta: TrackMetadata | None,
+    track: CatalogTrack | None,
+    adam_id: str,
+) -> TrackMetadata | None:
+    """Fill the extended tag fields that catalog and dispatch data can supply."""
+    if meta is None:
+        return None
+    updates: dict[str, Any] = {}
+    if track is not None and track.isrc and not meta.isrc:
+        updates['isrc'] = track.isrc
+    if not meta.track_title and meta.title:
+        updates['track_title'] = meta.title
+    for name, value in (
+        ('sort_title', meta.title),
+        ('sort_artist', meta.artist),
+        ('sort_album', meta.album),
+        ('sort_album_artist', meta.album_artist or meta.artist),
+        ('sort_composer', meta.composer),
+    ):
+        if value and not getattr(meta, name):
+            updates[name] = value
+    if not meta.catalog_id and adam_id.isdigit():
+        updates['catalog_id'] = int(adam_id)
+    if not updates:
+        return meta
+    return replace(meta, **updates)
+
+
+def _ffmpeg_decode_verify(path: Path) -> bool | None:
+    """Decode the first audio track once with ffmpeg to prove the file is playable.
+
+    Returns ``None`` when ffmpeg is unavailable or cannot be executed, so callers
+    can distinguish "not checked" from a real decode failure.
+    """
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        _log.info('ffmpeg verify: skipped (ffmpeg not found)')
+        return None
+    try:
+        completed = subprocess.run(
+            [ffmpeg, '-v', 'error', '-i', str(path), '-map', '0:a:0', '-f', 'null', '-'],
+            capture_output=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - host dependent
+        _log.warning('ffmpeg verify: failed to run ffmpeg: {}', exc)
+        return None
+    if completed.returncode != 0:
+        stderr = completed.stderr.decode('utf-8', 'replace').strip().splitlines()
+        _log.warning('ffmpeg verify: decode errors: {}', stderr[0] if stderr else 'unknown')
+        return False
+    _log.info('ffmpeg verify: decoded cleanly ({})', path)
+    return True
+
+
+def _finalize_alac_output(path: Path, quality: str, ctx: dict) -> dict | None:
+    """Scan and repair damaged ALAC escape frames in a freshly written track."""
+    enabled = bool(ctx.get('alac_repair', True))
+    verify_with_ffmpeg = bool(ctx.get('ffmpeg_verify', False))
+    report: dict | None = None
+    if enabled and quality == 'alac':
+        try:
+            scan = scan_alac_file(path)
+        except MediaError as exc:
+            _log.debug('alac scan skipped ({}): {}', path, exc)
+            scan = None
+        if scan is not None:
+            damaged = len(scan.damaged_frames)
+            repaired = 0
+            if damaged:
+                _log.warning('alac: {} damaged frame(s) in {}; repairing', damaged, path)
+                try:
+                    repaired = repair_alac_file(path).repaired_count
+                    _log.info('alac: repaired {}/{} frame(s)', repaired, damaged)
+                except MediaError as exc:
+                    _log.warning('alac repair failed ({}): {}', path, exc)
+            report = {
+                'frames': scan.total_frames,
+                'escape_frames': scan.escape_frames,
+                'damaged': damaged,
+                'repaired': repaired,
+            }
+    if verify_with_ffmpeg:
+        if report is None:
+            report = {}
+        report['ffmpeg_verified'] = _ffmpeg_decode_verify(path)
+    return report
+
+
+def _write_lyrics_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
+    """Write a lyrics sidecar (txt/lrc/ttml) next to ``path`` when requested."""
+    if not bool(ctx.get('save_sidecars', False)):
+        return None
+    ttml = str(meta_info.get('lyrics_ttml') or '')
+    if not ttml:
+        return None
+    lyrics_format = str(meta_info.get('lyrics_format') or 'plain')
+    try:
+        name = lyrics_sidecar_name(str(path), lyrics_format)
+        content = render_lyrics(ttml, lyrics_format)
+    except ValueError as exc:
+        _log.warning('lyrics sidecar skipped: {}', exc)
+        return None
+    if not content:
+        return None
+    sidecar = path.with_name(name)
+    try:
+        sidecar.write_text(content if content.endswith('\n') else content + '\n', encoding='utf-8')
+    except OSError as exc:
+        _log.warning('lyrics sidecar write failed ({}): {}', sidecar, exc)
+        return None
+    _log.info('lyrics sidecar: {}', sidecar)
+    return str(sidecar)
 
 
 def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack | None) -> CatalogTrack | None:

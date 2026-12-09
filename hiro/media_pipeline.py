@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import ctypes
 import errno
+import functools
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -118,12 +121,63 @@ def _cleanup_part(part: Path) -> None:
         pass
 
 
+_RENAME_NOREPLACE = 1
+_RENAME_EXCL = 4
+_AT_FDCWD = -100
+
+
+@functools.lru_cache(maxsize=1)
+def _load_libc():
+    """Return the process C library handle, or ``None`` when ctypes cannot load it."""
+    try:
+        return ctypes.CDLL(None, use_errno=True)
+    except OSError:  # pragma: no cover - depends on the host libc layout
+        return None
+
+
+def _rename_noreplace(src: Path, dst: Path) -> bool:
+    """Atomically rename ``src`` onto ``dst`` without ever replacing ``dst``.
+
+    Uses kernel-level no-replace primitives (``renameat2`` on Linux,
+    ``renamex_np`` on macOS, ``os.rename`` on Windows, which refuses to overwrite)
+    so a concurrent writer can never be silently clobbered. Returns ``False`` when
+    the platform or filesystem cannot express that operation, letting the caller
+    fall back to the hard-link commit path.
+    """
+    if os.name == 'nt':
+        try:
+            os.rename(src, dst)
+        except FileExistsError as exc:
+            raise _refuse_overwrite(dst) from exc
+        return True
+    libc = _load_libc()
+    if libc is None:
+        return False
+    try:
+        if sys.platform == 'darwin':
+            result = libc.renamex_np(os.fsencode(src), os.fsencode(dst), _RENAME_EXCL)
+        else:
+            result = libc.renameat2(
+                _AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE,
+            )
+    except (AttributeError, OSError):
+        return False
+    if result == 0:
+        return True
+    error_number = ctypes.get_errno()
+    if error_number in (errno.EEXIST, errno.ENOTEMPTY):
+        raise _refuse_overwrite(dst)
+    return False
+
+
 def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
     if overwrite:
         os.replace(part, target)
         return
     if target.exists() or target.is_symlink():
         raise _refuse_overwrite(target)
+    if _rename_noreplace(part, target):
+        return
     if os.name == 'nt' or not hasattr(os, 'link'):
         # Some platforms (e.g. Android Python builds) ship no os.link;
         # use a checked rename there instead of raising AttributeError.
@@ -149,6 +203,12 @@ def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
 
 
 _STREAM_COPY_CHUNK = 1024 * 1024
+# Tag/faststart rewrites copy the media payload in small fixed chunks (mirroring
+# gamdl's bounded tag writer) so peak memory stays flat regardless of file size.
+_TAG_COPY_CHUNK = 8 * 1024
+# A ``moov`` box must be parsed in memory to rewrite chunk offsets; refuse rather
+# than risk unbounded allocation on a pathological container.
+_MAX_MOOV_BYTES = 64 * 1024 * 1024
 
 
 def finalize_m4a_file(
@@ -165,6 +225,13 @@ def finalize_m4a_file(
     moov_indices = [idx for idx, entry in enumerate(top) if entry[0] == 'moov']
     if not moov_indices:
         return target
+    _moov_type, _moov_start, _moov_size = top[moov_indices[0]]
+    if _moov_size > _MAX_MOOV_BYTES:
+        raise MediaError(
+            'moov box is too large to rewrite with bounded memory',
+            size=_moov_size,
+            limit=_MAX_MOOV_BYTES,
+        )
     has_meta = metadata is not None and not metadata.is_empty()
     already_faststart = is_faststart_boxes([entry[0].encode('latin-1') for entry in top])
     if not has_meta and (not faststart or already_faststart):
@@ -223,7 +290,7 @@ def finalize_m4a_file(
                 else:
                     remaining = b_size
                     while remaining > 0:
-                        chunk = src.read(min(_STREAM_COPY_CHUNK, remaining))
+                        chunk = src.read(min(_TAG_COPY_CHUNK, remaining))
                         if not chunk:
                             raise MediaError('unexpected EOF while remuxing box', box=b_type)
                         dst.write(chunk)

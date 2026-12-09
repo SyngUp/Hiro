@@ -21,6 +21,7 @@ from typing import Any
 from . import __version__
 from . import m3u8 as m3u8_mod
 from .config import HiroConfig, apply_config_to_parser, extract_config_flag, load_config
+from .alac_repair import repair_alac_file, scan_alac_file
 from .device_cli import register_device_commands
 from .errors import ConfigError, FpsError, HiroError, LinkError, PlaylistError, service_error_hint
 from .live import (
@@ -888,6 +889,14 @@ def _run(args) -> int:
         kwargs['embed_metadata'] = False
     if getattr(args, 'no_artwork', False):
         kwargs['embed_artwork'] = False
+    if getattr(args, 'no_alac_repair', False):
+        kwargs['alac_repair'] = False
+    if getattr(args, 'ffmpeg_verify', False):
+        kwargs['ffmpeg_verify'] = True
+    if getattr(args, 'lyrics_format', None) and args.lyrics_format != 'plain':
+        kwargs['lyrics_format'] = args.lyrics_format
+    if getattr(args, 'save_sidecars', False):
+        kwargs['save_sidecars'] = True
     if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 600:
         kwargs['artwork_size'] = args.artwork_size
     if getattr(args, 'no_faststart', False):
@@ -1387,6 +1396,14 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     session_check.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     session_check.set_defaults(func=_session_check)
 
+    repair_alac = sub.add_parser("repair-alac", help="Scan an ALAC MP4/M4A file and repair damaged escape frames.")
+    repair_alac.add_argument("input", help="ALAC MP4/M4A file to scan or repair.")
+    repair_alac.add_argument("--dry-run", action="store_true", help="Report damaged frames without writing any change.")
+    repair_alac.add_argument("-o", "--out", default=None, help="Write the repaired copy here instead of editing the input in place.")
+    repair_alac.add_argument("--order", type=int, default=16, help="Bilateral VAR model order (default: 16).")
+    repair_alac.add_argument("--half-window", type=int, default=512, help="Context half-window in samples (default: 512).")
+    repair_alac.set_defaults(func=_repair_alac)
+
     classic_cmd = sub.add_parser("classic", help="Offline Classic sinf2 key derivation and non-fragmented MP4/M4V/M4P decryption.")
     classic_sub = classic_cmd.add_subparsers(dest="classic_command", required=True)
     classic_derive = classic_sub.add_parser("derive", help="Derive AES-128 key and IV from a Classic sinf2 DER payload.")
@@ -1423,6 +1440,45 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     if config is not None:
         apply_config_to_parser(parser, config)
     return parser
+
+
+def _format_repair_alac(summary: dict[str, Any]) -> str:
+    """Return a one-line human summary of a repair-alac run."""
+    if not summary.get('damaged'):
+        return 'repair-alac: %d frame(s) scanned, no damage found' % summary['frames']
+    if summary.get('dry_run'):
+        return 'repair-alac: %d damaged frame(s) found (dry run, nothing written)' % summary['damaged']
+    return 'repair-alac: repaired %d/%d damaged frame(s) -> %s' % (
+        summary['repaired'], summary['damaged'], summary.get('output', ''),
+    )
+
+
+def _repair_alac(args) -> int:
+    """Scan or repair a local ALAC file (``hiro repair-alac``)."""
+    path = Path(args.input)
+    if not path.is_file():
+        raise ConfigError('input file not found', path=str(path))
+    scan = scan_alac_file(path)
+    summary: dict[str, Any] = {
+        'path': str(path),
+        'container': scan.container_kind,
+        'frames': scan.total_frames,
+        'escape_frames': scan.escape_frames,
+        'damaged': len(scan.damaged_frames),
+        'repaired': 0,
+        'dry_run': bool(getattr(args, 'dry_run', False)),
+    }
+    if summary['damaged'] and not summary['dry_run']:
+        out = getattr(args, 'out', None)
+        report = repair_alac_file(
+            path, out,
+            order=int(getattr(args, 'order', 16)),
+            half_window=int(getattr(args, 'half_window', 512)),
+        )
+        summary['repaired'] = report.repaired_count
+        summary['output'] = str(out or path)
+    emit_action_output(args, summary, _format_repair_alac(summary))
+    return 0
 
 
 def _classic_derive(args) -> int:

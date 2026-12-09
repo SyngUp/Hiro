@@ -56,6 +56,8 @@ _BOOL_KEYS = frozenset({
     "net",
     "selftest",
     "no_sap",
+    "ffmpeg_verify",
+    "save_sidecars",
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
@@ -68,6 +70,8 @@ _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
     "lyrics": ("fetch_lyrics", False),
     "fetch_lyrics": ("fetch_lyrics", False),
     "no_lyrics": ("fetch_lyrics", True),
+    "alac_repair": ("no_alac_repair", True),
+    "no_alac_repair": ("no_alac_repair", False),
 }
 
 
@@ -263,6 +267,18 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
         if key == "name_template":
             raw_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["name_template"] = validate_name_template(raw_tmpl)
+            continue
+
+        if key == "lyrics_format":
+            raw_fmt = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
+            if raw_fmt not in ("plain", "lrc", "karaoke", "ttml"):
+                raise ConfigError(
+                    "config key 'lyrics_format' must be one of plain, lrc, karaoke, ttml",
+                    key=raw_key,
+                    value=value,
+                    path=str(path),
+                )
+            parsed["lyrics_format"] = raw_fmt
             continue
 
         if key == "artwork_size":

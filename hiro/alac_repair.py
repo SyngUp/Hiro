@@ -26,9 +26,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
+import shutil
 from pathlib import Path
 import struct
 import time
+from typing import Callable, Iterator
 
 from .errors import MediaError
 from .media import Box, find_path, iter_boxes
@@ -332,97 +335,130 @@ def _parse_stbl_packets(data: bytes, stbl_start: int, stbl_end: int) -> list[Pac
     return packets
 
 
+def _trex_default_sizes(data: bytes, moov_span: tuple[int, int]) -> dict[int, int]:
+    """Return per-track default sample sizes declared by ``mvex/trex``."""
+    sizes: dict[int, int] = {}
+    for box in iter_boxes(data, moov_span[0], moov_span[1]):
+        if box.type != "mvex":
+            continue
+        for sub in iter_boxes(data, box.payload_start, box.end):
+            if sub.type != "trex":
+                continue
+            pl = data[sub.payload_start:sub.end]
+            if len(pl) >= 20:
+                sizes[int.from_bytes(pl[4:8], "big")] = int.from_bytes(pl[16:20], "big")
+    return sizes
+
+
+def _next_mdat_payload_start(top_boxes: list[Box], moof_index: int) -> int | None:
+    """Return the payload offset of the ``mdat`` that follows ``top_boxes[moof_index]``."""
+    for j in range(moof_index + 1, len(top_boxes)):
+        if top_boxes[j].type == "mdat":
+            return top_boxes[j].payload_start
+        if top_boxes[j].type == "moof":
+            return None
+    return None
+
+
+def _packets_from_moof(
+    moof_bytes: bytes,
+    *,
+    moof_start: int,
+    trex_sizes: dict[int, int],
+    target_track_id: int | None,
+    mdat_payload_start: int | None,
+    file_size: int,
+    first_index: int,
+) -> list[PacketLocation]:
+    """Parse the ``traf/trun`` sample table of one ``moof`` into absolute packet locations."""
+    packets: list[PacketLocation] = []
+    pkt_index = first_index
+    for traf_start, traf_end in find_path(moof_bytes, ["moof", "traf"]):
+        children = list(iter_boxes(moof_bytes, traf_start, traf_end))
+        tfhds = [c for c in children if c.type == "tfhd"]
+        truns = [c for c in children if c.type == "trun"]
+        if not truns:
+            continue
+        track_id = target_track_id or 1
+        default_size = trex_sizes.get(track_id, 0)
+        base_data_offset = moof_start
+        if tfhds:
+            pl = moof_bytes[tfhds[0].payload_start:tfhds[0].end]
+            flags = int.from_bytes(pl[1:4], "big")
+            track_id = int.from_bytes(pl[4:8], "big")
+            if target_track_id is not None and track_id != target_track_id:
+                continue
+            default_size = trex_sizes.get(track_id, 0)
+            pos = 8
+            if flags & 0x000001:
+                base_data_offset = int.from_bytes(pl[pos:pos + 8], "big")
+                pos += 8
+            if flags & 0x000002:
+                pos += 4
+            if flags & 0x000008:
+                pos += 4
+            if flags & 0x000010:
+                default_size = int.from_bytes(pl[pos:pos + 4], "big")
+                pos += 4
+        cursor: int | None = None
+        for trun in truns:
+            pl = moof_bytes[trun.payload_start:trun.end]
+            flags = int.from_bytes(pl[1:4], "big")
+            count = int.from_bytes(pl[4:8], "big")
+            pos = 8
+            if flags & 0x000001:
+                data_off = int.from_bytes(pl[pos:pos + 4], "big", signed=True)
+                pos += 4
+                cursor = base_data_offset + data_off
+            elif cursor is None:
+                if mdat_payload_start is None:
+                    raise MediaError("moof/trun without data_offset or following mdat")
+                cursor = mdat_payload_start
+            if flags & 0x000004:
+                pos += 4
+            for _ in range(count):
+                if flags & 0x000100:
+                    pos += 4
+                if flags & 0x000200:
+                    sz = int.from_bytes(pl[pos:pos + 4], "big")
+                    pos += 4
+                else:
+                    sz = default_size
+                if flags & 0x000400:
+                    pos += 4
+                if flags & 0x000800:
+                    pos += 4
+                if cursor < 0 or cursor + sz > file_size:
+                    raise MediaError("packet offset out of bounds", offset=cursor, size=sz)
+                packets.append(PacketLocation(index=pkt_index, offset=cursor, size=sz))
+                cursor += sz
+                pkt_index += 1
+    return packets
+
+
 def _parse_fmp4_packets(
     data: bytes,
     moov_span: tuple[int, int],
     target_track_id: int | None,
 ) -> list[PacketLocation]:
-    """Parse sample offsets and sizes from fragmented MP4 ``moof``/``trun`` boxes."""
-    trex_default_sizes: dict[int, int] = {}
-    for box in iter_boxes(data, moov_span[0], moov_span[1]):
-        if box.type == "mvex":
-            for sub in iter_boxes(data, box.payload_start, box.end):
-                if sub.type == "trex":
-                    pl = data[sub.payload_start:sub.end]
-                    if len(pl) >= 20:
-                        tid = int.from_bytes(pl[4:8], "big")
-                        trex_default_sizes[tid] = int.from_bytes(pl[16:20], "big")
-
+    """Parse sample offsets and sizes from fragmented MP4 moof/trun boxes."""
+    trex_sizes = _trex_default_sizes(data, moov_span)
     top_boxes = list(iter_boxes(data))
     packets: list[PacketLocation] = []
-    pkt_index = 0
     for idx_b, box in enumerate(top_boxes):
         if box.type != "moof":
             continue
-        moof_start = box.start
-        moof_bytes = data[box.start:box.end]
-        mdat_box: Box | None = None
-        for j in range(idx_b + 1, len(top_boxes)):
-            if top_boxes[j].type == "mdat":
-                mdat_box = top_boxes[j]
-                break
-            if top_boxes[j].type == "moof":
-                break
-        for traf_start, traf_end in find_path(moof_bytes, ["moof", "traf"]):
-            children = list(iter_boxes(moof_bytes, traf_start, traf_end))
-            tfhds = [c for c in children if c.type == "tfhd"]
-            truns = [c for c in children if c.type == "trun"]
-            if not truns:
-                continue
-            track_id = target_track_id or 1
-            default_size = trex_default_sizes.get(track_id, 0)
-            base_data_offset = moof_start
-            if tfhds:
-                pl = moof_bytes[tfhds[0].payload_start:tfhds[0].end]
-                flags = int.from_bytes(pl[1:4], "big")
-                track_id = int.from_bytes(pl[4:8], "big")
-                if target_track_id is not None and track_id != target_track_id:
-                    continue
-                default_size = trex_default_sizes.get(track_id, 0)
-                pos = 8
-                if flags & 0x000001:
-                    base_data_offset = int.from_bytes(pl[pos:pos + 8], "big")
-                    pos += 8
-                if flags & 0x000002:
-                    pos += 4
-                if flags & 0x000008:
-                    pos += 4
-                if flags & 0x000010:
-                    default_size = int.from_bytes(pl[pos:pos + 4], "big")
-                    pos += 4
-            cursor: int | None = None
-            for trun in truns:
-                pl = moof_bytes[trun.payload_start:trun.end]
-                flags = int.from_bytes(pl[1:4], "big")
-                count = int.from_bytes(pl[4:8], "big")
-                pos = 8
-                if flags & 0x000001:
-                    data_off = int.from_bytes(pl[pos:pos + 4], "big", signed=True)
-                    pos += 4
-                    cursor = base_data_offset + data_off
-                elif cursor is None:
-                    if mdat_box is None:
-                        raise MediaError("moof/trun without data_offset or following mdat")
-                    cursor = mdat_box.payload_start
-                if flags & 0x000004:
-                    pos += 4
-                for _ in range(count):
-                    if flags & 0x000100:
-                        pos += 4
-                    if flags & 0x000200:
-                        sz = int.from_bytes(pl[pos:pos + 4], "big")
-                        pos += 4
-                    else:
-                        sz = default_size
-                    if flags & 0x000400:
-                        pos += 4
-                    if flags & 0x000800:
-                        pos += 4
-                    if cursor < 0 or cursor + sz > len(data):
-                        raise MediaError("packet offset out of bounds", offset=cursor, size=sz)
-                    packets.append(PacketLocation(index=pkt_index, offset=cursor, size=sz))
-                    cursor += sz
-                    pkt_index += 1
+        packets.extend(
+            _packets_from_moof(
+                data[box.start:box.end],
+                moof_start=box.start,
+                trex_sizes=trex_sizes,
+                target_track_id=target_track_id,
+                mdat_payload_start=_next_mdat_payload_start(top_boxes, idx_b),
+                file_size=len(data),
+                first_index=len(packets),
+            )
+        )
     return packets
 
 
@@ -566,9 +602,8 @@ def _lpc_unpredict(err: list[int], bps: int, order: int, qshift: int, coefs: lis
     return out
 
 
-def decode_alac_packet(pkt: bytes, cfg: ALACConfig) -> tuple[list[int], list[int]]:
-    """Decode one mono or stereo ALAC packet (compressed or escape) to signed PCM lists."""
-    br = _BitReader(pkt)
+def _decode_payload(br: _BitReader, cfg: ALACConfig) -> tuple[list[int], list[int]]:
+    """Decode one ALAC packet body (compressed or escape) into signed PCM channel lists."""
     tag = br.read(3)
     if (cfg.channels == 2 and tag != 1) or (cfg.channels == 1 and tag != 0):
         raise MediaError("unsupported ALAC channel element tag", tag=tag, channels=cfg.channels)
@@ -637,6 +672,19 @@ def decode_alac_packet(pkt: bytes, cfg: ALACConfig) -> tuple[list[int], list[int
     return mono, []
 
 
+def _decode_packet_bits(pkt: bytes, cfg: ALACConfig) -> tuple[list[int], list[int], int]:
+    """Decode one packet and return the PCM plus the bit offset of the trailing END tag."""
+    br = _BitReader(pkt)
+    left, right = _decode_payload(br, cfg)
+    return left, right, br.pos
+
+
+def decode_alac_packet(pkt: bytes, cfg: ALACConfig) -> tuple[list[int], list[int]]:
+    """Decode one mono or stereo ALAC packet (compressed or escape) to signed PCM lists."""
+    left, right, _end_bit = _decode_packet_bits(pkt, cfg)
+    return left, right
+
+
 def _extract_last_sample_and_anchors(
     pkt: bytes,
     cfg: ALACConfig,
@@ -664,13 +712,91 @@ def _extract_last_sample_and_anchors(
     return None, None, None, None
 
 
-def scan_alac_bytes(data: bytes) -> ScanResult:
-    """Scan an ALAC MP4/fMP4 byte stream and report all damaged escape frames."""
-    cfg, container_kind, packets = parse_alac_packets(data)
+_MAX_MOOV_BYTES = 64 * 1024 * 1024
+
+
+def _file_size(fp) -> int:
+    return fp.seek(0, os.SEEK_END)
+
+
+def _read_span(fp, offset: int, size: int) -> bytes:
+    fp.seek(offset)
+    data = fp.read(size)
+    if len(data) != size:
+        raise MediaError("unexpected EOF while reading box", offset=offset, size=size)
+    return data
+
+
+def _iter_file_boxes(fp, file_size: int) -> Iterator[Box]:
+    """Yield top-level boxes of an open file without loading their payloads."""
+    offset = 0
+    while offset + 8 <= file_size:
+        fp.seek(offset)
+        head = fp.read(16)
+        if len(head) < 8:
+            return
+        size = int.from_bytes(head[0:4], "big")
+        box_type = head[4:8].decode("latin-1")
+        header = 8
+        if size == 1:
+            if len(head) < 16:
+                raise MediaError("truncated 64-bit box header", offset=offset)
+            size = int.from_bytes(head[8:16], "big")
+            header = 16
+        elif size == 0:
+            size = file_size - offset
+        if size < header or offset + size > file_size:
+            raise MediaError("malformed box", box=box_type, offset=offset, size=size)
+        yield Box(type=box_type, start=offset, size=size)
+        offset += size
+
+
+def _stream_layout(fp, file_size: int) -> tuple[ALACConfig, str, list[PacketLocation]]:
+    """Resolve the ALAC codec config and packet table using bounded reads only."""
+    top = list(_iter_file_boxes(fp, file_size))
+    moov_box = next((box for box in top if box.type == "moov"), None)
+    if moov_box is None:
+        raise MediaError("no moov box found in ALAC container")
+    if moov_box.size > _MAX_MOOV_BYTES:
+        raise MediaError(
+            "moov box exceeds the bounded ALAC scan limit",
+            size=moov_box.size,
+            limit=_MAX_MOOV_BYTES,
+        )
+    moov_bytes = _read_span(fp, moov_box.start, moov_box.size)
+    cfg, track_id, moov_span, stbl_span = _find_alac_track(moov_bytes)
+    trex_sizes = _trex_default_sizes(moov_bytes, moov_span)
+    packets: list[PacketLocation] = []
+    for idx_b, box in enumerate(top):
+        if box.type != "moof":
+            continue
+        packets.extend(
+            _packets_from_moof(
+                _read_span(fp, box.start, box.size),
+                moof_start=box.start,
+                trex_sizes=trex_sizes,
+                target_track_id=track_id,
+                mdat_payload_start=_next_mdat_payload_start(top, idx_b),
+                file_size=file_size,
+                first_index=len(packets),
+            )
+        )
+    if packets:
+        return cfg, "fmp4", packets
+    return cfg, "mp4", _parse_stbl_packets(moov_bytes, stbl_span[0], stbl_span[1])
+
+
+def _scan_packets(
+    cfg: ALACConfig,
+    container_kind: str,
+    packets: list[PacketLocation],
+    read_packet: Callable[[PacketLocation], bytes],
+) -> ScanResult:
+    """Classify every packet and collect damaged escape frames."""
     escape_frames = 0
     damaged: list[DamagedFrame] = []
     for loc in packets:
-        pkt = data[loc.offset:loc.offset + loc.size]
+        pkt = read_packet(loc)
         ok = escape_frame_ok(pkt, cfg.frame_length, cfg.channels, cfg.bit_depth)
         if ok is None:
             continue
@@ -717,9 +843,24 @@ def scan_alac_bytes(data: bytes) -> ScanResult:
     )
 
 
+def scan_alac_bytes(data: bytes) -> ScanResult:
+    """Scan an ALAC MP4/fMP4 byte stream and report all damaged escape frames."""
+    cfg, container_kind, packets = parse_alac_packets(data)
+    return _scan_packets(cfg, container_kind, packets, lambda loc: data[loc.offset:loc.offset + loc.size])
+
+
 def scan_alac_file(path: str | Path) -> ScanResult:
-    """Read an ALAC MP4/fMP4 file from disk and scan for damaged escape frames."""
-    return scan_alac_bytes(Path(path).read_bytes())
+    """Scan an ALAC MP4/fMP4 file using bounded reads (one packet at a time).
+
+    Only the ``moov`` box, one ``moof`` box and a single packet are resident at any
+    moment, so multi-gigabyte lossless files no longer require a full-file buffer.
+    """
+    with Path(path).open("rb") as fp:
+        file_size = _file_size(fp)
+        cfg, container_kind, packets = _stream_layout(fp, file_size)
+        return _scan_packets(
+            cfg, container_kind, packets, lambda loc: _read_span(fp, loc.offset, loc.size)
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1036,32 +1177,40 @@ def _patch_escape_packet_tail(
     return patched
 
 
-def repair_alac_bytes(
-    data: bytes,
+def _copy_file(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst`` in bounded chunks."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with src.open("rb") as reader, dst.open("wb") as writer:
+        shutil.copyfileobj(reader, writer, 1024 * 1024)
+
+
+def _write_packet_tail(fp, offset: int, old: bytes, new: bytes) -> None:
+    """Write back only the byte range that actually changed in a patched packet."""
+    limit = min(len(old), len(new))
+    first = 0
+    while first < limit and old[first] == new[first]:
+        first += 1
+    if first == len(new):
+        return
+    last = len(new)
+    while last > first and old[last - 1] == new[last - 1]:
+        last -= 1
+    fp.seek(offset + first)
+    fp.write(new[first:last])
+
+
+def _repair_escape_frames(
+    cfg: ALACConfig,
+    packets: list[PacketLocation],
+    scan: ScanResult,
+    read_packet: Callable[[PacketLocation], bytes],
+    write_packet: Callable[[PacketLocation, bytes], None],
     *,
-    order: int = 16,
-    half_window: int = 512,
-    r_search_radius: int = 16,
-) -> tuple[bytes, RepairReport]:
-    """Detect and repair all damaged ALAC escape frames in an MP4/fMP4 byte buffer.
-
-    Modifies only the trailing 4 bytes of damaged escape packets; all other frames
-    and container boxes remain bit-identical.
-    """
-    cfg, container_kind, packets = parse_alac_packets(data)
-    scan = scan_alac_bytes(data)
-    if not scan.damaged_frames:
-        return data, RepairReport(
-            config=cfg,
-            container_kind=container_kind,
-            total_frames=scan.total_frames,
-            escape_frames=scan.escape_frames,
-            damaged_count=0,
-            repaired_count=0,
-            records=(),
-        )
-
-    out = bytearray(data)
+    order: int,
+    half_window: int,
+    r_search_radius: int,
+) -> list[FrameRepairRecord]:
+    """Recover the overwritten last sample of every damaged escape frame."""
     records: list[FrameRepairRecord] = []
     decoded_cache: dict[int, tuple[list[int], list[int]]] = {}
 
@@ -1070,7 +1219,7 @@ def repair_alac_bytes(
         if cached is not None:
             return cached
         loc = packets[frame_idx]
-        pcm = decode_alac_packet(data[loc.offset:loc.offset + loc.size], cfg)
+        pcm = decode_alac_packet(read_packet(loc), cfg)
         decoded_cache[frame_idx] = pcm
         return pcm
 
@@ -1078,7 +1227,7 @@ def repair_alac_bytes(
         t0 = time.perf_counter()
         idx = dmg.frame_index
         loc = packets[idx]
-        pkt = bytes(out[loc.offset:loc.offset + loc.size])
+        pkt = read_packet(loc)
         cur_l, cur_r = get_frame_pcm(idx)
         if idx + 1 < len(packets):
             nxt_l, nxt_r = get_frame_pcm(idx + 1)
@@ -1128,7 +1277,7 @@ def repair_alac_bytes(
             method = "end_tag_only"
             patched = _patch_escape_packet_tail(pkt, cfg, rep_l, rep_r)
 
-        out[loc.offset:loc.offset + loc.size] = patched
+        write_packet(loc, patched)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         records.append(
             FrameRepairRecord(
@@ -1151,7 +1300,46 @@ def repair_alac_bytes(
                 elapsed_ms=elapsed_ms,
             )
         )
+    return records
 
+
+def repair_alac_bytes(
+    data: bytes,
+    *,
+    order: int = 16,
+    half_window: int = 512,
+    r_search_radius: int = 16,
+) -> tuple[bytes, RepairReport]:
+    """Detect and repair damaged ALAC escape frames in an MP4/fMP4 byte buffer.
+
+    Only the trailing bytes of damaged escape packets change; all other frames and
+    container boxes remain bit-identical.
+    """
+    cfg, container_kind, packets = parse_alac_packets(data)
+    scan = scan_alac_bytes(data)
+    if not scan.damaged_frames:
+        return data, RepairReport(
+            config=cfg,
+            container_kind=container_kind,
+            total_frames=scan.total_frames,
+            escape_frames=scan.escape_frames,
+            damaged_count=0,
+            repaired_count=0,
+            records=(),
+        )
+
+    out = bytearray(data)
+
+    def read_packet(loc: PacketLocation) -> bytes:
+        return bytes(out[loc.offset:loc.offset + loc.size])
+
+    def write_packet(loc: PacketLocation, patched: bytes) -> None:
+        out[loc.offset:loc.offset + loc.size] = patched
+
+    records = _repair_escape_frames(
+        cfg, packets, scan, read_packet, write_packet,
+        order=order, half_window=half_window, r_search_radius=r_search_radius,
+    )
     return bytes(out), RepairReport(
         config=cfg,
         container_kind=container_kind,
@@ -1171,17 +1359,39 @@ def repair_alac_file(
     half_window: int = 512,
     r_search_radius: int = 16,
 ) -> RepairReport:
-    """Repair damaged ALAC escape frames in ``src`` and write result to ``dst`` (or in-place)."""
+    """Repair damaged ALAC escape frames in ``src`` and write the result to ``dst`` (or in place).
+
+    The file is processed with bounded reads: only ``moov``/``moof`` headers and one
+    packet are resident at a time, and only the repaired packet bytes are written
+    back, so Hi-Res lossless tracks no longer need a full-file buffer.
+    """
     src_path = Path(src)
     dst_path = src_path if dst is None else Path(dst)
-    repaired_bytes, report = repair_alac_bytes(
-        src_path.read_bytes(),
-        order=order,
-        half_window=half_window,
-        r_search_radius=r_search_radius,
+    if dst_path != src_path:
+        _copy_file(src_path, dst_path)
+    with dst_path.open("r+b") as fp:
+        file_size = _file_size(fp)
+        cfg, container_kind, packets = _stream_layout(fp, file_size)
+
+        def read_packet(loc: PacketLocation) -> bytes:
+            return _read_span(fp, loc.offset, loc.size)
+
+        def write_packet(loc: PacketLocation, patched: bytes) -> None:
+            _write_packet_tail(fp, loc.offset, read_packet(loc), patched)
+
+        scan = _scan_packets(cfg, container_kind, packets, read_packet)
+        records = _repair_escape_frames(
+            cfg, packets, scan, read_packet, write_packet,
+            order=order, half_window=half_window, r_search_radius=r_search_radius,
+        )
+        fp.flush()
+        os.fsync(fp.fileno())
+    return RepairReport(
+        config=cfg,
+        container_kind=container_kind,
+        total_frames=scan.total_frames,
+        escape_frames=scan.escape_frames,
+        damaged_count=len(scan.damaged_frames),
+        repaired_count=len(records),
+        records=tuple(records),
     )
-    if report.repaired_count > 0 or dst_path != src_path:
-        tmp_path = dst_path.with_suffix(dst_path.suffix + ".tmp")
-        tmp_path.write_bytes(repaired_bytes)
-        tmp_path.replace(dst_path)
-    return report
