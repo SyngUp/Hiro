@@ -8,6 +8,7 @@ import _ssl
 import ssl
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 
@@ -26,6 +27,86 @@ _RETRYABLE_EXCEPTIONS = (
     httpx.ReadTimeout,
 )
 _log = get_logger('net')
+
+DEFAULT_STREAM_IDLE_TIMEOUT = 30.0
+DEFAULT_STREAM_CHUNK_SIZE = 65536
+
+
+class StreamIdleTimeout(NetError):
+    """Raised when a streamed response delivers no bytes within the idle budget."""
+
+    retryable: bool = True
+
+
+class StreamRangeError(NetError):
+    """Raised when a resume request cannot be honored without corrupting output."""
+
+    retryable: bool = False
+
+
+def _has_header(headers: dict, name: str) -> bool:
+    "Case-insensitive check for a header key in a plain dict."
+    target = name.lower()
+    return any(str(key).lower() == target for key in headers)
+
+
+class _IdleTimeoutWatchdog:
+    "Background inactivity timer that fires a callback after a period without a kick."
+
+    def __init__(self, timeout: float, on_timeout, *, clock=time.monotonic) -> None:
+        if timeout <= 0:
+            raise ValueError('timeout must be > 0')
+        self._timeout = float(timeout)
+        self._on_timeout = on_timeout
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last = clock()
+        self._stop_event = threading.Event()
+        self._stopped = False
+        self._fired = False
+        self._thread = threading.Thread(target=self._run, name='hiro-stream-watchdog', daemon=True)
+
+    @property
+    def fired(self) -> bool:
+        "Whether the watchdog has already fired."
+        with self._lock:
+            return self._fired
+
+    def start(self) -> None:
+        "Start the background timer thread."
+        self._thread.start()
+
+    def kick(self) -> None:
+        "Record activity so the idle countdown restarts."
+        with self._lock:
+            self._last = self._clock()
+
+    def stop(self) -> None:
+        "Stop the timer and wait briefly for the thread to exit."
+        with self._lock:
+            self._stopped = True
+        self._stop_event.set()
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=max(1.0, self._timeout * 2))
+
+    def check(self) -> bool:
+        "Evaluate once; fire the callback if the idle budget has elapsed."
+        with self._lock:
+            if self._stopped or self._fired:
+                return self._fired
+            if self._clock() - self._last < self._timeout:
+                return False
+            self._fired = True
+        self._on_timeout()
+        return True
+
+    def _run(self) -> None:
+        interval = min(self._timeout / 4.0, 0.25)
+        if interval <= 0:
+            interval = 0.05
+        while not self._stop_event.wait(interval):
+            if self.check():
+                return
 
 _ORIGINAL_SSL_CONTEXT = ssl.SSLContext
 _TRUSTSTORE_INJECTED = False
@@ -326,3 +407,93 @@ class HttpClient:
     def post(self, url: str, body: bytes, **kwargs) -> Response:
         """Send an HTTP POST request with a raw byte payload via :meth:`request`."""
         return self.request('POST', url, body=body, **kwargs)
+
+    def stream_bytes(
+        self,
+        url: str,
+        start: int = 0,
+        *,
+        headers: dict | None = None,
+        idle_timeout: float | None = DEFAULT_STREAM_IDLE_TIMEOUT,
+        chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
+    ) -> Iterator[bytes]:
+        """Stream a URL body from ``start`` with HTTP Range and an idle watchdog.
+
+        Yields raw byte chunks. A stall longer than ``idle_timeout`` seconds
+        raises :class:`StreamIdleTimeout` (retryable) after closing the
+        connection to unblock the read. ``status == 416`` yields nothing. When
+        ``start`` is non-zero the server must honour ``Range`` (a 200 response
+        raises :class:`StreamRangeError`).
+        """
+        if start < 0:
+            raise ValueError('start must be >= 0')
+        if chunk_size <= 0:
+            raise ValueError('chunk_size must be > 0')
+        merged = _merge_headers(self.user_agent, headers)
+        if not (headers and _has_header(headers, 'accept-encoding')):
+            merged['Accept-Encoding'] = 'identity'
+        if start:
+            merged['Range'] = 'bytes=%d-' % start
+        timeout = httpx.Timeout(connect=self.timeout, read=None, write=self.timeout, pool=self.timeout)
+        timed_out = threading.Event()
+        response_holder: list[httpx.Response] = []
+
+        def _on_timeout() -> None:
+            timed_out.set()
+            for response in response_holder:
+                try:
+                    response.close()
+                except Exception:  # noqa: BLE001 - best-effort unblock of the reader
+                    pass
+
+        with self._client.stream('GET', url, headers=merged, timeout=timeout, follow_redirects=True) as response:
+            response_holder.append(response)
+            status = int(response.status_code)
+            if start and status == 200:
+                raise StreamRangeError('server ignored Range request', url=url, reason='HTTP 200 for ranged resume')
+            if status == 416:
+                return
+            if status not in (200, 206):
+                raise NetError('stream HTTP %d' % status, url=url, reason='HTTP %d' % status)
+            self.clock.update_from_headers(dict(response.headers))
+            watchdog: _IdleTimeoutWatchdog | None = None
+            if idle_timeout is not None and idle_timeout > 0:
+                watchdog = _IdleTimeoutWatchdog(float(idle_timeout), _on_timeout)
+                watchdog.start()
+            try:
+                for chunk in response.iter_bytes(chunk_size):
+                    if timed_out.is_set():
+                        break
+                    if watchdog is not None:
+                        watchdog.kick()
+                    if chunk:
+                        yield chunk
+                if timed_out.is_set():
+                    raise StreamIdleTimeout('stream idle timeout', url=url, reason='no data for %ss' % idle_timeout)
+            except (httpx.HTTPError, OSError) as error:
+                if timed_out.is_set():
+                    raise StreamIdleTimeout('stream idle timeout', url=url, reason='no data for %ss' % idle_timeout) from error
+                detail = (str(error) or error.__class__.__name__)[:160]
+                raise NetError('stream transport failure', url=url, reason=detail) from error
+            finally:
+                if watchdog is not None:
+                    watchdog.stop()
+
+
+def stream_bytes(
+    client: HttpClient,
+    url: str,
+    start: int = 0,
+    *,
+    headers: dict | None = None,
+    idle_timeout: float | None = DEFAULT_STREAM_IDLE_TIMEOUT,
+    chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
+) -> Iterator[bytes]:
+    """Module-level convenience wrapper around :meth:`HttpClient.stream_bytes`."""
+    return client.stream_bytes(
+        url,
+        start,
+        headers=headers,
+        idle_timeout=idle_timeout,
+        chunk_size=chunk_size,
+    )
