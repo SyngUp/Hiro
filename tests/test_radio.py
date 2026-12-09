@@ -8,14 +8,16 @@ import io
 import json
 import struct
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from hiro import cli, config as config_mod, m3u8, radio, spc as spc_mod, urls
+from hiro.auth.store import CookieJar
 from hiro.crypto import cbc_encrypt
-from hiro.errors import ConfigError, FpsError, LinkError
-from hiro.media import find_path, iter_boxes, parse_tenc_entries
+from hiro.errors import ConfigError, FpsError, LinkError, PlaylistError
+from hiro.media import TrackMetadata, find_path, iter_boxes, parse_tenc_entries
 from hiro.net import Response
 
 
@@ -1459,6 +1461,465 @@ class RadioProtocolTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx_err:
                     parser.parse_args(["radio", "ra.985484943", "--lyrics", "--no-lyrics"])
             self.assertEqual(ctx_err.exception.code, 2)
+
+    def test_tracks_station_with_requires_subscription_false_still_runs_precheck(self) -> None:
+        station_doc = {
+            "data": [{
+                "id": "ra.985484943",
+                "type": "stations",
+                "attributes": {
+                    "name": "Free-Looking Tracks Station",
+                    "isLive": False,
+                    "requiresSubscription": False,
+                    "kind": "editorial",
+                    "playParams": {"id": "ra.985484943", "kind": "radioStation", "format": "tracks"},
+                },
+            }]
+        }
+
+        def fake_http(url, body, headers, method="GET"):
+            if "/v1/catalog/us/stations/ra.985484943" in url:
+                return _resp(200, {}, json.dumps(station_doc).encode("utf-8"))
+            raise AssertionError(f"unexpected HTTP call after precheck failure: {url}")
+
+        fake_ctx = {
+            "session": type("Sess", (), {"storefront": "143441", "user_agent": "HiroTest/1.0"})(),
+            "client": type("Cli", (), {"user_agent": "HiroTest/1.0"})(),
+            "traced_http": fake_http,
+            "control_requests": [],
+            "stats": {"media_request_count": 0},
+            "precheck": None,
+        }
+        precheck_calls: list[bool] = []
+
+        def failing_precheck(ctx):
+            precheck_calls.append(True)
+            raise FpsError("subscription required for tracks station")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            with patch.object(rt, "_prepare_run_context", return_value=fake_ctx), \
+                 patch.object(rt, "_ensure_amp_lyrics_tokens", return_value=("tok", "mut", None)), \
+                 patch.object(rt, "_run_subscription_precheck", side_effect=failing_precheck):
+                with self.assertRaises(FpsError):
+                    rt.run_radio("https://music.apple.com/us/station/ra.985484943", out=tmp)
+            self.assertEqual(len(precheck_calls), 1)
+
+    def test_cookie_jar_thread_safety_and_dual_live_shared_ckc_cache(self) -> None:
+        jar = CookieJar()
+        errors: list[Exception] = []
+
+        def worker(tid: int) -> None:
+            try:
+                for idx in range(50):
+                    jar.update_from_headers(
+                        "https://linear.tv.apple.com/v1/radio/streaming-key-delivery",
+                        [("Set-Cookie", f"c{tid}=v{idx}; Domain=.apple.com; Path=/")],
+                    )
+                    hdr = jar.header_for("https://linear.tv.apple.com/v1/radio/streaming-key-delivery")
+                    if f"c{tid}=" not in hdr:
+                        raise AssertionError(f"missing cookie for thread {tid}: {hdr}")
+                    _ = jar.to_list()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(jar.to_list()), 6)
+
+        cert_der, cert_key = _make_test_cert()
+        kid = bytes.fromhex("55555555555555555555555555555555")
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        iv = bytes.fromhex("10112233445566778899aabbccddeeff")
+        init_bytes = _build_cmaf_init(kid, iv)
+        seg_bytes = _build_encrypted_cmaf_segment([b"A" * 32], key, iv, decode_time=96000)
+        key_uri = "skd://linear/live-shared-key"
+        # Video playlist has an extra newer edge segment (00:06); audio live edge is 00:00.
+        # PDT alignment should align both tracks to start from 00:00.
+        video_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:6",
+            "#EXT-X-MEDIA-SEQUENCE:10",
+            '#EXT-X-MAP:URI="v_init.mp4"',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/live-shared-key",KEYFORMAT="com.apple.streamingkeydelivery"',
+            "#EXT-X-PROGRAM-DATE-TIME:2026-12-09T00:00:00Z",
+            "#EXTINF:6.0,",
+            "v_seg_00.m4s",
+            "#EXT-X-PROGRAM-DATE-TIME:2026-12-09T00:00:06Z",
+            "#EXTINF:6.0,",
+            "v_seg_06.m4s",
+        ])
+        audio_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:6",
+            "#EXT-X-MEDIA-SEQUENCE:10",
+            '#EXT-X-MAP:URI="a_init.mp4"',
+            '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://linear/live-shared-key",KEYFORMAT="com.apple.streamingkeydelivery"',
+            "#EXT-X-PROGRAM-DATE-TIME:2026-12-09T00:00:00Z",
+            "#EXTINF:6.0,",
+            "a_seg_00.m4s",
+        ])
+        fetched_uris: list[str] = []
+        fetch_lock = threading.Lock()
+
+        def live_http(url, body, headers, method="GET"):
+            with fetch_lock:
+                fetched_uris.append(url)
+            if url.endswith("video.m3u8"):
+                return _resp(200, {}, video_m3u8.encode("utf-8"))
+            if url.endswith("audio.m3u8"):
+                return _resp(200, {}, audio_m3u8.encode("utf-8"))
+            if url.endswith("_init.mp4"):
+                return _resp(200, {}, init_bytes)
+            return _resp(200, {}, seg_bytes)
+
+        real_build_spc = spc_mod.build_spc
+        mats_holder: dict[str, spc_mod.SpcMaterials] = {}
+        mats_lock = threading.Lock()
+
+        def tracked_build_spc(cd, ku, aid, **kw):
+            art = real_build_spc(cd, ku, aid, **kw)
+            with mats_lock:
+                mats_holder[ku] = art.materials
+            return art
+
+        ckc_count = 0
+        ckc_lock = threading.Lock()
+        live_session = type("LiveSess", (), {"cookies": CookieJar()})()
+
+        class LiveStoreClient:
+            def request(self, session, url, body=b"", method="GET", headers=None, *, sign_data=None, sign=True):
+                nonlocal ckc_count
+                session.cookies.update_from_headers(url, [("Set-Cookie", "ls=ok; Domain=.apple.com; Path=/")])
+                _ = session.cookies.header_for(url)
+                req = json.loads(body.decode("utf-8"))
+                with mats_lock:
+                    m = mats_holder[req["uri"]]
+                blob = build_ckc_for_test(
+                    r1=m.r1, anti_replay_seed=m.anti_replay_seed, sk=m.sk,
+                    content_key=key, content_iv=iv,
+                )
+                with ckc_lock:
+                    ckc_count += 1
+                resp_doc = {"status": 0, "license": base64.b64encode(blob).decode("ascii")}
+                return _resp(200, {}, json.dumps(resp_doc).encode("utf-8"))
+
+        def fake_mux(v_path, a_path, out_path, **kw):
+            Path(out_path).write_bytes(Path(v_path).read_bytes() + Path(a_path).read_bytes())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_mp4 = Path(tmp) / "live_dual.mp4"
+            with patch.object(spc_mod, "build_spc", side_effect=tracked_build_spc), \
+                 patch.object(radio, "mux_av_tracks", side_effect=fake_mux):
+                rec = radio.record_radio_dual_stream(
+                    live_http,
+                    LiveStoreClient(),
+                    live_session,
+                    "https://cdn.example/live/video.m3u8",
+                    "https://cdn.example/live/audio.m3u8",
+                    cert_der,
+                    out_mp4,
+                    duration=5.0,
+                    faststart=False,
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertEqual(ckc_count, 1)
+            self.assertEqual(rec["key_uris"], [key_uri])
+            self.assertIn("https://cdn.example/live/v_seg_00.m4s", fetched_uris)
+            self.assertNotIn("https://cdn.example/live/v_seg_06.m4s", fetched_uris)
+
+    def test_dual_track_mux_with_metadata_is_atomic_and_single_faststart(self) -> None:
+        kid = bytes.fromhex("66666666666666666666666666666666")
+        iv = bytes.fromhex("10112233445566778899aabbccddeeff")
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        init_bytes = _build_cmaf_init(kid, iv)
+        seg_bytes = _build_encrypted_cmaf_segment([b"B" * 32], key, iv, decode_time=0)
+        vod_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:6",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            '#EXT-X-MAP:URI="init.mp4"',
+            "#EXTINF:6.0,",
+            "seg0.m4s",
+            "#EXT-X-ENDLIST",
+        ])
+
+        def clear_http(url, body, headers, method="GET"):
+            if url.endswith(".m3u8"):
+                return _resp(200, {}, vod_m3u8.encode("utf-8"))
+            if url.endswith("init.mp4"):
+                return _resp(200, {}, init_bytes)
+            return _resp(200, {}, seg_bytes)
+
+        mux_calls: list[dict] = []
+        finalize_calls: list[dict] = []
+
+        def recording_mux(v_path, a_path, out_path, **kw):
+            mux_calls.append({"out_path": Path(out_path), "faststart": kw.get("faststart"), "overwrite": kw.get("overwrite")})
+            Path(out_path).write_bytes(b"MUXED_DATA")
+
+        def recording_finalize(path, *, metadata=None, faststart=True):
+            finalize_calls.append({"path": Path(path), "faststart": faststart, "title": metadata.title if metadata else None})
+            Path(path).write_bytes(Path(path).read_bytes() + b"_FINALIZED")
+
+        meta = TrackMetadata(title="Atomic Episode")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "episode.mp4"
+            target.write_bytes(b"ORIGINAL_EXISTING")
+            # If finalize fails, target must remain intact (no unfinalized half-written overwrite).
+            with patch.object(radio, "mux_av_tracks", side_effect=recording_mux), \
+                 patch.object(radio, "finalize_m4a_file", side_effect=RuntimeError("tag write failed")):
+                with self.assertRaises(RuntimeError):
+                    radio.record_radio_dual_stream(
+                        clear_http, object(), object(),
+                        "https://cdn.example/v/index.m3u8",
+                        "https://cdn.example/a/index.m3u8",
+                        None, target, overwrite=True, metadata=meta, faststart=True,
+                    )
+            self.assertEqual(target.read_bytes(), b"ORIGINAL_EXISTING")
+            self.assertEqual(len(mux_calls), 1)
+            self.assertNotEqual(mux_calls[0]["out_path"], target)
+            self.assertFalse(mux_calls[0]["faststart"])
+
+            mux_calls.clear()
+            # On success, mux uses faststart=False into temp file, finalize runs once with faststart=True, then atomic commit.
+            with patch.object(radio, "mux_av_tracks", side_effect=recording_mux), \
+                 patch.object(radio, "finalize_m4a_file", side_effect=recording_finalize):
+                rec = radio.record_radio_dual_stream(
+                    clear_http, object(), object(),
+                    "https://cdn.example/v/index.m3u8",
+                    "https://cdn.example/a/index.m3u8",
+                    None, target, overwrite=True, metadata=meta, faststart=True,
+                )
+            self.assertEqual(target.read_bytes(), b"MUXED_DATA_FINALIZED")
+            self.assertEqual(rec["bytes"], len(b"MUXED_DATA_FINALIZED"))
+            self.assertFalse(mux_calls[0]["faststart"])
+            self.assertEqual(finalize_calls[0]["path"], mux_calls[0]["out_path"])
+            self.assertTrue(finalize_calls[0]["faststart"])
+
+    def test_batch_stations_no_double_relogin_dedup_names_and_precheck_summary(self) -> None:
+        # Two distinct stations sharing the same display name.
+        def make_station_doc(sid: str) -> dict:
+            return {
+                "data": [{
+                    "id": sid,
+                    "type": "stations",
+                    "attributes": {
+                        "name": "Duplicate Radio",
+                        "isLive": True,
+                        "requiresSubscription": False,
+                        "kind": "streaming",
+                        "playParams": {"id": sid, "kind": "radioStation", "format": "stream", "hasDrm": False},
+                    },
+                }]
+            }
+
+        clear_vod = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:6",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            '#EXT-X-MAP:URI="init.mp4"',
+            "#EXTINF:6.0,",
+            "seg0.m4s",
+            "#EXT-X-ENDLIST",
+        ])
+        kid = bytes.fromhex("77777777777777777777777777777777")
+        iv = bytes.fromhex("10112233445566778899aabbccddeeff")
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        init_bytes = _build_cmaf_init(kid, iv)
+        seg_bytes = _build_encrypted_cmaf_segment([b"C" * 32], key, iv, decode_time=0)
+
+        def fake_http(url, body, headers, method="GET"):
+            if "/v1/catalog/us/stations/ra.111" in url:
+                return _resp(200, {}, json.dumps(make_station_doc("ra.111")).encode("utf-8"))
+            if "/v1/catalog/us/stations/ra.222" in url:
+                return _resp(200, {}, json.dumps(make_station_doc("ra.222")).encode("utf-8"))
+            if "/v1/play/assets" in url:
+                return _resp(200, {}, json.dumps({"results": {"assets": [{"url": "https://cdn.example/s/prog.m3u8"}]}}).encode("utf-8"))
+            if url.endswith("prog.m3u8"):
+                return _resp(200, {}, clear_vod.encode("utf-8"))
+            if url.endswith("init.mp4"):
+                return _resp(200, {}, init_bytes)
+            return _resp(200, {}, seg_bytes)
+
+        relogin_flags: list[bool] = []
+
+        def fake_prepare_ctx(**kw):
+            relogin_flags.append(bool(kw.get("relogin", False)))
+            return {
+                "normalized_source": "subplayback",
+                "session": type("Sess", (), {"storefront": "143441", "user_agent": "HiroTest/1.0"})(),
+                "client": type("Cli", (), {"user_agent": "HiroTest/1.0"})(),
+                "traced_http": fake_http,
+                "precheck": None,
+                "control_requests": [],
+                "stats": {"media_request_count": 0},
+                "relogged_in": bool(kw.get("relogin", False)),
+            }
+
+        urls_batch = [
+            "https://music.apple.com/us/station/ra.111",
+            "https://music.apple.com/us/station/ra.222",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Runtime.create(tmp)
+            out_dir = Path(tmp) / "batch_out"
+            with patch.object(rt, "_prepare_run_context", side_effect=fake_prepare_ctx), \
+                 patch.object(rt, "_ensure_amp_lyrics_tokens", return_value=("tok", "mut", None)), \
+                 patch.object(rt, "_stop_lease", return_value=None):
+                summary = rt.run_batch(
+                    urls_batch,
+                    out=str(out_dir),
+                    relogin=True,
+                    embed_metadata=False,
+                    embed_artwork=False,
+                    faststart=False,
+                )
+            # Outer run_batch got relogin=True; both child run_radio calls received relogin=False.
+            self.assertEqual(relogin_flags, [True, False, False])
+            self.assertEqual(summary["succeeded_count"], 2)
+            out_names = [Path(item["output"]).name for item in summary["succeeded"]]
+            self.assertEqual(out_names, ["Duplicate Radio.m4a", "Duplicate Radio (ra.222).m4a"])
+            self.assertTrue((out_dir / "Duplicate Radio.m4a").exists())
+            self.assertTrue((out_dir / "Duplicate Radio (ra.222).m4a").exists())
+            self.assertIsNotNone(summary["precheck"])
+            self.assertEqual(summary["precheck"]["state"], "not_required")
+            self.assertEqual(summary["precheck"]["stations"], 2)
+
+            # Also verify CLI batch dry-run (_run_inspect) forwards relogin=False, deduplicates names, and populates precheck.
+            relogin_flags.clear()
+            dry_out_dir = Path(tmp) / "dry_out"
+            out_buf = io.StringIO()
+            with patch.object(Runtime, "create", return_value=rt), \
+                 patch.object(rt, "_prepare_run_context", side_effect=fake_prepare_ctx), \
+                 patch.object(rt, "_ensure_amp_lyrics_tokens", return_value=("tok", "mut", None)), \
+                 contextlib.redirect_stdout(out_buf):
+                rc = cli.main([
+                    "run", *urls_batch,
+                    "--dry-run", "--relogin", "--out", str(dry_out_dir), "--state", tmp,
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(relogin_flags, [True, False, False])
+            dry_summary = json.loads(out_buf.getvalue())
+            dry_names = [Path(item["planned_output"]).name for item in dry_summary["tracks"]]
+            self.assertEqual(dry_names, ["Duplicate Radio.m4a", "Duplicate Radio (ra.222).m4a"])
+            self.assertIsNotNone(dry_summary["precheck"])
+            self.assertEqual(dry_summary["precheck"]["state"], "not_required")
+            self.assertEqual(dry_summary["precheck"]["stations"], 2)
+
+    def test_key_server_strict_path_port_and_cert_url_domain_validation(self) -> None:
+        # Exact allowed path + implicit or :443 port accepted.
+        self.assertTrue(radio.is_allowed_radio_key_server("https://linear.tv.apple.com:443/v1/radio/streaming-key-delivery"))
+        # Arbitrary prefix before allowed path, dot-dot segments, and non-443 ports rejected.
+        self.assertFalse(radio.is_allowed_radio_key_server("https://linear.tv.apple.com/prefix/v1/radio/streaming-key-delivery"))
+        self.assertFalse(radio.is_allowed_radio_key_server("https://linear.tv.apple.com/a/../v1/radio/streaming-key-delivery"))
+        self.assertFalse(radio.is_allowed_radio_key_server("https://linear.tv.apple.com:8443/v1/radio/streaming-key-delivery"))
+
+        # Cert URL domain & port whitelist.
+        self.assertTrue(radio.is_allowed_radio_cert_url("https://s.mzstatic.com/skdtool_2021_certbundle.bin"))
+        self.assertTrue(radio.is_allowed_radio_cert_url("https://play.itunes.apple.com:443/cert.der"))
+        self.assertTrue(radio.is_allowed_radio_cert_url("https://cdn.applemusic.com/fps/cert.bin"))
+        self.assertFalse(radio.is_allowed_radio_cert_url("https://evil.example/cert.bin"))
+        self.assertFalse(radio.is_allowed_radio_cert_url("https://s.mzstatic.com:8443/cert.bin"))
+        self.assertFalse(radio.is_allowed_radio_cert_url("http://s.mzstatic.com/cert.bin"))
+        self.assertFalse(radio.is_allowed_radio_cert_url("https://user@s.mzstatic.com/cert.bin"))
+
+        with self.assertRaises(FpsError):
+            radio.fetch_radio_certificate(lambda *_a, **_kw: _resp(200, {}, b"\x30\x00"), "https://evil.example/cert.bin")
+
+        bad_cert_resp = _resp(200, {}, json.dumps({"results": {"assets": [{
+            "url": "https://cdn.example/index.m3u8",
+            "keyServerUrl": radio.RADIO_FPS_URL,
+            "fairPlayKeyCertificateUrl": "https://evil.example/cert.bin",
+        }]}}).encode("utf-8"))
+        with self.assertRaises(FpsError):
+            radio.fetch_radio_play_asset(lambda *_a, **_kw: bad_cert_resp, {"id": "ra.1"}, "tok", "mut")
+
+    def test_resolve_playlist_empty_variants_mixed_prefer_video_and_minor_edge_cases(self) -> None:
+        # Empty variants master raises PlaylistError (not ValueError).
+        broken_master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS=\"mp4a.40.2\"\n"
+        with self.assertRaises(PlaylistError):
+            radio.resolve_radio_playlist(lambda *_a, **_kw: _resp(200, {}, broken_master.encode("utf-8")), "https://cdn.example/broken.m3u8")
+
+        # Mixed master honors prefer_video=False vs prefer_video=True.
+        mixed_master = "\n".join([
+            "#EXTM3U",
+            '#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2"',
+            "audio/aac.m3u8",
+            '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2"',
+            "video/1080p.m3u8",
+        ])
+        res_audio = radio.resolve_radio_playlist(lambda *_a, **_kw: _resp(200, {}, mixed_master.encode("utf-8")), "https://cdn.example/mixed/master.m3u8", prefer_video=False)
+        self.assertFalse(res_audio.is_video)
+        self.assertEqual(res_audio.media_url, "https://cdn.example/mixed/audio/aac.m3u8")
+        res_video = radio.resolve_radio_playlist(lambda *_a, **_kw: _resp(200, {}, mixed_master.encode("utf-8")), "https://cdn.example/mixed/master.m3u8", prefer_video=True)
+        self.assertTrue(res_video.is_video)
+        self.assertEqual(res_video.media_url, "https://cdn.example/mixed/video/1080p.m3u8")
+
+        # classify_station rejects bool True for mediaType == 1.
+        bool_info = radio.StationInfo(
+            station_id="ra.9001", name="Bool MediaType", storefront="us", is_live=True, kind="streaming",
+            play_params={"id": "ra.9001", "format": "stream", "mediaType": True},
+        )
+        st_type, st_is_video = radio.classify_station(bool_info)
+        self.assertEqual(st_type, "live")
+        self.assertFalse(st_is_video)
+
+        # Live stream reusing same URI with distinct #EXT-X-BYTERANGE records all segments.
+        kid = bytes.fromhex("88888888888888888888888888888888")
+        iv = bytes.fromhex("10112233445566778899aabbccddeeff")
+        key = bytes.fromhex("00112233445566778899aabbccddeeff")
+        init_bytes = _build_cmaf_init(kid, iv)
+        seg1_bytes = _build_encrypted_cmaf_segment([b"D" * 32], key, iv, decode_time=0)
+        seg2_bytes = _build_encrypted_cmaf_segment([b"E" * 32], key, iv, decode_time=48000)
+        combined_blob = seg1_bytes + seg2_bytes
+        poll1_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:6",
+            '#EXT-X-MAP:URI="init.mp4"',
+            "#EXTINF:6.0,",
+            f"#EXT-X-BYTERANGE:{len(seg1_bytes)}@0",
+            "stream.m4s",
+        ])
+        poll2_m3u8 = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-TARGETDURATION:6",
+            '#EXT-X-MAP:URI="init.mp4"',
+            "#EXTINF:6.0,",
+            f"#EXT-X-BYTERANGE:{len(seg1_bytes)}@0",
+            "stream.m4s",
+            "#EXTINF:6.0,",
+            f"#EXT-X-BYTERANGE:{len(seg2_bytes)}@{len(seg1_bytes)}",
+            "stream.m4s",
+        ])
+        pl_calls = 0
+
+        def byterange_http(url, body, headers, method="GET"):
+            nonlocal pl_calls
+            if url.endswith("live.m3u8"):
+                pl_calls += 1
+                return _resp(200, {}, (poll1_m3u8 if pl_calls == 1 else poll2_m3u8).encode("utf-8"))
+            if url.endswith("init.mp4"):
+                return _resp(200, {}, init_bytes)
+            rng = headers.get("Range", "")
+            if rng.startswith("bytes="):
+                start_s, end_s = rng[6:].split("-", 1)
+                return _resp(206, {}, combined_blob[int(start_s):int(end_s) + 1])
+            return _resp(200, {}, combined_blob)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_m4a = Path(tmp) / "byterange.m4a"
+            rec = radio.record_radio_stream(
+                byterange_http, object(), object(),
+                "https://cdn.example/br/live.m3u8", None, out_m4a,
+                duration=10.0, faststart=False, sleep_fn=lambda _s: None, track_label="audio",
+            )
+            self.assertEqual(rec["segments_recorded"], 2)
+            self.assertAlmostEqual(rec["duration_recorded"], 12.0, places=2)
 
 
 if __name__ == "__main__":

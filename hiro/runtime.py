@@ -1827,6 +1827,7 @@ class Runtime:
         fetch_lyrics: bool = True,
         source: str = 'subplayback',
         lease: bool = False,
+        used_names: set[str] | None = None,
     ) -> dict:
         """Resolve any Apple Music ``ra.`` station (tracks queue, VOD episode, or live stream)."""
         station_id, url_storefront = normalize_station_id(station)
@@ -1889,7 +1890,7 @@ class Runtime:
                 raise
 
         station_type = station_info.station_type
-        if station_info.requires_subscription is False:
+        if station_type != 'tracks' and station_info.requires_subscription is False:
             ctx['precheck'] = {
                 'skipped': True,
                 'ok': True,
@@ -1970,7 +1971,7 @@ class Runtime:
             )
             succeeded: list[dict] = []
             failed: list[dict] = []
-            used_names: set[str] = set()
+            local_used_names: set[str] = used_names if used_names is not None else set()
             lease_summary = None
             station_url = station_info.url or f'https://music.apple.com/{station_info.storefront}/station/{station_info.station_id}'
             try:
@@ -1978,7 +1979,7 @@ class Runtime:
                     self._start_lease(ctx)
                 for pos, track in enumerate(tracks, 1):
                     self._renew_lease_if_needed(ctx)
-                    target = _unique_batch_target(out_dir, track, effective_template, used_names)
+                    target = _unique_batch_target(out_dir, track, effective_template, local_used_names)
                     _log.info(
                         'track {}/{}: id={}{} -> {}',
                         pos,
@@ -2091,9 +2092,16 @@ class Runtime:
         ext = '.mp4' if is_video else '.m4a'
         default_name = sanitize_filename(station_info.name or station_info.station_id) + ext
         if out is None:
-            target = Path(default_name)
-        elif _is_directory_output(out):
-            target = Path(out) / default_name
+            if used_names is not None:
+                target = _unique_station_target(Path('.'), default_name, station_info.station_id, used_names)
+            else:
+                target = Path(default_name)
+        elif _is_directory_output(out) or used_names is not None:
+            target_dir = Path(out).expanduser()
+            if used_names is not None:
+                target = _unique_station_target(target_dir, default_name, station_info.station_id, used_names)
+            else:
+                target = target_dir / default_name
         else:
             target = Path(out)
 
@@ -2508,6 +2516,7 @@ class Runtime:
         finally:
             lease_summary = self._stop_lease(ctx)
 
+        station_prechecks: list[dict[str, Any]] = []
         for station_link in station_links:
             try:
                 station_res = self.run_radio(
@@ -2525,7 +2534,7 @@ class Runtime:
                     artwork_size=artwork_size,
                     media_user_token=media_user_token,
                     faststart=faststart,
-                    relogin=relogin,
+                    relogin=False,
                     email=email,
                     password_file=password_file,
                     password_provider=password_provider,
@@ -2538,6 +2547,7 @@ class Runtime:
                     fetch_lyrics=fetch_lyrics,
                     source=source,
                     lease=lease,
+                    used_names=used_names,
                 )
                 raw_ctrl = station_res.get('control_requests')
                 if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
@@ -2545,6 +2555,8 @@ class Runtime:
                 ctx['stats']['media_request_count'] += int(station_res.get('media_request_count') or 0)
                 if cert_info is None and isinstance(station_res.get('fps_cert'), dict):
                     cert_info = station_res.get('fps_cert')
+                if isinstance(station_res.get('precheck'), dict):
+                    station_prechecks.append(station_res['precheck'])
                 if station_res.get('station_type') == 'tracks':
                     for item in station_res.get('succeeded') or []:
                         entry = dict(item)
@@ -2582,6 +2594,8 @@ class Runtime:
                     'error': str(exc),
                 })
 
+        if ctx.get('precheck') is None and station_prechecks:
+            ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
         total_items = len(succeeded) + len(failed)
 
         _log.info(
@@ -2687,6 +2701,47 @@ def _unique_batch_target(
         key = name.lower()
     used_names.add(key)
     return out_dir / name
+
+
+def _unique_station_target(
+    out_dir: Path,
+    default_name: str,
+    station_id: str,
+    used_names: set[str],
+) -> Path:
+    name = default_name
+    key = name.lower()
+    if key in used_names:
+        stem, dot, ext = name.rpartition('.')
+        candidate = f'{stem} ({station_id}).{ext}' if dot else f'{name} ({station_id})'
+        suffix_idx = 2
+        while candidate.lower() in used_names:
+            candidate = f'{stem} ({station_id}-{suffix_idx}).{ext}' if dot else f'{name} ({station_id}-{suffix_idx})'
+            suffix_idx += 1
+        name = candidate
+        key = name.lower()
+    used_names.add(key)
+    return out_dir / name
+
+
+def _summarize_station_prechecks(prechecks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not prechecks:
+        return None
+    if len(prechecks) == 1:
+        return dict(prechecks[0])
+    states = [str(item['state']) for item in prechecks if item.get('state')]
+    unique_states = list(dict.fromkeys(states))
+    sources = [str(item['source']) for item in prechecks if item.get('source')]
+    unique_sources = list(dict.fromkeys(sources))
+    return {
+        'skipped': all(bool(item.get('skipped', False)) for item in prechecks),
+        'ok': all(bool(item.get('ok', True)) for item in prechecks),
+        'state': unique_states[0] if len(unique_states) == 1 else ('mixed' if unique_states else 'unknown'),
+        'states': unique_states,
+        'source': unique_sources[0] if len(unique_sources) == 1 else 'station_batch',
+        'requests': sum(int(item.get('requests') or 0) for item in prechecks),
+        'stations': len(prechecks),
+    }
 
 
 def _resolve_single_output(

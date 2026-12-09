@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import threading
 import time
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
@@ -60,6 +61,7 @@ class CookieJar:
 
     def __init__(self) -> None:
         self.cookies: list[Cookie] = []
+        self._lock = threading.RLock()
 
     def update_from_headers(self, url: str, headers) -> None:
         """Parse ``Set-Cookie`` headers from a response for ``url`` into the jar."""
@@ -88,8 +90,9 @@ class CookieJar:
                         cookie.expires = time.time() + int(attribute.split('=', 1)[1])
                     except ValueError:
                         pass
-            self.cookies = [c for c in self.cookies if c.name != cookie.name or c.domain != cookie.domain]
-            self.cookies.append(cookie)
+            with self._lock:
+                self.cookies = [c for c in self.cookies if c.name != cookie.name or c.domain != cookie.domain]
+                self.cookies.append(cookie)
 
     def header_for(self, url: str, now: float | None = None) -> str:
         """Build the ``Cookie`` request header value matching ``url`` at ``now``."""
@@ -97,16 +100,18 @@ class CookieJar:
         parsed = urlparse(url)
         host = parsed.hostname or ''
         path = parsed.path or '/'
-        matching = [cookie for cookie in self.cookies if cookie.matches(host, path, now)]
+        with self._lock:
+            matching = [cookie for cookie in self.cookies if cookie.matches(host, path, now)]
         matching.sort(key=lambda cookie: len(cookie.path), reverse=True)
         return '; '.join(cookie.name + '=' + cookie.value for cookie in matching)
 
     def to_list(self) -> list:
         """Serialize all cookies in the jar into a list of dictionaries."""
-        return [
-            {'name': c.name, 'value': c.value, 'domain': c.domain, 'path': c.path, 'expires': c.expires}
-            for c in self.cookies
-        ]
+        with self._lock:
+            return [
+                {'name': c.name, 'value': c.value, 'domain': c.domain, 'path': c.path, 'expires': c.expires}
+                for c in self.cookies
+            ]
 
     @classmethod
     def from_list(cls, items) -> 'CookieJar':

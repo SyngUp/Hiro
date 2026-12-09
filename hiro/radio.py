@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlparse
@@ -58,6 +61,11 @@ RADIO_LICENSE_ALLOWED_PATHS: tuple[str, ...] = (
     "/WebObjects/MZPlay.woa/wa/fpsRequest",
     "/WebObjects/MZPlayLocal.woa/wa/fpsRequest",
     "/WebObjects/MZPlay.woa/podcast/hls/license/streaming/start",
+)
+RADIO_CERT_ALLOWED_DOMAINS: tuple[str, ...] = (
+    "apple.com",
+    "mzstatic.com",
+    "applemusic.com",
 )
 AMP_STATION_URL = AMP_API_HOST + "/v1/catalog/%(storefront)s/stations/%(station_id)s"
 AMP_STATION_NEXT_TRACKS_URL = AMP_API_HOST + "/v1/me/stations/next-tracks/%(station_id)s"
@@ -193,7 +201,7 @@ def classify_station(info: StationInfo) -> tuple[str, bool]:
     """
     pp = info.play_params if isinstance(info.play_params, dict) else {}
     raw_media_type = pp.get("mediaType")
-    is_video = info.media_kind.strip().lower() == "video" or raw_media_type == 1
+    is_video = info.media_kind.strip().lower() == "video" or (not isinstance(raw_media_type, bool) and raw_media_type == 1)
     fmt = str(pp.get("format") or "").strip().lower()
     if fmt == "tracks":
         return "tracks", False
@@ -306,11 +314,40 @@ def is_allowed_radio_key_server(
         return False
     if parsed.username is not None or parsed.password is not None:
         return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
     host = (parsed.hostname or "").lower()
     if not (host == "apple.com" or host.endswith(".apple.com")):
         return False
     path = parsed.path or ""
-    return any(path == allowed or path.endswith(allowed) for allowed in RADIO_LICENSE_ALLOWED_PATHS)
+    if ".." in path.split("/") or "%2e" in path.lower():
+        return False
+    return path in RADIO_LICENSE_ALLOWED_PATHS
+
+
+def is_allowed_radio_cert_url(url: str) -> bool:
+    """Validate that ``url`` is an allowed Apple HTTPS FPS certificate endpoint."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    return any(host == domain or host.endswith("." + domain) for domain in RADIO_CERT_ALLOWED_DOMAINS)
 
 
 def radio_license_format(key_server_url: str) -> str:
@@ -595,7 +632,7 @@ def _extract_fps_cert_url(asset: dict[str, Any]) -> str:
             continue
         low = key.lower()
         if "cert" in low and ("fairplay" in low or "fps" in low or "skd" in low or low in {"certurl", "certificateurl", "keycertificateurl"}):
-            if value.strip().startswith("https://"):
+            if is_allowed_radio_cert_url(value):
                 return value.strip()
     return ""
 
@@ -642,8 +679,8 @@ def fetch_radio_play_asset(
                 "unsupported radio licence service",
                 key_server_url=key_server_url,
             )
-        if not cert_url.startswith("https://"):
-            raise FpsError("radio play/assets returned no valid FPS certificate URL")
+        if not is_allowed_radio_cert_url(cert_url):
+            raise FpsError("radio play/assets returned no valid FPS certificate URL", cert_url=cert_url or "-")
         has_drm = True
     elif has_drm_hint is False:
         has_drm = False
@@ -671,8 +708,8 @@ def fetch_radio_certificate(
     user_agent: str = BUNDLE_VERSION,
 ) -> bytes:
     """Download and validate the radio FPS DER certificate from ``cert_url``."""
-    if not isinstance(cert_url, str) or not cert_url.startswith("https://"):
-        raise FpsError("radio FPS certificate URL must be https")
+    if not is_allowed_radio_cert_url(cert_url):
+        raise FpsError("radio FPS certificate URL must be an allowed https endpoint")
     headers = {"User-Agent": (user_agent or BUNDLE_VERSION).strip(), "Accept": "*/*"}
     response = http(cert_url, b"", headers, "GET")
     if response.status != 200:
@@ -938,8 +975,11 @@ def resolve_radio_playlist(
         )
 
     master = playlist_mod.parse_master(text)
+    if not master.variants:
+        raise PlaylistError("radio master playlist contained no variants")
     video_variants = [v for v in master.variants if v.is_video]
-    if video_variants:
+    audio_variants = [v for v in master.variants if not v.is_video]
+    if video_variants and (prefer_video or not audio_variants):
         tier_map = {"hdmv": "1080p", "sdmv": "sd"}
         mapped_vq = tier_map.get((video_quality or "best").strip().lower(), video_quality or "best")
         chosen_video = master.select_video(mapped_vq) or master.select_video("best")
@@ -966,9 +1006,15 @@ def resolve_radio_playlist(
             audio_renditions=master.audio_renditions(),
         )
 
-    chosen = master.by_quality(quality)
+    audio_master = (
+        playlist_mod.MasterPlaylist(variants=tuple(audio_variants), media=master.media)
+        if (video_variants and audio_variants)
+        else master
+    )
+    chosen = audio_master.by_quality(quality)
     if chosen is None:
-        chosen = master.by_quality("auto") or max(master.variants, key=lambda v: v.bandwidth)
+        pool_variants = audio_variants or list(master.variants)
+        chosen = audio_master.by_quality("auto") or max(pool_variants, key=lambda v: v.bandwidth)
         _log.info(
             "radio: requested quality {} unavailable on station; selected {} ({} kbps)",
             quality,
@@ -1232,6 +1278,70 @@ def _align_dual_vod_playlists(
     )
 
 
+def _segment_dedup_key(seg: RadioMediaSegment) -> tuple[str, int, int]:
+    return (seg.uri, seg.offset, seg.length)
+
+
+def _parse_pdt_timestamp(raw: str) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _align_dual_live_playlists(
+    video_pl: RadioMediaPlaylist,
+    audio_pl: RadioMediaPlaylist,
+) -> tuple[RadioMediaPlaylist, RadioMediaPlaylist]:
+    """Align initial live-edge starting segments across video/audio playlists using PROGRAM-DATE-TIME when present."""
+    v_pdts = [(idx, ts) for idx, seg in enumerate(video_pl.segments) if (ts := _parse_pdt_timestamp(seg.program_date_time)) is not None]
+    a_pdts = [(idx, ts) for idx, seg in enumerate(audio_pl.segments) if (ts := _parse_pdt_timestamp(seg.program_date_time)) is not None]
+    if not v_pdts or not a_pdts:
+        return video_pl, audio_pl
+    tolerance = max(video_pl.target_duration, audio_pl.target_duration, 10.0)
+    best_pair: tuple[int, float, int, float] | None = None
+    best_score: tuple[bool, float, float] | None = None
+    for v_idx, v_ts in v_pdts:
+        for a_idx, a_ts in a_pdts:
+            diff = abs(v_ts - a_ts)
+            if diff > tolerance:
+                continue
+            score = (diff > 0.5, round(diff, 3), -min(v_ts, a_ts))
+            if best_score is None or score < best_score:
+                best_score = score
+                best_pair = (v_idx, v_ts, a_idx, a_ts)
+    if best_pair is None:
+        return video_pl, audio_pl
+    v_idx, v_ts, a_idx, a_ts = best_pair
+    _log.debug(
+        "radio: aligned dual-track live start via PROGRAM-DATE-TIME (video_idx={}, audio_idx={}, delta={:.3f}s)",
+        v_idx,
+        a_idx,
+        abs(v_ts - a_ts),
+    )
+    return (
+        RadioMediaPlaylist(
+            segments=video_pl.segments[: v_idx + 1],
+            target_duration=video_pl.target_duration,
+            media_sequence=video_pl.media_sequence,
+            endlist=video_pl.endlist,
+            playlist_type=video_pl.playlist_type,
+        ),
+        RadioMediaPlaylist(
+            segments=audio_pl.segments[: a_idx + 1],
+            target_duration=audio_pl.target_duration,
+            media_sequence=audio_pl.media_sequence,
+            endlist=audio_pl.endlist,
+            playlist_type=audio_pl.playlist_type,
+        ),
+    )
+
+
 def record_radio_stream(
     http,
     store_client,
@@ -1257,6 +1367,7 @@ def record_radio_stream(
     allowed_key_servers: tuple[str, ...] | None = None,
     initial_playlist: RadioMediaPlaylist | None = None,
     shared_key_cache: dict[str, KeyMaterial] | None = None,
+    shared_key_lock: AbstractContextManager[Any] | None = None,
     track_label: str = "",
     pre_sliced: bool = False,
 ) -> dict[str, Any]:
@@ -1278,7 +1389,7 @@ def record_radio_stream(
     if "Accept" not in media_headers:
         media_headers["Accept"] = "*/*"
 
-    seen_uris: set[str] = set()
+    seen_segments: set[tuple[str, int, int]] = set()
     key_cache: dict[str, KeyMaterial] = shared_key_cache if shared_key_cache is not None else {}
     used_key_uris: list[str] = []
     init_cache: dict[str, tuple[bytes, dict[int, dict[str, Any]]]] = {}
@@ -1318,23 +1429,25 @@ def record_radio_stream(
             raise FpsError("radio stream declares encrypted segments without a key server URL")
         if cert_der is None:
             raise FpsError("radio FPS certificate is required for encrypted segments")
-        cached = key_cache.get(key_info.uri)
-        if cached is not None:
-            if key_info.uri not in used_key_uris:
-                used_key_uris.append(key_info.uri)
-            return cached
-        material = request_radio_ckc(
-            store_client,
-            session,
-            key_info.uri,
-            cert_der,
-            key_server_url=key_server_url,
-            event=event,
-            allowed_key_servers=allowed_key_servers,
-            station_id=station_id,
-            key_server_query_parameters=key_server_query_parameters,
-        )
-        key_cache[key_info.uri] = material
+        lock_ctx = shared_key_lock if shared_key_lock is not None else nullcontext()
+        with lock_ctx:
+            cached = key_cache.get(key_info.uri)
+            if cached is not None:
+                if key_info.uri not in used_key_uris:
+                    used_key_uris.append(key_info.uri)
+                return cached
+            material = request_radio_ckc(
+                store_client,
+                session,
+                key_info.uri,
+                cert_der,
+                key_server_url=key_server_url,
+                event=event,
+                allowed_key_servers=allowed_key_servers,
+                station_id=station_id,
+                key_server_query_parameters=key_server_query_parameters,
+            )
+            key_cache[key_info.uri] = material
         if key_info.uri not in used_key_uris:
             if used_key_uris:
                 key_rotations += 1
@@ -1427,7 +1540,7 @@ def record_radio_stream(
                     zip(selected, iter_segments_concurrent(selected, _fetch_vod_seg, concurrency=workers)),
                     1,
                 ):
-                    seen_uris.add(seg.uri)
+                    seen_segments.add(_segment_dedup_key(seg))
                     raw_init, tencs = _get_init(seg.map_uri, seg.map_range)
                     _write_segment(handle, seg, raw_seg, raw_init, tencs)
                     now = time.monotonic()
@@ -1453,7 +1566,8 @@ def record_radio_stream(
                 if duration_cap is None:
                     live_target = DEFAULT_RADIO_DURATION
                     _log.info(
-                        "radio: live stream; recording {:.1f}s (pass --duration <sec> to change)",
+                        "{}: live stream; recording {:.1f}s (pass --duration <sec> to change)",
+                        log_prefix,
                         live_target,
                     )
                 else:
@@ -1467,9 +1581,9 @@ def record_radio_stream(
                         # Start at the live edge (most recent published segment) and follow new segments.
                         batch = [playlist.segments[-1]]
                         for older in playlist.segments[:-1]:
-                            seen_uris.add(older.uri)
+                            seen_segments.add(_segment_dedup_key(older))
                     else:
-                        batch = [seg for seg in playlist.segments if seg.uri not in seen_uris]
+                        batch = [seg for seg in playlist.segments if _segment_dedup_key(seg) not in seen_segments]
 
                     if not batch:
                         idle_polls += 1
@@ -1482,7 +1596,7 @@ def record_radio_stream(
                     idle_polls = 0
 
                     for seg in batch:
-                        seen_uris.add(seg.uri)
+                        seen_segments.add(_segment_dedup_key(seg))
                         raw_init, tencs = _get_init(seg.map_uri, seg.map_range, sample_seg_uri=seg.uri)
                         byte_range = (seg.offset, seg.length) if seg.ranged else None
                         raw_seg = _fetch_range_with_retry(
@@ -1494,7 +1608,8 @@ def record_radio_stream(
                         )
                         _write_segment(handle, seg, raw_seg, raw_init, tencs)
                         _log.info(
-                            "radio: segment {} ({:.1f}s / {:.1f}s, {}, {} key(s))",
+                            "{}: segment {} ({:.1f}s / {:.1f}s, {}, {} key(s))",
+                            log_prefix,
                             segments_recorded,
                             recorded_duration,
                             live_target,
@@ -1561,7 +1676,11 @@ def record_radio_dual_stream(
     allowed_key_servers: tuple[str, ...] | None = None,
     ffmpeg_bin: str = "ffmpeg",
 ) -> dict[str, Any]:
-    """Record/download separate radio video and audio HLS tracks and mux them into one MP4."""
+    """Record/download separate radio video and audio HLS tracks and mux them into one MP4.
+
+    For live dual-track streams, initial live-edge segments are aligned via ``EXT-X-PROGRAM-DATE-TIME``
+    when available on both playlists; streams without PDT start from each track's live edge and may
+    exhibit a fixed A/V offset up to one segment duration."""
     target = Path(out_path)
     _check_output_target(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -1599,6 +1718,7 @@ def record_radio_dual_stream(
             "allowed_key_servers": allowed_key_servers,
         }
         shared_keys: dict[str, KeyMaterial] = {}
+        shared_key_lock = threading.Lock()
         if both_vod:
             duration_cap = validate_radio_duration(duration) if duration is not None else None
             if duration_cap is not None:
@@ -1607,40 +1727,53 @@ def record_radio_dual_stream(
                 v_pl_use, a_pl_use = video_pl, audio_pl
             video_rec = record_radio_stream(
                 http, store_client, session, video_playlist_url, cert_der, video_tmp,
-                initial_playlist=v_pl_use, shared_key_cache=shared_keys, track_label="video",
+                initial_playlist=v_pl_use, shared_key_cache=shared_keys, shared_key_lock=shared_key_lock, track_label="video",
                 pre_sliced=(duration_cap is not None), **common,
             )
             audio_rec = record_radio_stream(
                 http, store_client, session, audio_playlist_url, cert_der, audio_tmp,
-                initial_playlist=a_pl_use, shared_key_cache=shared_keys, track_label="audio",
+                initial_playlist=a_pl_use, shared_key_cache=shared_keys, shared_key_lock=shared_key_lock, track_label="audio",
                 pre_sliced=(duration_cap is not None), **common,
             )
         else:
-            # Record both live tracks concurrently so their live windows align.
+            v_live_pl, a_live_pl = _align_dual_live_playlists(video_pl, audio_pl)
+            # Record both live tracks concurrently with a shared lock-guarded CKC cache.
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hiro-radio-av") as pool:
                 vf = pool.submit(
                     record_radio_stream,
                     http, store_client, session, video_playlist_url, cert_der, video_tmp,
-                    initial_playlist=video_pl, track_label="video", **common,
+                    initial_playlist=v_live_pl, shared_key_cache=shared_keys, shared_key_lock=shared_key_lock, track_label="video", **common,
                 )
                 af = pool.submit(
                     record_radio_stream,
                     http, store_client, session, audio_playlist_url, cert_der, audio_tmp,
-                    initial_playlist=audio_pl, track_label="audio", **common,
+                    initial_playlist=a_live_pl, shared_key_cache=shared_keys, shared_key_lock=shared_key_lock, track_label="audio", **common,
                 )
                 video_rec = vf.result()
                 audio_rec = af.result()
 
-        mux_av_tracks(
-            video_tmp,
-            audio_tmp,
-            target,
-            overwrite=overwrite,
-            faststart=faststart,
-            ffmpeg_bin=ffmpeg_bin,
-        )
-        if metadata is not None and not metadata.is_empty():
-            finalize_m4a_file(target, metadata=metadata, faststart=faststart)
+        has_metadata = metadata is not None and not metadata.is_empty()
+        if has_metadata:
+            muxed_tmp = tmp_root / "muxed.mp4"
+            mux_av_tracks(
+                video_tmp,
+                audio_tmp,
+                muxed_tmp,
+                overwrite=True,
+                faststart=False,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            finalize_m4a_file(muxed_tmp, metadata=metadata, faststart=faststart)
+            _commit_part(muxed_tmp, target, overwrite=overwrite)
+        else:
+            mux_av_tracks(
+                video_tmp,
+                audio_tmp,
+                target,
+                overwrite=overwrite,
+                faststart=faststart,
+                ffmpeg_bin=ffmpeg_bin,
+            )
 
     merged_keys: list[str] = []
     for uri in list(video_rec["key_uris"]) + list(audio_rec["key_uris"]):

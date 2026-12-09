@@ -46,6 +46,7 @@ from .runtime import (
     _is_directory_output,
     _merge_catalog_tracks,
     _track_filename,
+    _summarize_station_prechecks,
     _unique_batch_target,
 )
 from .session import check_session_online, classify_session_failure, resolve_session_target, summarize_session_file
@@ -766,6 +767,7 @@ def _run_inspect(
                 'error': str(exc),
             })
 
+    station_prechecks: list[dict] = []
     for station_link in station_links:
         try:
             radio_entry = runtime.run_radio(
@@ -777,7 +779,7 @@ def _run_inspect(
                 store_state=store_state,
                 session_path=kwargs.get('session_path'),
                 cert_path=kwargs.get('cert_path'),
-                relogin=bool(kwargs.get('relogin', False)),
+                relogin=False,
                 email=kwargs.get('email'),
                 password_file=kwargs.get('password_file'),
                 password_provider=kwargs.get('password_provider'),
@@ -787,11 +789,14 @@ def _run_inspect(
                 track_limit=int(kwargs.get('track_limit', DEFAULT_RADIO_TRACK_LIMIT)),
                 list_variants=bool(list_variants),
                 dry_run=not list_variants,
+                used_names=used_names if is_collection_or_batch else None,
             )
             raw_ctrl = radio_entry.get('control_requests')
             if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
                 ctx['control_requests'].extend(raw_ctrl)
             ctx['stats']['media_request_count'] += int(radio_entry.get('media_request_count') or 0)
+            if isinstance(radio_entry.get('precheck'), dict):
+                station_prechecks.append(radio_entry['precheck'])
             entries.append(radio_entry)
         except Exception as exc:
             _log.error('station inspect failed ({}): {}', station_link.resource_id, exc)
@@ -803,6 +808,8 @@ def _run_inspect(
                 'error': str(exc),
             })
 
+    if ctx.get('precheck') is None and station_prechecks:
+        ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
     if list_variants:
         summary = {
             'mode': 'list-variants',
