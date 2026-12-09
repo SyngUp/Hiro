@@ -1,0 +1,200 @@
+"""Regression tests for IMPL-K: AMDecrypt-aligned behavior defaults."""
+from __future__ import annotations
+
+import inspect
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from hiro import cli, live, media_pipeline, net
+from hiro.config import load_config
+from hiro.errors import ConfigError
+from hiro.live import CatalogTrack, render_lyrics
+from hiro.runtime import Runtime, _write_lyrics_sidecar
+from tests._fixtures_mp4 import build_init, build_segment
+from tests.test_tags_lyrics_cover import TTML_SYLLABLE
+
+
+class DefaultConstantsTests(unittest.TestCase):
+    def test_net_and_live_constants(self) -> None:
+        self.assertEqual(net.DEFAULT_RETRIES, 8)
+        self.assertEqual(net.DEFAULT_STREAM_IDLE_TIMEOUT, 60.0)
+        self.assertEqual(live.DEFAULT_ARTWORK_SIZE, 5000)
+
+    def test_runtime_signature_defaults(self) -> None:
+        run_sig = inspect.signature(Runtime.run)
+        for name, expected in (
+            ("artwork_size", 5000),
+            ("lyrics_format", "lrc"),
+            ("save_sidecars", True),
+            ("resume", True),
+            ("fsync", True),
+        ):
+            self.assertEqual(run_sig.parameters[name].default, expected, msg=name)
+        batch_sig = inspect.signature(Runtime.run_batch)
+        self.assertEqual(batch_sig.parameters["song_concurrency"].default, 4)
+        self.assertEqual(batch_sig.parameters["save_sidecars"].default, True)
+        self.assertEqual(batch_sig.parameters["resume"].default, True)
+        self.assertEqual(batch_sig.parameters["fsync"].default, True)
+
+
+class ParserAndConfigTests(unittest.TestCase):
+    def test_parser_defaults_and_reverse_switches(self) -> None:
+        parser = cli.build_parser()
+        a = parser.parse_args(["run", "https://x/song/1"])
+        self.assertTrue(a.save_sidecars)
+        self.assertEqual(a.lyrics_format, "lrc")
+        self.assertEqual(a.artwork_size, 5000)
+        self.assertTrue(a.resume)
+        self.assertTrue(a.fsync)
+        self.assertEqual(a.song_concurrency, 4)
+        b = parser.parse_args(["run", "https://x/song/1", "--no-sidecars", "--no-resume", "--no-fsync", "--song-concurrency", "1"])
+        self.assertFalse(b.save_sidecars)
+        self.assertFalse(b.resume)
+        self.assertFalse(b.fsync)
+        self.assertEqual(b.song_concurrency, 1)
+        c = parser.parse_args(["run", "https://x/song/1", "--save-sidecars"])
+        self.assertTrue(c.save_sidecars)
+
+    def test_config_maps_new_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "hiro.toml"
+            cfg.write_text(
+                "save_sidecars = false\nresume = false\nfsync = false\n"
+                "lyrics_format = \"lrc\"\nartwork_size = 600\nsong_concurrency = 2\n",
+                encoding="utf-8",
+            )
+            config = load_config(cfg)
+        values = config.global_values
+        self.assertFalse(values["save_sidecars"])
+        self.assertFalse(values["resume"])
+        self.assertFalse(values["fsync"])
+        self.assertEqual(values["lyrics_format"], "lrc")
+        self.assertEqual(values["artwork_size"], 600)
+        self.assertEqual(values["song_concurrency"], 2)
+
+    def test_config_rejects_bad_song_concurrency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "hiro.toml"
+            cfg.write_text("song_concurrency = 0\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(cfg)
+
+
+class LyricsSidecarTests(unittest.TestCase):
+    def test_sidecar_renders_translation_and_pronunciation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            audio = Path(td) / "track.m4a"
+            audio.write_bytes(b"x")
+            meta = {"lyrics_ttml": TTML_SYLLABLE, "lyrics_format": "lrc"}
+            path = _write_lyrics_sidecar(audio, meta, {"save_sidecars": True, "fsync": False})
+            self.assertIsNotNone(path)
+            content = Path(str(path)).read_text(encoding="utf-8")
+            expected = render_lyrics(TTML_SYLLABLE, "lrc", translation=True, transliteration=True)
+            self.assertEqual(content, expected if expected.endswith("\n") else expected + "\n")
+            self.assertIn("hello-jp", content)
+            self.assertIn("konnichiwa", content)
+
+    def test_sidecar_fsync_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            audio = Path(td) / "track.m4a"
+            audio.write_bytes(b"x")
+            meta = {"lyrics_ttml": TTML_SYLLABLE, "lyrics_format": "lrc"}
+            with patch("hiro.runtime.os.fsync") as fsync_on:
+                _write_lyrics_sidecar(audio, meta, {"save_sidecars": True, "fsync": True})
+                self.assertTrue(fsync_on.called)
+            with patch("hiro.runtime.os.fsync") as fsync_off:
+                _write_lyrics_sidecar(audio, meta, {"save_sidecars": True, "fsync": False})
+                self.assertFalse(fsync_off.called)
+
+
+class MediaPipelineFsyncTests(unittest.TestCase):
+    def _write(self, target: Path, fsync: bool) -> None:
+        key = bytes(range(16))
+        init = build_init()
+        seg = build_segment([bytes(range(64))], key)
+        media_pipeline.write_plaintext_stream(target, init, [seg], key, fsync=fsync)
+
+    def test_fsync_defaults_on(self) -> None:
+        key = bytes(range(16))
+        init = build_init()
+        seg = build_segment([bytes(range(64))], key)
+        with tempfile.TemporaryDirectory() as td, patch("hiro.media_pipeline.os.fsync") as spy:
+            media_pipeline.write_plaintext_stream(Path(td) / "a.m4a", init, [seg], key)
+            self.assertTrue(spy.called)
+
+    def test_fsync_off_skips_flush(self) -> None:
+        with tempfile.TemporaryDirectory() as td, patch("hiro.media_pipeline.os.fsync") as spy:
+            target = Path(td) / "b.m4a"
+            self._write(target, fsync=False)
+            self.assertFalse(spy.called)
+            self.assertTrue(target.is_file())
+
+
+class BatchConcurrencyTests(unittest.TestCase):
+    def _run(self, song_concurrency: int):
+        state = {"active": 0, "max": 0, "lock": threading.Lock(), "targets": [], "ids": []}
+
+        def fake_exec(ctx, **kwargs):
+            adam_id = kwargs["adam_id"]
+            target = kwargs["target"]
+            with state["lock"]:
+                state["active"] += 1
+                state["max"] = max(state["max"], state["active"])
+                state["targets"].append(str(target))
+                state["ids"].append(adam_id)
+            time.sleep(0.03)
+            with state["lock"]:
+                state["active"] -= 1
+            return {
+                "output": str(target), "bytes": 1, "variant": "v", "key_uri": "k",
+                "metadata_applied": True, "artwork_embedded": False,
+                "lyrics_status": "unavailable", "faststart": True,
+            }
+
+        def fake_resolve(ctx, link, adam_id):
+            return CatalogTrack(adam_id=str(adam_id), title="Same", kind="song")
+
+        ctx = {
+            "normalized_source": "subplayback",
+            "stats": {"media_request_count": 0},
+            "control_requests": [],
+            "precheck": None,
+            "lease_enabled": False,
+            "lease_state": None,
+        }
+        rt = object.__new__(Runtime)
+        urls = [
+            "https://music.apple.com/jp/song/x/%d" % i
+            for i in (101, 102, 103, 104)
+        ]
+        with patch.object(rt, "_prepare_run_context", lambda **kw: ctx), \
+             patch.object(rt, "_run_subscription_precheck", lambda c: None), \
+             patch.object(rt, "_ensure_run_certificate", lambda c: (None, None)), \
+             patch.object(rt, "_start_lease", lambda c: None), \
+             patch.object(rt, "_renew_lease_if_needed", lambda c: None), \
+             patch.object(rt, "_stop_lease", lambda c: None), \
+             patch.object(rt, "_resolve_song_meta", fake_resolve), \
+             patch.object(rt, "_execute_track_with_fallback", fake_exec):
+            with tempfile.TemporaryDirectory() as td:
+                summary = rt.run_batch(urls, "alac", td, song_concurrency=song_concurrency)
+        return summary, state
+
+    def test_batch_runs_songs_concurrently_and_keeps_names_unique(self) -> None:
+        summary, state = self._run(4)
+        self.assertEqual(summary["succeeded_count"], 4)
+        self.assertEqual(summary["failed_count"], 0)
+        self.assertGreaterEqual(state["max"], 2)
+        self.assertEqual(len(set(state["targets"])), 4)
+
+    def test_song_concurrency_one_falls_back_to_serial(self) -> None:
+        summary, state = self._run(1)
+        self.assertEqual(summary["succeeded_count"], 4)
+        self.assertEqual(state["max"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

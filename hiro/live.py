@@ -38,7 +38,7 @@ AMP_ARTIST_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_i
 AMP_ARTIST_ALBUMS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/albums'
 AMP_ARTIST_SONGS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/songs'
 AMP_ISRC_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs'
-DEFAULT_ARTWORK_SIZE = 600
+DEFAULT_ARTWORK_SIZE = 5000
 _LOOKUP_ARTWORK_DIM_RE = re.compile(r'/\d+x\d+([a-zA-Z0-9._-]+)$')
 ITUNES_LOOKUP_URL = 'https://itunes.apple.com/lookup?id=%(resource_id)s&entity=song&country=%(storefront)s'
 SF_API_TOKEN_URL = ('https://sf-api-token-service.itunes.apple.com'

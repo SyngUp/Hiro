@@ -196,7 +196,7 @@ class HttpxCompatMockTests(unittest.TestCase):
         def handler(request: httpx.Request) -> httpx.Response:
             raise httpx.ReadTimeout('timed out waiting for server', request=request)
 
-        with _make_client_with_handler(handler, timeout=1.5) as client:
+        with _make_client_with_handler(handler, timeout=1.5, retries=0) as client:
             with self.assertRaises(NetError) as ctx:
                 client.get('https://example.com/slow')
 
@@ -290,7 +290,7 @@ class HttpxLocalServerTests(unittest.TestCase):
                 self.assertEqual(len(peer_ports), 2)
                 self.assertEqual(peer_ports[0], peer_ports[1])
 
-            with HttpClient(timeout=0.1) as short_client:
+            with HttpClient(timeout=0.1, retries=0) as short_client:
                 with self.assertRaises(NetError) as ctx:
                     short_client.get(f'http://127.0.0.1:{port}/slow')
                 self.assertIn('timeout:', str(ctx.exception))
@@ -432,7 +432,7 @@ class HttpRetryBackoffTests(unittest.TestCase):
 
                 sleeps: list[float] = []
                 with mock.patch.object(net_mod.time, 'sleep', side_effect=sleeps.append):
-                    with _make_client_with_handler(handler) as client:
+                    with _make_client_with_handler(handler, retries=2) as client:
                         with self.assertRaises(NetError) as ctx:
                             client.get('https://example.com/always-fail')
 

@@ -19,7 +19,7 @@ from .errors import NetError, ssl_error_hint
 from .log import get_logger, sanitize_url
 
 DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-DEFAULT_RETRIES = 2
+DEFAULT_RETRIES = 8
 DEFAULT_BACKOFF_BASE = 0.5
 _RETRYABLE_METHODS = frozenset({'GET', 'HEAD'})
 _RETRYABLE_EXCEPTIONS = (
@@ -29,7 +29,7 @@ _RETRYABLE_EXCEPTIONS = (
 )
 _log = get_logger('net')
 
-DEFAULT_STREAM_IDLE_TIMEOUT = 30.0
+DEFAULT_STREAM_IDLE_TIMEOUT = 60.0
 DEFAULT_STREAM_CHUNK_SIZE = 65536
 
 

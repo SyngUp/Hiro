@@ -608,7 +608,8 @@ class Runtime:
             'save_playlist': False,
             'muxer': 'none',
             'progressive': False,
-            'resume': False,
+            'resume': True,
+            'fsync': True,
             'media_user_token': None,
             'media_user_token_source': None,
             'amp_token_attempted': False,
@@ -1116,7 +1117,7 @@ class Runtime:
                     if raw_ttml:
                         lyrics_ttml = raw_ttml
                         try:
-                            lyrics_text = render_lyrics(raw_ttml, lyrics_format)
+                            lyrics_text = render_lyrics(raw_ttml, lyrics_format, translation=True, transliteration=True)
                         except ValueError:
                             lyrics_text = str(lyric_doc.get('plain') or '') if lyric_doc else ''
                         lyrics_status = 'embedded' if lyrics_text else 'unavailable'
@@ -1301,6 +1302,7 @@ class Runtime:
             progressive=bool(ctx.get('progressive')),
             resume=bool(ctx.get('resume')),
             stream_client=getattr(self, 'http', None),
+            fsync=bool(ctx.get('fsync', True)),
         )
         out_bytes = path.stat().st_size
         _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
@@ -1500,7 +1502,7 @@ class Runtime:
                     path = download_and_decrypt_segments(
                         traced_http, media, primary.key, primary.iv, variant_url, target,
                         headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
-                        metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency,
+                        metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                     )
                 alac_info = _finalize_alac_output(path, quality, ctx)
                 sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
@@ -1623,7 +1625,7 @@ class Runtime:
                 path = download_and_decrypt_segments(
                     traced_http, media, material.key, material.iv,
                     variant_url, target, overwrite=overwrite,
-                    metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency,
+                    metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                 )
             alac_info = _finalize_alac_output(path, quality, ctx)
             sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
@@ -1680,10 +1682,11 @@ class Runtime:
             session_path=None, cert_path=None,
             tracks: str | None = None, overwrite: bool = False,
             name_template: str | None = None,
+            dir_template: str | None = None,
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
             fetch_lyrics: bool = True, media_user_token: str | None = None,
-            lyrics_format: str = 'plain', save_sidecars: bool = False,
+            lyrics_format: str = 'lrc', save_sidecars: bool = True,
             alac_repair: bool = True, ffmpeg_verify: bool = False,
             faststart: bool = True,
             concurrency: int = DEFAULT_CONCURRENCY,
@@ -1699,7 +1702,8 @@ class Runtime:
             save_playlist: bool = False,
             muxer: str = 'none',
             progressive: bool = False,
-            resume: bool = False) -> dict:
+            resume: bool = True,
+            fsync: bool = True) -> dict:
         """Resolve, download, decrypt, and tag a single track, collection, or radio station URL."""
         link = parse_link(url)
         if link.kind == 'station':
@@ -1761,6 +1765,7 @@ class Runtime:
         ctx['muxer_backend'] = resolve_muxer(ctx['muxer'])
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
+        ctx['fsync'] = bool(fsync)
         self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
@@ -2488,10 +2493,11 @@ class Runtime:
                   source: str = 'subplayback', session_path=None,
                   cert_path=None, tracks: str | None = None,
                   overwrite: bool = False, name_template: str | None = None,
+                  dir_template: str | None = None,
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
                   fetch_lyrics: bool = True, media_user_token: str | None = None,
-                  lyrics_format: str = 'plain', save_sidecars: bool = False,
+                  lyrics_format: str = 'lrc', save_sidecars: bool = True,
                   alac_repair: bool = True, ffmpeg_verify: bool = False,
                   faststart: bool = True,
                   concurrency: int = DEFAULT_CONCURRENCY,
@@ -2507,15 +2513,20 @@ class Runtime:
                   save_playlist: bool = False,
                   muxer: str = 'none',
                   progressive: bool = False,
-                  resume: bool = False) -> dict:
+                  resume: bool = True,
+                  song_concurrency: int = 4,
+                  fsync: bool = True) -> dict:
         """Process multiple media URLs sequentially under shared session/lease state and return a summary."""
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
+        song_concurrency = validate_concurrency(song_concurrency)
         duration_val = validate_radio_duration(duration) if duration is not None else None
         limit_val = validate_radio_track_limit(track_limit)
         if name_template is not None:
             validate_name_template(name_template)
+        if dir_template is not None:
+            validate_dir_template(dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         url_list = [u.strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
         if not url_list:
@@ -2542,6 +2553,7 @@ class Runtime:
         ctx['muxer_backend'] = resolve_muxer(ctx['muxer'])
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
+        ctx['fsync'] = bool(fsync)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
@@ -2665,7 +2677,7 @@ class Runtime:
                         concurrency=concurrency,
                         video_quality=video_quality,
                     )
-                    succeeded.append({
+                    return 'ok', {
                         'index': pos,
                         'url': track_link.url,
                         'adam_id': adam_id,
@@ -2678,10 +2690,10 @@ class Runtime:
                         'artwork_embedded': result['artwork_embedded'],
                         'lyrics_status': result['lyrics_status'],
                         'faststart': result['faststart'],
-                    })
+                    }
                 except Exception as exc:
                     _log.error('track {}/{} failed (id={}): {}', pos, len(queue), adam_id, exc)
-                    failed.append({
+                    return 'err', {
                         'index': pos,
                         'url': track_link.url,
                         'adam_id': adam_id,
@@ -2689,7 +2701,24 @@ class Runtime:
                         'output': str(target),
                         'error_type': type(exc).__name__,
                         'error': str(exc),
-                    })
+                    }
+
+            names_lock = threading.Lock()
+            items = list(enumerate(queue, 1))
+            workers = 1 if lease else max(1, int(song_concurrency))
+            if workers <= 1 or len(items) <= 1:
+                for pos, item in items:
+                    state, payload = _run_queue_item(pos, *item)
+                    (succeeded if state == 'ok' else failed).append(payload)
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hiro-song') as pool:
+                    pending = [pool.submit(_run_queue_item, pos, *item) for pos, item in items]
+                    for future in pending:
+                        state, payload = future.result()
+                        (succeeded if state == 'ok' else failed).append(payload)
+            succeeded.sort(key=lambda entry: entry.get('index', 0))
+            failed.sort(key=lambda entry: entry.get('index', 0))
         finally:
             lease_summary = self._stop_lease(ctx)
 
@@ -2913,7 +2942,7 @@ def _write_lyrics_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
     lyrics_format = str(meta_info.get('lyrics_format') or 'plain')
     try:
         name = lyrics_sidecar_name(str(path), lyrics_format)
-        content = render_lyrics(ttml, lyrics_format)
+        content = render_lyrics(ttml, lyrics_format, translation=True, transliteration=True)
     except ValueError as exc:
         _log.warning('lyrics sidecar skipped: {}', exc)
         return None
@@ -2921,7 +2950,12 @@ def _write_lyrics_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
         return None
     sidecar = path.with_name(name)
     try:
-        sidecar.write_text(content if content.endswith('\n') else content + '\n', encoding='utf-8')
+        payload = content if content.endswith('\n') else content + '\n'
+        with sidecar.open('w', encoding='utf-8') as handle:
+            handle.write(payload)
+            handle.flush()
+            if bool(ctx.get('fsync', True)):
+                os.fsync(handle.fileno())
     except OSError as exc:
         _log.warning('lyrics sidecar write failed ({}): {}', sidecar, exc)
         return None
@@ -2943,7 +2977,11 @@ def _write_cover_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
         return None
     sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
     try:
-        sidecar.write_bytes(data)
+        with sidecar.open('wb') as handle:
+            handle.write(data)
+            handle.flush()
+            if bool(ctx.get('fsync', True)):
+                os.fsync(handle.fileno())
     except OSError as exc:
         _log.warning('cover sidecar write failed ({}): {}', sidecar, exc)
         return None

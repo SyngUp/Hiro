@@ -328,7 +328,7 @@ class CoverCacheTests(unittest.TestCase):
         self.assertEqual(fetch_artwork(http, template, size='max'), (FAKE_JPEG, 'image/jpeg'))
         self.assertEqual(calls, [
             'https://is1-ssl.mzstatic.com/image/thumb/x/10000x0w-999.jpg',
-            'https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg',
+            'https://is1-ssl.mzstatic.com/image/thumb/x/5000x5000bb.jpg',
         ])
 
     def test_original_artwork_falls_back_to_sized_url(self) -> None:
@@ -341,7 +341,7 @@ class CoverCacheTests(unittest.TestCase):
         template = 'https://is1-ssl.mzstatic.com/image/thumb/x/{w}x{h}bb.{f}'
         self.assertEqual(fetch_artwork(http, template, variant='original'), (FAKE_JPEG, 'image/jpeg'))
         self.assertEqual(calls[0], 'https://a5.mzstatic.com/us/r1000/0/x')
-        self.assertEqual(calls[1], 'https://is1-ssl.mzstatic.com/image/thumb/x/600x600bb.jpg')
+        self.assertEqual(calls[1], 'https://is1-ssl.mzstatic.com/image/thumb/x/5000x5000bb.jpg')
 
 
 if __name__ == '__main__':

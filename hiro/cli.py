@@ -898,12 +898,16 @@ def _run(args) -> int:
         kwargs['alac_repair'] = False
     if getattr(args, 'ffmpeg_verify', False):
         kwargs['ffmpeg_verify'] = True
-    if getattr(args, 'lyrics_format', None) and args.lyrics_format != 'plain':
+    if getattr(args, 'lyrics_format', None):
         kwargs['lyrics_format'] = args.lyrics_format
-    if getattr(args, 'save_sidecars', False):
-        kwargs['save_sidecars'] = True
-    if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 600:
+    if not getattr(args, 'save_sidecars', True):
+        kwargs['save_sidecars'] = False
+    if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 5000:
         kwargs['artwork_size'] = args.artwork_size
+    if getattr(args, 'song_concurrency', None) is not None and args.song_concurrency != 4:
+        kwargs['song_concurrency'] = args.song_concurrency
+    if not getattr(args, 'fsync', True):
+        kwargs['fsync'] = False
     if getattr(args, 'no_faststart', False):
         kwargs['faststart'] = False
     if not getattr(args, 'fetch_lyrics', True):
@@ -1016,7 +1020,7 @@ def _radio(args) -> int:
         kwargs['embed_metadata'] = False
     if getattr(args, 'no_artwork', False):
         kwargs['embed_artwork'] = False
-    if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 600:
+    if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 5000:
         kwargs['artwork_size'] = args.artwork_size
     if getattr(args, 'no_faststart', False):
         kwargs['faststart'] = False
@@ -1213,11 +1217,15 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for music-video/Classic assets (default: best).")
     run.add_argument("--no-alac-repair", action="store_true", help="Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks.")
     run.add_argument("--ffmpeg-verify", action="store_true", help="Decode the finished file once with ffmpeg (when installed) to prove it plays.")
-    run.add_argument("--lyrics-format", choices=("plain", "lrc", "karaoke", "ttml"), default="plain", help="Format used for the embedded lyrics tag and sidecar files (default: plain).")
-    run.add_argument("--save-sidecars", action="store_true", help="Write a lyrics sidecar (.txt/.lrc/.ttml) next to each downloaded track.")
+    run.add_argument("--lyrics-format", choices=("plain", "lrc", "karaoke", "ttml"), default="lrc", help="Format used for the embedded lyrics tag and sidecar files (default: lrc).")
+    sidecar_group = run.add_mutually_exclusive_group()
+    sidecar_group.add_argument("--save-sidecars", dest="save_sidecars", action="store_true", help="Write lyrics/cover sidecar files next to each downloaded track (default).")
+    sidecar_group.add_argument("--no-sidecars", dest="save_sidecars", action="store_false", help="Do not write sidecar files.")
+    run.set_defaults(save_sidecars=True)
     run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
-    run.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
+    run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist collections (default: {DEFAULT_DIR_TEMPLATE}).")
+    run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     run.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding cover artwork.")
     run.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
@@ -1290,7 +1298,13 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
     run.add_argument("--muxer", choices=("none", "auto"), default="none", help="Audio/video muxer backend for dual-track output: \"none\" uses the pure-Python muxer (default, no ffmpeg needed); \"auto\" prefers the pure-Python muxer and falls back to ffmpeg when it fails.")
     run.add_argument("--progressive", action="store_true", help="After download, defragment fragmented MP4 output into a seekable progressive MP4 (moves samples out of moof/mdat, no ffmpeg needed).")
-    run.add_argument("--resume", action="store_true", help="Resume large single-file/Classic downloads from the last complete MP4 box in the existing .part file instead of restarting; falls back to a full re-download on any error.")
+    resume_group = run.add_mutually_exclusive_group()
+    resume_group.add_argument("--resume", dest="resume", action="store_true", help="Resume large single-file/Classic downloads from the last complete MP4 box in the existing .part file (default).")
+    resume_group.add_argument("--no-resume", dest="resume", action="store_false", help="Always restart large downloads from scratch.")
+    run.set_defaults(resume=True)
+    run.add_argument("--no-fsync", dest="fsync", action="store_false", help="Skip fsync of finished files and sidecars (default: fsync on).")
+    run.set_defaults(fsync=True)
+    run.add_argument("--song-concurrency", type=int, default=4, help="Concurrent song downloads inside a batch (1-8, default: 4; 1 = serial).")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",
@@ -1314,8 +1328,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")
     radio.add_argument("-o", "--out", default=None, help="Output file path (.m4a/.mp4) or target directory.")
     radio.add_argument("--name-template", default=None, help="Filename template for tracks-based station downloads (default: '{artist} - {title}').")
+    radio.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for collection output (default: {DEFAULT_DIR_TEMPLATE}).")
     radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
-    radio.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
+    radio.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     radio.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     radio.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding station artwork.")
     radio_lyrics_group = radio.add_mutually_exclusive_group()
@@ -1456,7 +1471,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         )
         sub_p.add_argument(
             "--retries", type=int, default=DEFAULT_RETRIES,
-            help="Max automatic retries for idempotent GET/HEAD connection/read-timeout errors (default: 2).",
+            help="Max automatic retries for idempotent GET/HEAD connection/read-timeout errors (default: 8).",
         )
     _attach_logging_to_subparsers(parser)
     if config is not None:

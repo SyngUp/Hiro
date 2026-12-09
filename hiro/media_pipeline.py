@@ -233,6 +233,7 @@ def finalize_m4a_file(
     metadata: TrackMetadata | None = None,
     faststart: bool = True,
     progressive: bool = False,
+    fsync: bool = True,
 ) -> Path:
     """Stream-remux an MP4/M4A file in place with faststart, metadata, and/or progressive defrag."""
     target = Path(path)
@@ -315,7 +316,8 @@ def finalize_m4a_file(
                         dst.write(chunk)
                         remaining -= len(chunk)
             dst.flush()
-            os.fsync(dst.fileno())
+            if fsync:
+                os.fsync(dst.fileno())
         os.replace(tmp, target)
     except BaseException:
         _cleanup_part(tmp)
@@ -338,6 +340,7 @@ def write_plaintext_stream(
     metadata: TrackMetadata | None = None,
     faststart: bool = False,
     progressive: bool = False,
+    fsync: bool = True,
 ) -> Path:
     """Stream-decrypt media segments to disk with optional key rotation and M4A finalization."""
     # Same output as write_plaintext, but one segment is held in memory at a time,
@@ -383,9 +386,10 @@ def write_plaintext_stream(
                     _log.info('segments: %d downloaded/decrypted (%s)', count, format_bytes(written_bytes))
                     last_logged = count
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
         if faststart or progressive or (metadata is not None and not metadata.is_empty()):
-            finalize_m4a_file(part, metadata=metadata, faststart=faststart, progressive=progressive)
+            finalize_m4a_file(part, metadata=metadata, faststart=faststart, progressive=progressive, fsync=fsync)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         if not keep_part_on_error:
@@ -571,6 +575,7 @@ def download_and_decrypt_segments(
     segment_retries: int = DEFAULT_SEGMENT_RETRIES,
     segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
     sleep_fn=time.sleep,
+    fsync: bool = True,
 ) -> Path:
     """Download HLS/fMP4 segments (optionally concurrently), decrypt in index order, and commit atomically."""
     workers = validate_concurrency(concurrency)
@@ -634,6 +639,7 @@ def download_and_decrypt_segments(
         metadata=metadata,
         faststart=faststart,
         progressive=progressive,
+        fsync=fsync,
     )
 
 
@@ -710,6 +716,7 @@ def _download_classic_bytes_resumable(
     part: Path,
     expected_size: int | None,
     stream_client,
+    fsync: bool = True,
 ) -> bytes:
     """Stream a Classic asset into ``part`` resuming at the last complete box.
 
@@ -742,7 +749,8 @@ def _download_classic_bytes_resumable(
                 if chunk:
                     handle.write(chunk)
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
     finally:
         close = getattr(iterator, 'close', None)
         if callable(close):
@@ -777,6 +785,7 @@ def download_and_decrypt_classic(
     retries: int = DEFAULT_SEGMENT_RETRIES,
     backoff_base: float = DEFAULT_SEGMENT_BACKOFF,
     sleep_fn=time.sleep,
+    fsync: bool = True,
 ) -> tuple[Path, dict]:
     """Download, verify, decrypt, and atomically commit a non-fragmented Classic MP4/M4V/M4P asset."""
     from .classic import verify_classic_chunks
@@ -795,6 +804,7 @@ def download_and_decrypt_classic(
                     part=part,
                     expected_size=getattr(asset, 'file_size', None),
                     stream_client=stream_client,
+                    fsync=fsync,
                 )
             except BaseException as resume_exc:
                 _log.warning(
@@ -828,6 +838,9 @@ def download_and_decrypt_classic(
                 )
         plaintext, dec_stats = decrypt_classic_mp4(raw, keys_by_track, patch_boxes=patch_boxes)
         part.write_bytes(plaintext)
+        if fsync:
+            with part.open('r+b') as _fsync_handle:
+                os.fsync(_fsync_handle.fileno())
         apply_meta = metadata is not None and not metadata.is_empty()
         if apply_meta or faststart or progressive:
             finalize_m4a_file(
@@ -835,6 +848,7 @@ def download_and_decrypt_classic(
                 metadata=metadata if apply_meta else None,
                 faststart=faststart,
                 progressive=progressive,
+                fsync=fsync,
             )
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:

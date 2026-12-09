@@ -143,15 +143,24 @@ class QualityValidationTests(unittest.TestCase):
 
 class NameTemplateTests(unittest.TestCase):
     def test_default_template_and_fallbacks(self) -> None:
-        self.assertEqual(DEFAULT_NAME_TEMPLATE, '{artist} - {title}')
-        full = CatalogTrack(adam_id='101', title='Song A', artist='Artist X')
-        self.assertEqual(format_track_filename(full), 'Artist X - Song A.m4a')
+        self.assertEqual(DEFAULT_NAME_TEMPLATE, '{disc}-{track:02d} {title}')
+        zero_filled = CatalogTrack(adam_id='101', title='Song A', artist='Artist X', track_number=3, disc_number=1)
+        self.assertEqual(format_track_filename(zero_filled), '1-03 Song A.m4a')
+        default_disc = CatalogTrack(adam_id='105', title='Song B', track_number=7)
+        self.assertEqual(format_track_filename(default_disc), '1-07 Song B.m4a')
         title_only = CatalogTrack(adam_id='102', title='Only Title')
         self.assertEqual(format_track_filename(title_only), 'Only Title.m4a')
         artist_only = CatalogTrack(adam_id='103', artist='Solo Artist')
-        self.assertEqual(format_track_filename(artist_only), 'Solo Artist - 103.m4a')
+        self.assertEqual(format_track_filename(artist_only), '103.m4a')
         empty = CatalogTrack(adam_id='104')
         self.assertEqual(format_track_filename(empty), '104.m4a')
+
+    def test_legacy_artist_title_template_still_supported(self) -> None:
+        full = CatalogTrack(adam_id='101', title='Song A', artist='Artist X')
+        self.assertEqual(
+            format_track_filename(full, template='{artist} - {title}'),
+            'Artist X - Song A.m4a',
+        )
 
     def test_custom_template_with_format_spec_and_sanitization(self) -> None:
         track = CatalogTrack(
@@ -447,7 +456,7 @@ class RuntimeMetadataMuxIntegrationTests(unittest.TestCase):
             if '/v1/catalog/jp/albums/9001' in url:
                 payload = {'data': [{'id': '9001', 'type': 'albums', 'attributes': {'name': 'Demo Single', 'artistName': 'Hatsuboshi', 'releaseDate': '2026-11-28', 'trackCount': 2, 'artwork': {'url': 'https://img.example/cover/{w}x{h}bb.jpg', 'width': 3000, 'height': 3000}}, 'relationships': {'tracks': {'data': [{'id': '7001', 'type': 'songs', 'attributes': {'name': 'Unbalance', 'artistName': 'Hatsuboshi', 'trackNumber': 1, 'discNumber': 1, 'hasLyrics': True}}, {'id': '7002', 'type': 'songs', 'attributes': {'name': 'Unbalance', 'artistName': 'Hatsuboshi', 'trackNumber': 2, 'discNumber': 1, 'hasLyrics': False}}]}}}]}
                 return _FakeResp(200, json.dumps(payload).encode())
-            if url == 'https://img.example/cover/600x600bb.jpg':
+            if url == 'https://img.example/cover/3000x3000bb.jpg':
                 artwork_fetches += 1
                 return _FakeResp(200, FAKE_JPEG, {'Content-Type': 'image/jpeg'})
             if '/lyrics' in url:
@@ -479,6 +488,7 @@ class RuntimeMetadataMuxIntegrationTests(unittest.TestCase):
             summary = rt.run(
                 'https://music.apple.com/jp/album/demo/9001',
                 'alac', str(out_dir),
+                name_template='{artist} - {title}',
             )
             self.assertEqual(summary['succeeded_count'], 2)
             # Artwork cached once across both tracks in the album

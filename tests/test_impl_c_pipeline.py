@@ -239,16 +239,27 @@ class CliAndConfigTests(unittest.TestCase):
         args = parser.parse_args(['run', 'https://example.invalid/song/1'])
         self.assertFalse(args.no_alac_repair)
         self.assertFalse(args.ffmpeg_verify)
-        self.assertFalse(args.save_sidecars)
-        self.assertEqual(args.lyrics_format, 'plain')
+        self.assertTrue(args.save_sidecars)
+        self.assertEqual(args.lyrics_format, 'lrc')
+        self.assertEqual(args.artwork_size, 5000)
+        self.assertTrue(args.resume)
+        self.assertTrue(args.fsync)
+        self.assertEqual(args.song_concurrency, 4)
         args2 = parser.parse_args([
             'run', 'https://example.invalid/song/1', '--no-alac-repair', '--ffmpeg-verify',
-            '--lyrics-format', 'karaoke', '--save-sidecars',
+            '--lyrics-format', 'karaoke', '--no-sidecars', '--no-resume', '--no-fsync',
+            '--song-concurrency', '1', '--artwork-size', '600',
         ])
         self.assertTrue(args2.no_alac_repair)
         self.assertTrue(args2.ffmpeg_verify)
         self.assertEqual(args2.lyrics_format, 'karaoke')
-        self.assertTrue(args2.save_sidecars)
+        self.assertFalse(args2.save_sidecars)
+        self.assertFalse(args2.resume)
+        self.assertFalse(args2.fsync)
+        self.assertEqual(args2.song_concurrency, 1)
+        self.assertEqual(args2.artwork_size, 600)
+        args3 = parser.parse_args(['run', 'https://example.invalid/song/1', '--save-sidecars'])
+        self.assertTrue(args3.save_sidecars)
 
     def test_config_maps_alac_and_lyrics_keys(self) -> None:
         with tempfile.TemporaryDirectory() as td:

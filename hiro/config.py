@@ -12,7 +12,7 @@ from typing import Any, Sequence
 from .errors import ConfigError
 from .media_pipeline import validate_concurrency
 from .radio import validate_radio_duration, validate_radio_track_limit
-from .urls import parse_track_selection, validate_name_template, validate_quality, validate_quality_priority, validate_video_quality
+from .urls import parse_track_selection, validate_dir_template, validate_name_template, validate_quality, validate_quality_priority, validate_video_quality
 
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
@@ -61,6 +61,7 @@ _BOOL_KEYS = frozenset({
     "save_playlist",
     "progressive",
     "resume",
+    "fsync",
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
@@ -266,6 +267,17 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["concurrency"] = validate_concurrency(value)
             continue
 
+        if key == "song_concurrency":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ConfigError(
+                    "config key 'song_concurrency' must be an integer",
+                    key=raw_key,
+                    value=value,
+                    path=str(path),
+                )
+            parsed["song_concurrency"] = validate_concurrency(value)
+            continue
+
         if key == "source":
             raw_source = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
             if raw_source not in ("subplayback", "enhanced-hls"):
@@ -287,6 +299,11 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
         if key == "name_template":
             raw_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["name_template"] = validate_name_template(raw_tmpl)
+            continue
+
+        if key == "dir_template":
+            raw_dir_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["dir_template"] = validate_dir_template(raw_dir_tmpl)
             continue
 
         if key == "lyrics_format":
