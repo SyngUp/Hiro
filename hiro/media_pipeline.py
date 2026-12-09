@@ -124,7 +124,11 @@ def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
         return
     if target.exists() or target.is_symlink():
         raise _refuse_overwrite(target)
-    if os.name == 'nt':
+    if os.name == 'nt' or not hasattr(os, 'link'):
+        # Some platforms (e.g. Android Python builds) ship no os.link;
+        # use a checked rename there instead of raising AttributeError.
+        if target.exists() or target.is_symlink():
+            raise _refuse_overwrite(target)
         try:
             os.rename(part, target)
             return
