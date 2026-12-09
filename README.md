@@ -193,7 +193,7 @@ Create a `hiro.toml` in the working directory, or pass `--config <config-file>`,
 
 ```toml
 state = "state"
-out = "downloads"
+out = "downloads/"  # trailing slash marks a directory; without it a single track is saved as a file named "downloads"
 quality = "alac"
 concurrency = 4
 # proxy = "http://127.0.0.1:7890"

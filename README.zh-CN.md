@@ -193,7 +193,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 
 ```toml
 state = "state"
-out = "downloads"
+out = "downloads/"  # 尾斜杠表示目录；否则单曲会被存成名为 "downloads" 的文件
 quality = "alac"
 concurrency = 4
 # proxy = "http://127.0.0.1:7890"
