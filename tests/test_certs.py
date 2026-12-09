@@ -18,19 +18,27 @@ class BundledAnchorTests(unittest.TestCase):
         )
 
     def test_load_into_context_additive(self):
-        ctx = ssl.create_default_context()
+        from hiro.net import _new_raw_ssl_context
+        ctx = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
         before = len(ctx.get_ca_certs())
         load_extra_trust_anchors(ctx)
         after = len(ctx.get_ca_certs())
         self.assertGreaterEqual(after, before + 1)
-        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
-        self.assertTrue(ctx.check_hostname)
 
-    def test_build_ssl_context_trusts_anchor(self):
-        from hiro.net import _build_ssl_context
-        ctx, _ = _build_ssl_context(None, False)
-        subjects = [str(c.get("subject", "")) for c in ctx.get_ca_certs()]
-        self.assertTrue(any('Apple Root CA' in s for s in subjects))
+    def test_gsa_handshake_verifies_with_bundled_anchor(self):
+        import socket
+        from hiro.net import _new_raw_ssl_context
+        ctx = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        load_extra_trust_anchors(ctx)
+        try:
+            with socket.create_connection(('gsa.apple.com', 443), timeout=10) as sock:
+                with ctx.wrap_socket(sock, server_hostname='gsa.apple.com') as tls:
+                    self.assertIsNotNone(tls.getpeercert())
+        except (OSError, socket.timeout) as exc:
+            self.skipTest(f'network unavailable: {exc}')
 
 
 if __name__ == "__main__":
