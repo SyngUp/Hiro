@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 from urllib.parse import urlparse
 
 from .backends import get_backend
@@ -65,13 +65,20 @@ from .live import (
 )
 from .radio import (
     DEFAULT_RADIO_DURATION,
+    DEFAULT_RADIO_TRACK_LIMIT,
     RADIO_DEFAULT_EVENT,
     fetch_radio_certificate,
     fetch_radio_play_asset,
     fetch_station_info,
+    fetch_station_next_tracks,
+    is_geoblocked_radio_url,
     normalize_station_id,
+    parse_radio_media_playlist,
+    record_radio_dual_stream,
     record_radio_stream,
+    resolve_radio_playlist,
     validate_radio_duration,
+    validate_radio_track_limit,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
 from .session import (
@@ -1566,8 +1573,9 @@ class Runtime:
             skip_precheck: bool = False,
             lease: bool = False,
             video_quality: str = 'best',
-            duration: float = DEFAULT_RADIO_DURATION) -> dict:
-        """Resolve, download, decrypt, and tag a single track, collection, or live-radio station URL."""
+            duration: float | None = None,
+            track_limit: int = DEFAULT_RADIO_TRACK_LIMIT) -> dict:
+        """Resolve, download, decrypt, and tag a single track, collection, or radio station URL."""
         link = parse_link(url)
         if link.kind == 'station':
             return self.run_radio(
@@ -1591,6 +1599,13 @@ class Runtime:
                 password_provider=password_provider,
                 two_factor=two_factor,
                 skip_precheck=skip_precheck,
+                video_quality=video_quality,
+                concurrency=concurrency,
+                track_limit=track_limit,
+                name_template=name_template,
+                fetch_lyrics=fetch_lyrics,
+                source=source,
+                lease=lease,
             )
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
@@ -1785,7 +1800,7 @@ class Runtime:
         quality: str = 'auto',
         out: str | None = None,
         *,
-        duration: float = DEFAULT_RADIO_DURATION,
+        duration: float | None = None,
         storefront: str | None = None,
         store_state=None,
         session_path=None,
@@ -1805,14 +1820,28 @@ class Runtime:
         list_variants: bool = False,
         dry_run: bool = False,
         event: str = RADIO_DEFAULT_EVENT,
+        video_quality: str = 'best',
+        concurrency: int = DEFAULT_CONCURRENCY,
+        track_limit: int = DEFAULT_RADIO_TRACK_LIMIT,
+        name_template: str | None = None,
+        fetch_lyrics: bool = True,
+        source: str = 'subplayback',
+        lease: bool = False,
+        used_names: set[str] | None = None,
     ) -> dict:
-        """Resolve a live-radio station over the Android native path, acquire FPS CKC keys, and record."""
+        """Resolve any Apple Music ``ra.`` station (tracks queue, VOD episode, or live stream)."""
         station_id, url_storefront = normalize_station_id(station)
         quality = validate_quality(quality)
-        duration_val = validate_radio_duration(duration)
+        video_quality = validate_video_quality(video_quality)
+        concurrency_val = validate_concurrency(concurrency)
+        duration_val = validate_radio_duration(duration) if duration is not None else None
+        limit_val = validate_radio_track_limit(track_limit)
+        if name_template is not None:
+            validate_name_template(name_template)
+        effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state,
-            source='subplayback',
+            source=source,
             session_path=session_path,
             cert_path=cert_path,
             relogin=relogin,
@@ -1821,8 +1850,8 @@ class Runtime:
             password_provider=password_provider,
             two_factor=two_factor,
             skip_precheck=skip_precheck,
+            lease=lease,
         )
-        self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
@@ -1832,7 +1861,7 @@ class Runtime:
             api_token, mut, token_err = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
         if not api_token or not mut:
             raise FpsError(
-                'failed to acquire Android AMP tokens for live radio; run `hiro login` to refresh session',
+                'failed to acquire Android AMP tokens for radio; run `hiro login` to refresh session',
                 detail=token_err or 'unavailable',
             )
 
@@ -1860,49 +1889,250 @@ class Runtime:
             else:
                 raise
 
+        station_type = station_info.station_type
+        if station_type != 'tracks' and station_info.requires_subscription is False:
+            ctx['precheck'] = {
+                'skipped': True,
+                'ok': True,
+                'state': 'not_required',
+                'source': 'station_catalog',
+                'requests': 0,
+            }
+        else:
+            self._run_subscription_precheck(ctx)
         _log.info(
-            'radio: station={} ({}) storefront={} is_live={} (android native)',
+            'radio: station={} ({}) storefront={} type={} is_live={} is_video={} (android native)',
             station_info.station_id,
             station_info.name or 'untitled',
             station_info.storefront,
+            station_type,
             station_info.is_live,
+            station_info.is_video,
         )
+
+        # Tracks-based stations (personal, editorial, artistSeeded, query):
+        # dynamically fetch upcoming songs via /v1/me/stations/next-tracks and run the normal track pipeline.
+        if station_type == 'tracks':
+            try:
+                tracks = fetch_station_next_tracks(
+                    http,
+                    station_info.station_id,
+                    api_token,
+                    mut,
+                    limit=limit_val,
+                    user_agent=ua,
+                )
+            except PlaylistError as exc:
+                if exc.detail.get('status') == 401:
+                    api_token, mut, token_err = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
+                    if not api_token or not mut:
+                        raise FpsError(
+                            'failed to refresh Android AMP tokens after 401 on station next-tracks',
+                            detail=token_err or 'unavailable',
+                        ) from exc
+                    tracks = fetch_station_next_tracks(
+                        http,
+                        station_info.station_id,
+                        api_token,
+                        mut,
+                        limit=limit_val,
+                        user_agent=ua,
+                    )
+                else:
+                    raise
+
+            planned_dir = Path('out') if out is None else Path(out).expanduser()
+            if list_variants or dry_run:
+                return {
+                    'mode': 'list-variants' if list_variants else 'dry-run',
+                    'kind': 'station',
+                    'station_type': 'tracks',
+                    'dry_run': bool(dry_run),
+                    'auth_path': 'android_native',
+                    'station': station_info.to_dict(),
+                    'requested_quality': quality,
+                    'track_limit': limit_val,
+                    'planned_output_dir': str(planned_dir),
+                    'total': len(tracks),
+                    'tracks': [t.to_dict() for t in tracks],
+                    'precheck': ctx.get('precheck'),
+                    'control_requests': ctx['control_requests'],
+                    'media_request_count': ctx['stats']['media_request_count'],
+                }
+
+            out_dir = _resolve_batch_output_dir(out)
+            _, cert_info = self._ensure_run_certificate(ctx)
+            _log.info(
+                'radio: tracks station {} ({}) -> fetched {} track(s) -> {}',
+                station_info.station_id,
+                station_info.name or 'untitled',
+                len(tracks),
+                out_dir,
+            )
+            succeeded: list[dict] = []
+            failed: list[dict] = []
+            local_used_names: set[str] = used_names if used_names is not None else set()
+            lease_summary = None
+            station_url = station_info.url or f'https://music.apple.com/{station_info.storefront}/station/{station_info.station_id}'
+            try:
+                if tracks:
+                    self._start_lease(ctx)
+                for pos, track in enumerate(tracks, 1):
+                    self._renew_lease_if_needed(ctx)
+                    target = _unique_batch_target(out_dir, track, effective_template, local_used_names)
+                    _log.info(
+                        'track {}/{}: id={}{} -> {}',
+                        pos,
+                        len(tracks),
+                        track.adam_id,
+                        f' title={track.title!r}' if track.title else '',
+                        target,
+                    )
+                    track_link = StoreLink(
+                        kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                        resource_id=track.adam_id,
+                        storefront=station_info.storefront,
+                        url=station_url,
+                        track_id=track.adam_id,
+                    )
+                    try:
+                        result = self._execute_single_track(
+                            ctx,
+                            link=track_link,
+                            adam_id=track.adam_id,
+                            quality=quality,
+                            target=target,
+                            overwrite=overwrite,
+                            track_meta=track,
+                            embed_metadata=embed_metadata,
+                            embed_artwork=embed_artwork,
+                            artwork_size=artwork_size,
+                            fetch_lyrics=fetch_lyrics,
+                            faststart=faststart,
+                            concurrency=concurrency_val,
+                            video_quality=video_quality,
+                        )
+                        succeeded.append({
+                            'index': pos,
+                            'adam_id': track.adam_id,
+                            'title': track.title,
+                            'output': result['output'],
+                            'bytes': result['bytes'],
+                            'variant': result['variant'],
+                            'key_uri': result['key_uri'],
+                            'metadata_applied': result['metadata_applied'],
+                            'artwork_embedded': result['artwork_embedded'],
+                            'lyrics_status': result['lyrics_status'],
+                            'faststart': result['faststart'],
+                        })
+                    except Exception as exc:  # noqa: BLE001
+                        _log.error(
+                            'track {}/{} failed (id={}): {}',
+                            pos,
+                            len(tracks),
+                            track.adam_id,
+                            exc,
+                        )
+                        failed.append({
+                            'index': pos,
+                            'adam_id': track.adam_id,
+                            'title': track.title,
+                            'output': str(target),
+                            'error_type': type(exc).__name__,
+                            'error': str(exc),
+                        })
+            finally:
+                lease_summary = self._stop_lease(ctx)
+            _log.info(
+                'radio tracks done: {}/{} succeeded, {} failed (dir={})',
+                len(succeeded),
+                len(tracks),
+                len(failed),
+                out_dir,
+            )
+            return {
+                'mode': 'radio',
+                'kind': 'station',
+                'station_type': 'tracks',
+                'auth_path': 'android_native',
+                'station_id': station_info.station_id,
+                'station_name': station_info.name,
+                'storefront': station_info.storefront,
+                'is_live': False,
+                'quality': quality,
+                'name_template': effective_template,
+                'output_dir': str(out_dir),
+                'total': len(tracks),
+                'succeeded_count': len(succeeded),
+                'failed_count': len(failed),
+                'succeeded': succeeded,
+                'failed': failed,
+                'concurrency': concurrency_val,
+                'precheck': ctx.get('precheck'),
+                'lease': lease_summary,
+                'control_requests': ctx['control_requests'],
+                'media_request_count': ctx['stats']['media_request_count'],
+                'fps_cert': cert_info,
+            }
+
+        # Stream-based stations (VOD episodes, live linear radio, video episodes/broadcasts).
         asset = fetch_radio_play_asset(
             http, station_info.play_params, api_token, mut, user_agent=ua
         )
-
-        master_resp = http(asset.hls_url, b'', {'User-Agent': ua, 'Accept': '*/*'}, 'GET')
-        if master_resp.status != 200:
-            raise PlaylistError('radio master playlist HTTP %d' % master_resp.status, status=master_resp.status)
-        master = playlist_mod.parse_master(master_resp.body.decode('utf-8', errors='replace'))
-        chosen = master.by_quality(quality)
-        if chosen is None:
-            chosen = master.by_quality('auto') or max(master.variants, key=lambda v: v.bandwidth)
-            _log.info(
-                'radio: requested quality {} unavailable on station; selected {} ({} kbps)',
-                quality,
-                chosen.audio or chosen.codecs,
-                int(chosen.bandwidth // 1000),
-            )
-        else:
-            _log.info(
-                'radio: master selected {} ({}, {} kbps)',
-                quality,
-                chosen.audio or chosen.codecs,
-                int(chosen.bandwidth // 1000),
-            )
-
+        resolved = resolve_radio_playlist(
+            http,
+            asset.hls_url,
+            quality=quality,
+            video_quality=video_quality,
+            prefer_video=station_info.is_video,
+            headers={'User-Agent': ua},
+        )
+        is_video = bool(resolved.is_video or station_info.is_video)
         from urllib.parse import urljoin as _urljoin
-        media_url = _urljoin(asset.hls_url, chosen.uri)
-        default_name = sanitize_filename(station_info.name or station_info.station_id) + '.m4a'
+        ext = '.mp4' if is_video else '.m4a'
+        default_name = sanitize_filename(station_info.name or station_info.station_id) + ext
         if out is None:
-            target = Path(default_name)
-        elif _is_directory_output(out):
-            target = Path(out) / default_name
+            if used_names is not None:
+                target = _unique_station_target(Path('.'), default_name, station_info.station_id, used_names)
+            else:
+                target = Path(default_name)
+        elif _is_directory_output(out) or used_names is not None:
+            target_dir = Path(out).expanduser()
+            if used_names is not None:
+                target = _unique_station_target(target_dir, default_name, station_info.station_id, used_names)
+            else:
+                target = target_dir / default_name
         else:
             target = Path(out)
 
         if list_variants or dry_run:
+            peeked_playlist = resolved.direct_playlist
+            if peeked_playlist is None and resolved.media_url:
+                try:
+                    pl_resp = http(
+                        resolved.media_url,
+                        b'',
+                        {'User-Agent': ua, 'Accept': '*/*'},
+                        'GET',
+                    )
+                    if pl_resp.status == 200 and pl_resp.body:
+                        parsed_peek = parse_radio_media_playlist(
+                            pl_resp.body.decode('utf-8', errors='replace'),
+                            resolved.media_url,
+                        )
+                        if parsed_peek.segments or parsed_peek.endlist:
+                            peeked_playlist = parsed_peek
+                except Exception as exc:  # noqa: BLE001
+                    _log.debug('radio inspect playlist peek skipped: {}', exc)
+            if peeked_playlist is not None:
+                detected_vod = bool(peeked_playlist.endlist)
+            else:
+                detected_vod = (station_type == 'episode') or (not station_info.is_live)
+            planned_duration = (
+                duration_val
+                if duration_val is not None
+                else (None if detected_vod else DEFAULT_RADIO_DURATION)
+            )
             serialized_variants = [
                 {
                     'bandwidth': v.bandwidth,
@@ -1912,11 +2142,47 @@ class Runtime:
                     'describe': v.describe(),
                     'uri': _urljoin(asset.hls_url, v.uri),
                 }
-                for v in master.variants
+                for v in resolved.variants
             ]
-            return {
+            serialized_audio = [
+                {
+                    'group_id': r.group_id,
+                    'name': r.name,
+                    'language': r.language,
+                    'channels': r.channels,
+                    'default': r.default,
+                    'uri': _urljoin(asset.hls_url, r.uri),
+                }
+                for r in resolved.audio_renditions
+            ]
+            if resolved.selected_variant is not None:
+                selected_variant_dict: dict[str, Any] = {
+                    'bandwidth': resolved.selected_variant.bandwidth,
+                    'codecs': resolved.selected_variant.codecs,
+                    'audio': resolved.selected_variant.audio,
+                    'resolution': resolved.selected_variant.resolution,
+                    'describe': resolved.describe,
+                    'uri': resolved.media_url,
+                }
+            else:
+                selected_variant_dict = {
+                    'bandwidth': 0,
+                    'codecs': '',
+                    'audio': '',
+                    'resolution': '',
+                    'describe': resolved.describe,
+                    'uri': resolved.media_url,
+                }
+            result_inspect: dict[str, Any] = {
                 'mode': 'list-variants' if list_variants else 'dry-run',
                 'kind': 'station',
+                'station_type': station_type,
+                'is_vod': detected_vod,
+                'is_video': is_video,
+                'is_dual_track': resolved.is_dual_track,
+                'is_direct_media': resolved.is_direct_media,
+                'is_geoblocked': is_geoblocked_radio_url(resolved.media_url),
+                'has_drm': asset.has_drm,
                 'dry_run': bool(dry_run),
                 'auth_path': 'android_native',
                 'station': station_info.to_dict(),
@@ -1924,22 +2190,34 @@ class Runtime:
                 'cert_url': asset.cert_url,
                 'hls_url': asset.hls_url,
                 'requested_quality': quality,
-                'duration_requested': duration_val,
+                'requested_video_quality': video_quality if is_video else None,
+                'duration_requested': planned_duration,
                 'planned_output': str(target),
-                'selected_variant': {
-                    'bandwidth': chosen.bandwidth,
-                    'codecs': chosen.codecs,
-                    'audio': chosen.audio,
-                    'describe': chosen.describe(),
-                    'uri': media_url,
-                },
+                'selected_variant': selected_variant_dict,
                 'variants': serialized_variants,
                 'precheck': ctx.get('precheck'),
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
             }
+            if peeked_playlist is not None:
+                result_inspect['playlist_segments'] = len(peeked_playlist.segments)
+                result_inspect['playlist_duration_sec'] = round(
+                    sum(seg.duration for seg in peeked_playlist.segments), 3
+                )
+            if serialized_audio:
+                result_inspect['audio_renditions'] = serialized_audio
+            if resolved.is_dual_track and resolved.selected_audio_rendition is not None:
+                result_inspect['selected_audio_rendition'] = {
+                    'group_id': resolved.selected_audio_rendition.group_id,
+                    'name': resolved.selected_audio_rendition.name,
+                    'uri': resolved.audio_url,
+                }
+            return result_inspect
 
-        if cert_path is not None or asset.cert_url == FPS_CERT_URL:
+        cert_der: bytes | None = None
+        if not asset.has_drm:
+            cert_info = {'source': 'none', 'reason': 'clear-stream'}
+        elif cert_path is not None or asset.cert_url == FPS_CERT_URL:
             cert_der, cert_info = self._ensure_run_certificate(ctx)
         else:
             safe_id = sanitize_filename(station_info.station_id)
@@ -1967,21 +2245,46 @@ class Runtime:
                     _log.debug('radio artwork fetch skipped: {}', exc)
             track_meta = station_info.to_track_metadata(artwork=art_bytes, artwork_mime=art_mime)
 
-        rec = record_radio_stream(
-            http,
-            client,
-            session,
-            media_url,
-            cert_der,
-            target,
-            duration=duration_val,
-            key_server_url=asset.key_server_url,
-            event=event,
-            headers={'User-Agent': ua},
-            overwrite=overwrite,
-            metadata=track_meta,
-            faststart=faststart,
-        )
+        if resolved.is_dual_track:
+            rec = record_radio_dual_stream(
+                http,
+                client,
+                session,
+                resolved.media_url,
+                resolved.audio_url,
+                cert_der,
+                target,
+                duration=duration_val,
+                key_server_url=asset.key_server_url,
+                event=event,
+                headers={'User-Agent': ua},
+                overwrite=overwrite,
+                metadata=track_meta,
+                faststart=faststart,
+                concurrency=concurrency_val,
+                station_id=station_info.station_id,
+                key_server_query_parameters=asset.key_server_query_parameters,
+            )
+        else:
+            rec = record_radio_stream(
+                http,
+                client,
+                session,
+                resolved.media_url,
+                cert_der,
+                target,
+                duration=duration_val,
+                key_server_url=asset.key_server_url,
+                event=event,
+                headers={'User-Agent': ua},
+                overwrite=overwrite,
+                metadata=track_meta,
+                faststart=faststart,
+                concurrency=concurrency_val,
+                station_id=station_info.station_id,
+                key_server_query_parameters=asset.key_server_query_parameters,
+                initial_playlist=resolved.direct_playlist,
+            )
         actual_info = inspect_mp4_artifact(target)
         _log.info(
             'radio: wrote {} ({}, {:.1f}s, {} segs, {} key(s))',
@@ -1994,6 +2297,12 @@ class Runtime:
         return {
             'mode': 'radio',
             'kind': 'station',
+            'station_type': station_type,
+            'is_video': is_video,
+            'is_vod': bool(rec.get('is_vod', False)),
+            'is_dual_track': resolved.is_dual_track,
+            'is_geoblocked': is_geoblocked_radio_url(resolved.media_url),
+            'has_drm': asset.has_drm,
             'auth_path': 'android_native',
             'station_id': station_info.station_id,
             'station_name': station_info.name,
@@ -2003,7 +2312,7 @@ class Runtime:
             'output': rec['output'],
             'bytes': rec['bytes'],
             'quality': quality,
-            'variant': chosen.describe(),
+            'variant': resolved.describe,
             'duration_requested': rec['duration_requested'],
             'duration_recorded': rec['duration_recorded'],
             'segments_recorded': rec['segments_recorded'],
@@ -2035,11 +2344,15 @@ class Runtime:
                   two_factor=None,
                   skip_precheck: bool = False,
                   lease: bool = False,
-                  video_quality: str = 'best') -> dict:
+                  video_quality: str = 'best',
+                  duration: float | None = None,
+                  track_limit: int = DEFAULT_RADIO_TRACK_LIMIT) -> dict:
         """Process multiple media URLs sequentially under shared session/lease state and return a summary."""
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
+        duration_val = validate_radio_duration(duration) if duration is not None else None
+        limit_val = validate_radio_track_limit(track_limit)
         if name_template is not None:
             validate_name_template(name_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
@@ -2058,16 +2371,16 @@ class Runtime:
             skip_precheck=skip_precheck,
             lease=lease,
         )
-        self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
-        _, cert_info = self._ensure_run_certificate(ctx)
 
         succeeded: list[dict] = []
         failed: list[dict] = []
         collections: list[dict] = []
         queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
+        station_links: list[StoreLink] = []
+        parsed_links: list[StoreLink] = []
 
         for raw_url in url_list:
             try:
@@ -2082,6 +2395,15 @@ class Runtime:
                     'error': str(exc),
                 })
                 continue
+            parsed_links.append(link)
+
+        all_stations = bool(parsed_links) and all(lk.kind == 'station' for lk in parsed_links) and not failed
+        cert_info: dict[str, Any] | None = None
+        if not all_stations:
+            self._run_subscription_precheck(ctx)
+            _, cert_info = self._ensure_run_certificate(ctx)
+
+        for link in parsed_links:
             if link.kind == 'artist':
                 err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
                 _log.error('batch input unsupported ({}): {}', link.resource_id, err_msg)
@@ -2092,6 +2414,9 @@ class Runtime:
                     'error_type': 'LinkError',
                     'error': err_msg,
                 })
+                continue
+            if link.kind == 'station':
+                station_links.append(link)
                 continue
             if _is_collection_link(link):
                 try:
@@ -2134,7 +2459,6 @@ class Runtime:
                 single_meta = self._resolve_song_meta(ctx, link, adam_id)
                 queue.append((link, adam_id, single_meta, link.kind))
 
-        total_items = len(queue) + len(failed)
         used_names: set[str] = set()
         lease_summary = None
         try:
@@ -2191,6 +2515,88 @@ class Runtime:
                     })
         finally:
             lease_summary = self._stop_lease(ctx)
+
+        station_prechecks: list[dict[str, Any]] = []
+        for station_link in station_links:
+            try:
+                station_res = self.run_radio(
+                    station_link.url,
+                    quality=quality,
+                    out=str(out_dir),
+                    duration=duration_val,
+                    storefront=station_link.storefront,
+                    store_state=store_state,
+                    session_path=session_path,
+                    cert_path=cert_path,
+                    overwrite=overwrite,
+                    embed_metadata=embed_metadata,
+                    embed_artwork=embed_artwork,
+                    artwork_size=artwork_size,
+                    media_user_token=media_user_token,
+                    faststart=faststart,
+                    relogin=False,
+                    email=email,
+                    password_file=password_file,
+                    password_provider=password_provider,
+                    two_factor=two_factor,
+                    skip_precheck=skip_precheck,
+                    video_quality=video_quality,
+                    concurrency=concurrency,
+                    track_limit=limit_val,
+                    name_template=name_template,
+                    fetch_lyrics=fetch_lyrics,
+                    source=source,
+                    lease=lease,
+                    used_names=used_names,
+                )
+                raw_ctrl = station_res.get('control_requests')
+                if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
+                    ctx['control_requests'].extend(raw_ctrl)
+                ctx['stats']['media_request_count'] += int(station_res.get('media_request_count') or 0)
+                if cert_info is None and isinstance(station_res.get('fps_cert'), dict):
+                    cert_info = station_res.get('fps_cert')
+                if isinstance(station_res.get('precheck'), dict):
+                    station_prechecks.append(station_res['precheck'])
+                if station_res.get('station_type') == 'tracks':
+                    for item in station_res.get('succeeded') or []:
+                        entry = dict(item)
+                        entry.setdefault('url', station_link.url)
+                        succeeded.append(entry)
+                    for item in station_res.get('failed') or []:
+                        entry = dict(item)
+                        entry.setdefault('url', station_link.url)
+                        failed.append(entry)
+                else:
+                    raw_keys = station_res.get('key_uris')
+                    first_key = raw_keys[0] if isinstance(raw_keys, list) and raw_keys else None
+                    succeeded.append({
+                        'index': len(succeeded) + len(failed) + 1,
+                        'url': station_link.url,
+                        'adam_id': station_res.get('station_id') or station_link.resource_id,
+                        'title': station_res.get('station_name') or '',
+                        'output': station_res.get('output'),
+                        'bytes': station_res.get('bytes'),
+                        'variant': station_res.get('variant'),
+                        'key_uri': first_key,
+                        'metadata_applied': station_res.get('metadata_applied'),
+                        'artwork_embedded': station_res.get('artwork_embedded'),
+                        'lyrics_status': None,
+                        'faststart': station_res.get('faststart'),
+                        'station_type': station_res.get('station_type'),
+                    })
+            except Exception as exc:
+                _log.error('station failed (id={}): {}', station_link.resource_id, exc)
+                failed.append({
+                    'url': station_link.url,
+                    'adam_id': station_link.resource_id,
+                    'title': '',
+                    'error_type': type(exc).__name__,
+                    'error': str(exc),
+                })
+
+        if ctx.get('precheck') is None and station_prechecks:
+            ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
+        total_items = len(succeeded) + len(failed)
 
         _log.info(
             'batch done: {}/{} succeeded, {} failed (dir={})',
@@ -2295,6 +2701,47 @@ def _unique_batch_target(
         key = name.lower()
     used_names.add(key)
     return out_dir / name
+
+
+def _unique_station_target(
+    out_dir: Path,
+    default_name: str,
+    station_id: str,
+    used_names: set[str],
+) -> Path:
+    name = default_name
+    key = name.lower()
+    if key in used_names:
+        stem, dot, ext = name.rpartition('.')
+        candidate = f'{stem} ({station_id}).{ext}' if dot else f'{name} ({station_id})'
+        suffix_idx = 2
+        while candidate.lower() in used_names:
+            candidate = f'{stem} ({station_id}-{suffix_idx}).{ext}' if dot else f'{name} ({station_id}-{suffix_idx})'
+            suffix_idx += 1
+        name = candidate
+        key = name.lower()
+    used_names.add(key)
+    return out_dir / name
+
+
+def _summarize_station_prechecks(prechecks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not prechecks:
+        return None
+    if len(prechecks) == 1:
+        return dict(prechecks[0])
+    states = [str(item['state']) for item in prechecks if item.get('state')]
+    unique_states = list(dict.fromkeys(states))
+    sources = [str(item['source']) for item in prechecks if item.get('source')]
+    unique_sources = list(dict.fromkeys(sources))
+    return {
+        'skipped': all(bool(item.get('skipped', False)) for item in prechecks),
+        'ok': all(bool(item.get('ok', True)) for item in prechecks),
+        'state': unique_states[0] if len(unique_states) == 1 else ('mixed' if unique_states else 'unknown'),
+        'states': unique_states,
+        'source': unique_sources[0] if len(unique_sources) == 1 else 'station_batch',
+        'requests': sum(int(item.get('requests') or 0) for item in prechecks),
+        'stations': len(prechecks),
+    }
 
 
 def _resolve_single_output(

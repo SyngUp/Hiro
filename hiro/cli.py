@@ -33,7 +33,12 @@ from .live import (
 from .log import emit_action_output, format_bytes, get_logger, print_json, redact_text, sanitize_url, setup_logging
 from .media_pipeline import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY, validate_concurrency
 from .net import DEFAULT_RETRIES
-from .radio import DEFAULT_RADIO_DURATION, validate_radio_duration
+from .radio import (
+    DEFAULT_RADIO_DURATION,
+    DEFAULT_RADIO_TRACK_LIMIT,
+    validate_radio_duration,
+    validate_radio_track_limit,
+)
 from .runtime import (
     Runtime,
     _LoggingHttpProxy,
@@ -41,6 +46,7 @@ from .runtime import (
     _is_directory_output,
     _merge_catalog_tracks,
     _track_filename,
+    _summarize_station_prechecks,
     _unique_batch_target,
 )
 from .session import check_session_online, classify_session_failure, resolve_session_target, summarize_session_file
@@ -123,6 +129,33 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
         return "\n".join(lines)
 
     if summary.get("mode") == "radio":
+        if summary.get("station_type") == "tracks":
+            total = int(summary.get("total", 0))
+            ok = int(summary.get("succeeded_count", 0))
+            failed_count = int(summary.get("failed_count", 0))
+            out_dir = summary.get("output_dir") or ""
+            station_name = str(summary.get("station_name") or "")
+            station_id = str(summary.get("station_id") or "")
+            parts = []
+            if station_name and station_id:
+                parts.append(f"{station_name} ({station_id})")
+            elif station_id:
+                parts.append(station_id)
+            parts.append(f"{ok}/{total} tracks")
+            if failed_count:
+                parts.append(f"{failed_count} failed")
+            if out_dir:
+                parts.append(f"dir={out_dir}")
+            lines = [f"radio: {' | '.join(parts)}"]
+            raw_radio_failed = summary.get("failed")
+            radio_failed: list[Any] = raw_radio_failed if isinstance(raw_radio_failed, list) else []
+            for item in radio_failed[:5]:
+                ident = item.get("title") or item.get("adam_id") or "unknown"
+                err = redact_text(str(item.get("error") or item.get("error_type") or "failed"))
+                lines.append(f"  failed: {ident}: {err}")
+            if len(radio_failed) > 5:
+                lines.append(f"  ... and {len(radio_failed) - 5} more failed")
+            return "\n".join(lines)
         parts = []
         output = summary.get("output")
         if output:
@@ -406,34 +439,15 @@ def _run_inspect(
     if not url_list:
         raise ConfigError('provide at least one URL or --batch-file <path>')
 
-    ctx = runtime._prepare_run_context(
-        store_state=store_state,
-        source=kwargs.get('source', 'subplayback'),
-        session_path=kwargs.get('session_path'),
-        cert_path=kwargs.get('cert_path'),
-        relogin=bool(kwargs.get('relogin', False)),
-        email=kwargs.get('email'),
-        password_file=kwargs.get('password_file'),
-        password_provider=kwargs.get('password_provider'),
-        two_factor=kwargs.get('two_factor'),
-        skip_precheck=bool(kwargs.get('skip_precheck', False)),
-    )
-    runtime._run_subscription_precheck(ctx)
-
-    failed: list[dict] = []
-    collections: list[dict] = []
-    queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
-    is_collection_or_batch = batch_mode
-
     if not batch_mode:
-        link = parse_link(url_list[0])
-        if link.kind == 'station':
+        first_link = parse_link(url_list[0])
+        if first_link.kind == 'station':
             radio_summary = runtime.run_radio(
-                link.url,
+                first_link.url,
                 quality=quality,
                 out=args.out,
-                duration=float(kwargs.get('duration', DEFAULT_RADIO_DURATION)),
-                storefront=link.storefront,
+                duration=kwargs.get('duration'),
+                storefront=first_link.storefront,
                 store_state=store_state,
                 session_path=kwargs.get('session_path'),
                 cert_path=kwargs.get('cert_path'),
@@ -443,11 +457,35 @@ def _run_inspect(
                 password_provider=kwargs.get('password_provider'),
                 two_factor=kwargs.get('two_factor'),
                 skip_precheck=bool(kwargs.get('skip_precheck', False)),
+                video_quality=str(kwargs.get('video_quality', 'best')),
+                track_limit=int(kwargs.get('track_limit', DEFAULT_RADIO_TRACK_LIMIT)),
                 list_variants=bool(list_variants),
                 dry_run=not list_variants,
             )
             print_json(radio_summary)
             return 0
+
+    failed: list[dict] = []
+    collections: list[dict] = []
+    queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
+    station_links: list[StoreLink] = []
+    is_collection_or_batch = batch_mode
+
+    if not batch_mode:
+        ctx = runtime._prepare_run_context(
+            store_state=store_state,
+            source=kwargs.get('source', 'subplayback'),
+            session_path=kwargs.get('session_path'),
+            cert_path=kwargs.get('cert_path'),
+            relogin=bool(kwargs.get('relogin', False)),
+            email=kwargs.get('email'),
+            password_file=kwargs.get('password_file'),
+            password_provider=kwargs.get('password_provider'),
+            two_factor=kwargs.get('two_factor'),
+            skip_precheck=bool(kwargs.get('skip_precheck', False)),
+        )
+        runtime._run_subscription_precheck(ctx)
+        link = first_link
         if link.kind == 'artist':
             raise LinkError(
                 'artist links are not directly downloadable; provide an album, playlist, or song link',
@@ -475,6 +513,7 @@ def _run_inspect(
             single_meta = runtime._resolve_song_meta(ctx, link, adam_id)
             queue.append((link, adam_id, single_meta, link.kind))
     else:
+        parsed_batch_links: list[StoreLink] = []
         for raw_url in url_list:
             try:
                 link = parse_link(raw_url)
@@ -488,6 +527,29 @@ def _run_inspect(
                     'error': str(exc),
                 })
                 continue
+            parsed_batch_links.append(link)
+
+        ctx = runtime._prepare_run_context(
+            store_state=store_state,
+            source=kwargs.get('source', 'subplayback'),
+            session_path=kwargs.get('session_path'),
+            cert_path=kwargs.get('cert_path'),
+            relogin=bool(kwargs.get('relogin', False)),
+            email=kwargs.get('email'),
+            password_file=kwargs.get('password_file'),
+            password_provider=kwargs.get('password_provider'),
+            two_factor=kwargs.get('two_factor'),
+            skip_precheck=bool(kwargs.get('skip_precheck', False)),
+        )
+        all_batch_stations = (
+            bool(parsed_batch_links)
+            and all(lk.kind == 'station' for lk in parsed_batch_links)
+            and not failed
+        )
+        if not all_batch_stations:
+            runtime._run_subscription_precheck(ctx)
+
+        for link in parsed_batch_links:
             if link.kind == 'artist':
                 err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
                 _log.error('batch input unsupported ({}): {}', link.resource_id, err_msg)
@@ -498,6 +560,9 @@ def _run_inspect(
                     'error_type': 'LinkError',
                     'error': err_msg,
                 })
+                continue
+            if link.kind == 'station':
+                station_links.append(link)
                 continue
             if _is_collection_link(link):
                 try:
@@ -702,6 +767,49 @@ def _run_inspect(
                 'error': str(exc),
             })
 
+    station_prechecks: list[dict] = []
+    for station_link in station_links:
+        try:
+            radio_entry = runtime.run_radio(
+                station_link.url,
+                quality=quality,
+                out=str(out_dir) if out_dir is not None else args.out,
+                duration=kwargs.get('duration'),
+                storefront=station_link.storefront,
+                store_state=store_state,
+                session_path=kwargs.get('session_path'),
+                cert_path=kwargs.get('cert_path'),
+                relogin=False,
+                email=kwargs.get('email'),
+                password_file=kwargs.get('password_file'),
+                password_provider=kwargs.get('password_provider'),
+                two_factor=kwargs.get('two_factor'),
+                skip_precheck=bool(kwargs.get('skip_precheck', False)),
+                video_quality=str(kwargs.get('video_quality', 'best')),
+                track_limit=int(kwargs.get('track_limit', DEFAULT_RADIO_TRACK_LIMIT)),
+                list_variants=bool(list_variants),
+                dry_run=not list_variants,
+                used_names=used_names if is_collection_or_batch else None,
+            )
+            raw_ctrl = radio_entry.get('control_requests')
+            if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
+                ctx['control_requests'].extend(raw_ctrl)
+            ctx['stats']['media_request_count'] += int(radio_entry.get('media_request_count') or 0)
+            if isinstance(radio_entry.get('precheck'), dict):
+                station_prechecks.append(radio_entry['precheck'])
+            entries.append(radio_entry)
+        except Exception as exc:
+            _log.error('station inspect failed ({}): {}', station_link.resource_id, exc)
+            failed.append({
+                'url': station_link.url,
+                'adam_id': station_link.resource_id,
+                'title': '',
+                'error_type': type(exc).__name__,
+                'error': str(exc),
+            })
+
+    if ctx.get('precheck') is None and station_prechecks:
+        ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
     if list_variants:
         summary = {
             'mode': 'list-variants',
@@ -709,7 +817,7 @@ def _run_inspect(
             'inputs': url_list,
             'collections': collections,
             'requested_quality': quality,
-            'total': len(queue) + len([f for f in failed if 'index' not in f]),
+            'total': len(entries) + len(failed),
             'failed_count': len(failed),
             'tracks': entries,
             'failed': failed,
@@ -803,6 +911,8 @@ def _run(args) -> int:
         kwargs['video_quality'] = args.video_quality
     if getattr(args, 'duration', None) is not None:
         kwargs['duration'] = validate_radio_duration(args.duration)
+    if getattr(args, 'limit', None) is not None:
+        kwargs['track_limit'] = validate_radio_track_limit(args.limit)
     if getattr(args, 'list_variants', False) or getattr(args, 'dry_run', False):
         return _run_inspect(
             args,
@@ -832,14 +942,17 @@ def _run(args) -> int:
         summary,
         _format_run_summary(summary) if isinstance(summary, dict) else "run: ok",
     )
-    if isinstance(summary, dict) and summary.get('mode') == 'batch' and int(summary.get('failed_count', 0)) > 0:
+    if isinstance(summary, dict) and summary.get('mode') in ('batch', 'radio') and int(summary.get('failed_count', 0)) > 0:
         return 1
     return 0
 
 
 def _radio(args) -> int:
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
-    duration = validate_radio_duration(getattr(args, 'duration', DEFAULT_RADIO_DURATION))
+    raw_duration = getattr(args, 'duration', None)
+    duration = validate_radio_duration(raw_duration) if raw_duration is not None else None
+    track_limit = validate_radio_track_limit(getattr(args, 'limit', DEFAULT_RADIO_TRACK_LIMIT))
+    concurrency = validate_concurrency(getattr(args, 'concurrency', DEFAULT_CONCURRENCY))
     runtime = Runtime.create(
         args.state,
         proxy=args.proxy,
@@ -853,6 +966,8 @@ def _radio(args) -> int:
         store_state = args.state
     kwargs: dict[str, Any] = {
         'duration': duration,
+        'track_limit': track_limit,
+        'concurrency': concurrency,
         'store_state': store_state,
         'list_variants': bool(getattr(args, 'list_variants', False)),
         'dry_run': bool(getattr(args, 'dry_run', False)),
@@ -873,6 +988,12 @@ def _radio(args) -> int:
         kwargs['artwork_size'] = args.artwork_size
     if getattr(args, 'no_faststart', False):
         kwargs['faststart'] = False
+    if getattr(args, 'video_quality', None) and args.video_quality != 'best':
+        kwargs['video_quality'] = args.video_quality
+    if getattr(args, 'name_template', None):
+        kwargs['name_template'] = validate_name_template(args.name_template)
+    if getattr(args, 'fetch_lyrics', True) is False:
+        kwargs['fetch_lyrics'] = False
     if getattr(args, 'relogin', False):
         kwargs['relogin'] = True
         if getattr(args, 'email', None):
@@ -898,6 +1019,8 @@ def _radio(args) -> int:
         summary,
         _format_run_summary(summary) if isinstance(summary, dict) else 'radio: ok',
     )
+    if isinstance(summary, dict) and summary.get('station_type') == 'tracks' and int(summary.get('failed_count', 0)) > 0:
+        return 1
     return 0
 
 def _doctor(args) -> int:
@@ -1123,7 +1246,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         action="store_true",
         help="Manage a subscription playback lease (start -> auto-renew -> local stop) during subplayback runs.",
     )
-    run.add_argument("--duration", type=float, default=None, help="Recording duration in seconds when targeting a live-radio station URL (default: 30).")
+    run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
+    run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",
@@ -1137,17 +1261,35 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     )
     run.set_defaults(func=_run)
 
-    radio = sub.add_parser("radio", help="Record and decrypt a live-radio station via the Android native path.")
+    radio = sub.add_parser("radio", help="Download a radio episode, fetch tracks from a station, or record a live-radio stream.")
     radio.add_argument("station", help="Station ID (e.g. ra.978194965) or full station URL.")
-    radio.add_argument("--duration", type=float, default=DEFAULT_RADIO_DURATION, help="Recording duration in seconds (default: 30).")
+    radio.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds (default: full episode for VOD, 30s for live streams).")
+    radio.add_argument("--limit", type=int, default=DEFAULT_RADIO_TRACK_LIMIT, help=f"Number of tracks to fetch from a tracks-based station (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
     radio.add_argument("--quality", choices=SUPPORTED_QUALITIES, default="auto", help="Preferred audio quality (default: auto).")
+    radio.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for video radio episodes/streams (default: best).")
+    radio.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help=f"Concurrent segment downloads ({MIN_CONCURRENCY}-{MAX_CONCURRENCY}, default: {DEFAULT_CONCURRENCY}).")
     radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")
-    radio.add_argument("-o", "--out", default=None, help="Output .m4a file path or target directory.")
+    radio.add_argument("-o", "--out", default=None, help="Output file path (.m4a/.mp4) or target directory.")
+    radio.add_argument("--name-template", default=None, help="Filename template for tracks-based station downloads (default: '{artist} - {title}').")
     radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
     radio.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
     radio.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     radio.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding station artwork.")
-    radio.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
+    radio_lyrics_group = radio.add_mutually_exclusive_group()
+    radio_lyrics_group.add_argument(
+        "--lyrics",
+        dest="fetch_lyrics",
+        action="store_true",
+        help="Fetch and embed TTML lyrics for tracks-based station downloads (default).",
+    )
+    radio_lyrics_group.add_argument(
+        "--no-lyrics",
+        dest="fetch_lyrics",
+        action="store_false",
+        help="Skip fetching lyrics for tracks-based station downloads.",
+    )
+    radio.set_defaults(fetch_lyrics=True)
+    radio.add_argument("--no-faststart", action="store_true", help="Disable M4A/MP4 faststart remuxing (moov before mdat).")
     radio.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
     radio.add_argument("--store-state", default=None, help="Store profile directory (defaults to --state).")
     radio.add_argument("--session", default=None, help="Path to a saved session.json or store.json file.")
@@ -1161,8 +1303,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     radio.add_argument("--skip-precheck", action="store_true", help="Skip the lightweight subscription precheck.")
     radio_inspect = radio.add_mutually_exclusive_group()
-    radio_inspect.add_argument("--dry-run", action="store_true", help="Resolve station and stream variant without recording.")
-    radio_inspect.add_argument("--list-variants", action="store_true", help="List available live-radio stream variants and exit.")
+    radio_inspect.add_argument("--dry-run", action="store_true", help="Resolve station, tracks, or stream variant without downloading.")
+    radio_inspect.add_argument("--list-variants", action="store_true", help="List available radio stream variants (or station tracks) and exit.")
     radio.set_defaults(func=_radio)
 
     doctor = sub.add_parser("doctor", help="Inspect local capabilities or probe remote endpoints.")
