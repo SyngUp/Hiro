@@ -211,14 +211,33 @@ _TAG_COPY_CHUNK = 8 * 1024
 _MAX_MOOV_BYTES = 64 * 1024 * 1024
 
 
+def _defragment_in_place(target: Path) -> None:
+    """Convert a fragmented MP4 file to progressive MP4 in place when it has moof boxes."""
+    from .defrag import defragment_file
+
+    top_boxes = list_top_level_boxes(target)
+    if not any(entry[0] == 'moof' for entry in top_boxes):
+        return
+    temporary = target.with_name(target.name + '.defrag.part')
+    try:
+        defragment_file(target, temporary, overwrite=True)
+        os.replace(temporary, target)
+    except BaseException:
+        _cleanup_part(temporary)
+        raise
+
+
 def finalize_m4a_file(
     path,
     *,
     metadata: TrackMetadata | None = None,
     faststart: bool = True,
+    progressive: bool = False,
 ) -> Path:
-    """Stream-remux an MP4/M4A file in place with faststart (moov first) and/or metadata tags."""
+    """Stream-remux an MP4/M4A file in place with faststart, metadata, and/or progressive defrag."""
     target = Path(path)
+    if progressive:
+        _defragment_in_place(target)
     top = list_top_level_boxes(target)
     if not top:
         return target
@@ -753,20 +772,8 @@ def download_and_decrypt_classic(
     return target, info
 
 
-def mux_av_tracks(
-    video_path,
-    audio_path,
-    out_path,
-    *,
-    overwrite: bool = False,
-    faststart: bool = True,
-    ffmpeg_bin: str = 'ffmpeg',
-) -> Path:
-    """Remux separate decrypted video and audio MP4 tracks into one container via ffmpeg stream copy."""
-    target = Path(out_path)
-    _check_output_target(target, overwrite=overwrite)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    part = part_path_for(target)
+def _mux_av_tracks_ffmpeg(video_path, audio_path, part: Path, *, faststart: bool, ffmpeg_bin: str) -> None:
+    """Legacy ffmpeg stream-copy mux into the given part path (fallback path)."""
     cmd = [
         ffmpeg_bin,
         '-y',
@@ -791,13 +798,42 @@ def mux_av_tracks(
     except FileNotFoundError as exc:
         raise MediaError('ffmpeg is required to mux dual-track HLS media', binary=ffmpeg_bin) from exc
     if proc.returncode != 0:
-        _cleanup_part(part)
         raise MediaError(
             'ffmpeg failed while muxing video and audio tracks',
             returncode=proc.returncode,
             stderr=(proc.stderr or '').strip()[:400],
         )
+
+
+def mux_av_tracks(
+    video_path,
+    audio_path,
+    out_path,
+    *,
+    overwrite: bool = False,
+    faststart: bool = True,
+    muxer: str = 'python',
+    ffmpeg_bin: str = 'ffmpeg',
+) -> Path:
+    """Remux separate decrypted video and audio MP4 tracks into one container.
+
+    ``muxer='python'`` (default) uses the pure-Python fragmented muxer from
+    :mod:`hiro.mux`; ``muxer='ffmpeg'`` keeps the legacy ffmpeg stream-copy path
+    as a fallback for unusual codecs.
+    """
+    target = Path(out_path)
+    _check_output_target(target, overwrite=overwrite)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = part_path_for(target)
     try:
+        if muxer == 'ffmpeg':
+            _mux_av_tracks_ffmpeg(video_path, audio_path, part, faststart=faststart, ffmpeg_bin=ffmpeg_bin)
+        elif muxer == 'python':
+            from .mux import mux_av_fmp4_files
+
+            mux_av_fmp4_files(video_path, audio_path, part)
+        else:
+            raise ConfigError('unsupported muxer', muxer=muxer)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         _cleanup_part(part)
@@ -826,6 +862,7 @@ def download_and_decrypt_dual_hls(
     segment_retries: int = DEFAULT_SEGMENT_RETRIES,
     segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
     ffmpeg_bin: str = 'ffmpeg',
+    muxer: str = 'python',
     sleep_fn=time.sleep,
 ) -> tuple[Path, dict]:
     """Download and decrypt separate HLS video and audio tracks with cbcs, then mux into one MP4."""
@@ -874,6 +911,7 @@ def download_and_decrypt_dual_hls(
             target,
             overwrite=overwrite,
             faststart=faststart,
+            muxer=muxer,
             ffmpeg_bin=ffmpeg_bin,
         )
         video_bytes = video_tmp.stat().st_size
@@ -885,5 +923,6 @@ def download_and_decrypt_dual_hls(
         'audio_bytes': audio_bytes,
         'total_bytes': target.stat().st_size,
         'faststart': bool(faststart),
+        'muxer': muxer,
     }
     return target, info
