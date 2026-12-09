@@ -289,6 +289,23 @@ def _login(args) -> int:
     return 0
 
 
+def _variant_channels(audio: str) -> int | None:
+    """Infer a channel count from an HLS audio group name, or return ``None``."""
+    tokens = [token for token in (audio or '').lower().split('-') if token]
+    if 'mono' in tokens:
+        return 1
+    if 'stereo' in tokens or 'binaural' in tokens:
+        return 2
+    if '5.1' in tokens:
+        return 6
+    if '7.1' in tokens:
+        return 8
+    for token in tokens:
+        if len(token) > 2 and token.endswith('ch') and token[:-2].isdigit():
+            return int(token[:-2])
+    return None
+
+
 def _variant_quality_tier(variant: m3u8_mod.Variant) -> str:
     if variant.is_hi_res:
         return 'hi-res'
@@ -313,6 +330,8 @@ def _serialize_variant(variant: m3u8_mod.Variant, *, index: int | None = None, s
         'sample_rate': variant.sample_rate or None,
         'bit_depth': variant.bit_depth or None,
         'resolution': variant.resolution or None,
+        'average_bandwidth': variant.average_bandwidth or None,
+        'channels': _variant_channels(variant.audio),
         'uri': variant.uri,
     }
     if index is not None:
@@ -495,12 +514,6 @@ def _run_inspect(
         )
         runtime._run_subscription_precheck(ctx)
         link = first_link
-        if link.kind == 'artist':
-            raise LinkError(
-                'artist links are not directly downloadable; provide an album, playlist, or song link',
-                kind=link.kind,
-                id=link.resource_id,
-            )
         if _is_collection_link(link):
             is_collection_or_batch = True
             collection = runtime._resolve_catalog(ctx, link)
@@ -559,17 +572,6 @@ def _run_inspect(
             runtime._run_subscription_precheck(ctx)
 
         for link in parsed_batch_links:
-            if link.kind == 'artist':
-                err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
-                _log.error('batch input unsupported ({}): {}', link.resource_id, err_msg)
-                failed.append({
-                    'url': link.url,
-                    'adam_id': link.resource_id,
-                    'title': '',
-                    'error_type': 'LinkError',
-                    'error': err_msg,
-                })
-                continue
             if link.kind == 'station':
                 station_links.append(link)
                 continue
@@ -926,6 +928,16 @@ def _run(args) -> int:
         kwargs['lease'] = True
     if getattr(args, 'video_quality', None) and args.video_quality != 'best':
         kwargs['video_quality'] = args.video_quality
+    if getattr(args, 'quality_priority', None):
+        kwargs['quality_priority'] = args.quality_priority
+    if getattr(args, 'save_playlist', False):
+        kwargs['save_playlist'] = True
+    if getattr(args, 'muxer', None) and args.muxer != 'none':
+        kwargs['muxer'] = args.muxer
+    if getattr(args, 'progressive', False):
+        kwargs['progressive'] = True
+    if getattr(args, 'resume', False):
+        kwargs['resume'] = True
     if getattr(args, 'duration', None) is not None:
         kwargs['duration'] = validate_radio_duration(args.duration)
     if getattr(args, 'limit', None) is not None:
@@ -1192,11 +1204,13 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
     run.add_argument("--quality", type=_quality_arg, default="alac", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: alac." % ", ".join(SUPPORTED_QUALITIES))
+    run.add_argument("--quality-priority", default=None, help="Comma-separated codec fallback chain tried when the requested --quality is unavailable (e.g. 'alac,aac').")
     run.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for music-video/Classic assets (default: best).")
     run.add_argument("--no-alac-repair", action="store_true", help="Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks.")
     run.add_argument("--ffmpeg-verify", action="store_true", help="Decode the finished file once with ffmpeg (when installed) to prove it plays.")
     run.add_argument("--lyrics-format", choices=("plain", "lrc", "karaoke", "ttml"), default="plain", help="Format used for the embedded lyrics tag and sidecar files (default: plain).")
     run.add_argument("--save-sidecars", action="store_true", help="Write a lyrics sidecar (.txt/.lrc/.ttml) next to each downloaded track.")
+    run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
     run.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
@@ -1269,6 +1283,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     )
     run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
     run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
+    run.add_argument("--muxer", choices=("none", "auto"), default="none", help="Audio/video muxer backend (default: none; 'auto' uses the pure-Python muxer when available; pending IMPL-E wiring).")
+    run.add_argument("--progressive", action="store_true", help="Request progressive MP4 finalization when the defrag module is available (pending IMPL-E wiring).")
+    run.add_argument("--resume", action="store_true", help="Enable box-boundary resume for large single-file streams when the streaming module is available (pending IMPL-F wiring).")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",

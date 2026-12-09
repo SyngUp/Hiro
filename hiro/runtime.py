@@ -69,6 +69,7 @@ from .live import (
     resolve_song_metadata,
     select_variant,
     storefront_country_code,
+    resolve_storefront_language,
 )
 from .radio import (
     DEFAULT_RADIO_DURATION,
@@ -122,6 +123,7 @@ from .urls import (
     select_tracks,
     validate_name_template,
     validate_quality,
+    validate_quality_priority,
     validate_video_quality,
 )
 
@@ -595,6 +597,14 @@ class Runtime:
             'developer_token': None,
             'api_token': None,
             'artwork_cache': {},
+            'meta_cache': {},
+            'meta_inflight': {},
+            'meta_lock': threading.Lock(),
+            'quality_priority': (),
+            'save_playlist': False,
+            'muxer': 'none',
+            'progressive': False,
+            'resume': False,
             'media_user_token': None,
             'media_user_token_source': None,
             'amp_token_attempted': False,
@@ -894,9 +904,26 @@ class Runtime:
             ctx['cert_info'] = cert_info
         return ctx['certificate'], ctx['cert_info']
 
+    def prefetch_song_metadata(self, ctx: dict, entries) -> int:
+        """Pre-resolve metadata for queued ``(link, adam_id)`` pairs with in-flight de-duplication."""
+        warmed = 0
+        for link, adam_id in entries:
+            if not adam_id:
+                continue
+            try:
+                self._resolve_song_meta(ctx, link, adam_id)
+                warmed += 1
+            except Exception as exc:  # noqa: BLE001 - prefetch is best-effort
+                _log.debug('metadata prefetch skipped (id={}): {}', adam_id, exc)
+        return warmed
+
     def _resolve_catalog(self, ctx: dict, link: StoreLink):
         session = ctx['session']
         storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
+        if link.storefront:
+            _language, _language_warning = resolve_storefront_language(link.storefront)
+            if _language_warning:
+                _log.warning('storefront: {}', _language_warning)
         clock = getattr(self, 'clock', None)
         saved_offset = getattr(clock, 'offset', None)
 
@@ -919,7 +946,65 @@ class Runtime:
             if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
                 clock.offset = saved_offset
 
+    def _execute_track_with_fallback(self, ctx: dict, *, quality: str, quality_priority, **kwargs):
+        """Execute a single track, falling back through the validated quality-priority chain."""
+        candidates = _quality_candidates(quality, quality_priority)
+        last_error: PlaylistError | None = None
+        for index, candidate in enumerate(candidates):
+            try:
+                result = self._execute_single_track(ctx, quality=candidate, **kwargs)
+            except PlaylistError as exc:
+                last_error = exc
+                if index + 1 < len(candidates) and 'quality' in getattr(exc, 'detail', {}):
+                    _log.warning(
+                        'quality {} unavailable ({}); falling back to {}',
+                        candidate, exc, candidates[index + 1],
+                    )
+                    continue
+                raise
+            warning = lossless_mismatch_warning(
+                candidate,
+                ((result.get('verification') or {}).get('actual') or {}).get('codec'),
+            )
+            if warning:
+                _log.warning('lossless: {}', warning)
+            return result
+        if last_error is not None:
+            raise last_error
+        raise ConfigError('no quality candidate available')
+
     def _resolve_song_meta(self, ctx: dict, link: StoreLink, adam_id: str) -> CatalogTrack | None:
+        """Resolve song metadata once per (storefront, adam_id) with in-flight coalescing."""
+        session = ctx['session']
+        storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
+        key = (storefront, str(adam_id))
+        cache = ctx.setdefault('meta_cache', {})
+        inflight = ctx.setdefault('meta_inflight', {})
+        lock = ctx.setdefault('meta_lock', threading.Lock())
+        owned = False
+        with lock:
+            if key in cache:
+                return cache[key]
+            event = inflight.get(key)
+            if event is None:
+                event = threading.Event()
+                inflight[key] = event
+                owned = True
+        if not owned:
+            event.wait()
+            with lock:
+                return cache.get(key)
+        result: CatalogTrack | None = None
+        try:
+            result = self._resolve_song_meta_uncached(ctx, link, adam_id)
+            return result
+        finally:
+            with lock:
+                cache[key] = result
+                inflight.pop(key, None)
+            event.set()
+
+    def _resolve_song_meta_uncached(self, ctx: dict, link: StoreLink, adam_id: str) -> CatalogTrack | None:
         session = ctx['session']
         storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
         clock = getattr(self, 'clock', None)
@@ -1052,6 +1137,9 @@ class Runtime:
         return media_meta, {
             'metadata_applied': bool(media_meta is not None and embed_metadata and track is not None),
             'artwork_embedded': bool(artwork_bytes),
+            'artwork_bytes': artwork_bytes,
+            'artwork_mime': artwork_mime,
+            'artwork_url': (track.artwork_url if track is not None else ''),
             'lyrics_status': lyrics_status,
             'lyrics_ttml': lyrics_ttml,
             'lyrics_format': lyrics_format,
@@ -1409,6 +1497,7 @@ class Runtime:
                     )
                 alac_info = _finalize_alac_output(path, quality, ctx)
                 sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
+                _write_cover_sidecar(path, meta_info, ctx)
                 out_bytes = path.stat().st_size
                 dispatch_vmeta = extract_dispatch_verification_meta(doc)
                 declared_dur = (merged_track.duration_ms if merged_track else None) or dispatch_vmeta.get('duration_ms')
@@ -1531,6 +1620,7 @@ class Runtime:
                 )
             alac_info = _finalize_alac_output(path, quality, ctx)
             sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
+            _write_cover_sidecar(path, meta_info, ctx)
             out_bytes = path.stat().st_size
             declared_dur = resolved_track.duration_ms if resolved_track else None
             declared_sr = resolved_track.sample_rate if resolved_track else None
@@ -1597,7 +1687,12 @@ class Runtime:
             lease: bool = False,
             video_quality: str = 'best',
             duration: float | None = None,
-            track_limit: int = DEFAULT_RADIO_TRACK_LIMIT) -> dict:
+            track_limit: int = DEFAULT_RADIO_TRACK_LIMIT,
+            quality_priority: tuple[str, ...] | None = None,
+            save_playlist: bool = False,
+            muxer: str = 'none',
+            progressive: bool = False,
+            resume: bool = False) -> dict:
         """Resolve, download, decrypt, and tag a single track, collection, or radio station URL."""
         link = parse_link(url)
         if link.kind == 'station':
@@ -1649,17 +1744,16 @@ class Runtime:
         ctx['save_sidecars'] = bool(save_sidecars)
         ctx['alac_repair'] = bool(alac_repair)
         ctx['ffmpeg_verify'] = bool(ffmpeg_verify)
+        ctx['quality_priority'] = validate_quality_priority(quality_priority)
+        ctx['save_playlist'] = bool(save_playlist)
+        ctx['muxer'] = str(muxer or 'none').strip().lower()
+        ctx['progressive'] = bool(progressive)
+        ctx['resume'] = bool(resume)
         self._run_subscription_precheck(ctx)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
         link = parse_link(url)
-        if link.kind == 'artist':
-            raise LinkError(
-                'artist links are not directly downloadable; provide an album, playlist, or song link',
-                kind=link.kind,
-                id=link.resource_id,
-            )
 
         if _is_collection_link(link):
             if tracks is not None:
@@ -1710,9 +1804,10 @@ class Runtime:
                         track_id=track.adam_id,
                     )
                     try:
-                        result = self._execute_single_track(
+                        result = self._execute_track_with_fallback(
                             ctx, link=track_link, adam_id=track.adam_id,
-                            quality=quality, target=target,
+                            quality=quality, quality_priority=ctx.get('quality_priority', ()),
+                            target=target,
                             overwrite=overwrite, track_meta=track,
                             embed_metadata=embed_metadata, embed_artwork=embed_artwork,
                             artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
@@ -1751,6 +1846,7 @@ class Runtime:
                         })
             finally:
                 lease_summary = self._stop_lease(ctx)
+            playlist_path = _write_batch_playlist(out_dir, succeeded, ctx)
             _log.info(
                 'batch done: {}/{} succeeded, {} failed (dir={})',
                 len(succeeded),
@@ -1778,6 +1874,7 @@ class Runtime:
                 'relogged_in': bool(ctx.get('relogged_in', False)),
                 'precheck': ctx.get('precheck'),
                 'lease': lease_summary,
+                'playlist': playlist_path,
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
@@ -1805,8 +1902,9 @@ class Runtime:
         lease_summary = None
         try:
             self._start_lease(ctx)
-            result = self._execute_single_track(
+            result = self._execute_track_with_fallback(
                 ctx, link=link, adam_id=adam_id, quality=quality,
+                quality_priority=ctx.get('quality_priority', ()),
                 target=target, overwrite=overwrite,
                 track_meta=single_meta,
                 embed_metadata=embed_metadata, embed_artwork=embed_artwork,
@@ -2375,7 +2473,12 @@ class Runtime:
                   lease: bool = False,
                   video_quality: str = 'best',
                   duration: float | None = None,
-                  track_limit: int = DEFAULT_RADIO_TRACK_LIMIT) -> dict:
+                  track_limit: int = DEFAULT_RADIO_TRACK_LIMIT,
+                  quality_priority: tuple[str, ...] | None = None,
+                  save_playlist: bool = False,
+                  muxer: str = 'none',
+                  progressive: bool = False,
+                  resume: bool = False) -> dict:
         """Process multiple media URLs sequentially under shared session/lease state and return a summary."""
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
@@ -2404,6 +2507,11 @@ class Runtime:
         ctx['save_sidecars'] = bool(save_sidecars)
         ctx['alac_repair'] = bool(alac_repair)
         ctx['ffmpeg_verify'] = bool(ffmpeg_verify)
+        ctx['quality_priority'] = validate_quality_priority(quality_priority)
+        ctx['save_playlist'] = bool(save_playlist)
+        ctx['muxer'] = str(muxer or 'none').strip().lower()
+        ctx['progressive'] = bool(progressive)
+        ctx['resume'] = bool(resume)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
@@ -2437,17 +2545,6 @@ class Runtime:
             _, cert_info = self._ensure_run_certificate(ctx)
 
         for link in parsed_links:
-            if link.kind == 'artist':
-                err_msg = 'artist links are not directly downloadable; provide an album, playlist, or song link'
-                _log.error('batch input unsupported ({}): {}', link.resource_id, err_msg)
-                failed.append({
-                    'url': link.url,
-                    'adam_id': link.resource_id,
-                    'title': '',
-                    'error_type': 'LinkError',
-                    'error': err_msg,
-                })
-                continue
             if link.kind == 'station':
                 station_links.append(link)
                 continue
@@ -2492,6 +2589,13 @@ class Runtime:
                 single_meta = self._resolve_song_meta(ctx, link, adam_id)
                 queue.append((link, adam_id, single_meta, link.kind))
 
+        prefetch_pairs = [
+            (track_link, adam_id)
+            for (track_link, adam_id, track_meta, kind) in queue
+            if track_meta is None
+        ]
+        if prefetch_pairs:
+            self.prefetch_song_metadata(ctx, prefetch_pairs)
         used_names: set[str] = set()
         lease_summary = None
         try:
@@ -2511,9 +2615,10 @@ class Runtime:
                     target,
                 )
                 try:
-                    result = self._execute_single_track(
+                    result = self._execute_track_with_fallback(
                         ctx, link=track_link, adam_id=adam_id,
-                        quality=quality, target=target,
+                        quality=quality, quality_priority=ctx.get('quality_priority', ()),
+                        target=target,
                         overwrite=overwrite, track_meta=track_meta,
                         embed_metadata=embed_metadata, embed_artwork=embed_artwork,
                         artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
@@ -2631,6 +2736,7 @@ class Runtime:
             ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
         total_items = len(succeeded) + len(failed)
 
+        playlist_path = _write_batch_playlist(out_dir, succeeded, ctx)
         _log.info(
             'batch done: {}/{} succeeded, {} failed (dir={})',
             len(succeeded),
@@ -2655,6 +2761,7 @@ class Runtime:
             'relogged_in': bool(ctx.get('relogged_in', False)),
             'precheck': ctx.get('precheck'),
             'lease': lease_summary,
+            'playlist': playlist_path,
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
@@ -2662,7 +2769,7 @@ class Runtime:
 
 
 def _is_collection_link(link: StoreLink) -> bool:
-    return (link.kind == 'album' and link.track_id is None) or link.kind == 'playlist'
+    return (link.kind == 'album' and link.track_id is None) or link.kind in ('playlist', 'artist', 'isrc')
 
 
 def _enrich_track_metadata(
@@ -2779,6 +2886,82 @@ def _write_lyrics_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
         return None
     _log.info('lyrics sidecar: {}', sidecar)
     return str(sidecar)
+
+
+def _cover_sidecar_extension(mime: str) -> str:
+    """Map a cover image MIME type to a file extension."""
+    return {'image/png': '.png', 'image/webp': '.webp'}.get((mime or '').lower(), '.jpg')
+
+
+def _write_cover_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
+    """Write a ``cover.<ext>`` sidecar next to ``path`` from cached cover bytes."""
+    if not bool(ctx.get('save_sidecars', False)):
+        return None
+    data = meta_info.get('artwork_bytes')
+    if not data:
+        return None
+    sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
+    try:
+        sidecar.write_bytes(data)
+    except OSError as exc:
+        _log.warning('cover sidecar write failed ({}): {}', sidecar, exc)
+        return None
+    _log.info('cover sidecar: {}', sidecar)
+    return str(sidecar)
+
+
+def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict) -> str | None:
+    """Write a ``playlist.m3u8`` listing downloaded tracks when ``save_playlist`` is set."""
+    if not bool(ctx.get('save_playlist', False)):
+        return None
+    entries: list[tuple[str, str]] = []
+    for item in succeeded:
+        output = item.get('output') if isinstance(item, dict) else None
+        if not output:
+            continue
+        output_path = Path(str(output))
+        try:
+            rel_path = output_path.resolve().relative_to(Path(out_dir).resolve())
+        except ValueError:
+            rel_path = Path(output_path.name)
+        title = str(item.get('title') or Path(str(output)).stem)
+        entries.append((title, str(rel_path).replace(os.sep, '/')))
+    if not entries:
+        return None
+    playlist = Path(out_dir) / 'playlist.m3u8'
+    lines = ['#EXTM3U']
+    for title, rel in entries:
+        lines.append(f'#EXTINF:-1,{title}')
+        lines.append(rel)
+    try:
+        playlist.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    except OSError as exc:
+        _log.warning('playlist export failed ({}): {}', playlist, exc)
+        return None
+    _log.info('playlist export: {} ({} track(s))', playlist, len(entries))
+    return str(playlist)
+
+
+def _quality_candidates(quality: str, quality_priority=None) -> list[str]:
+    """Return the ordered, de-duplicated quality fallback chain."""
+    candidates: list[str] = []
+    for candidate in (quality, *(tuple(quality_priority or ()))):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates or [quality]
+
+
+def lossless_mismatch_warning(requested_quality: str, actual_codec: str | None) -> str | None:
+    """Return a warning when a lossless request resolved to a lossy codec (anti fake-lossless)."""
+    if requested_quality not in ('alac', 'hi-res'):
+        return None
+    codec = (actual_codec or '').lower()
+    if not codec or 'alac' in codec:
+        return None
+    lossy = ('aac', 'mp4a', 'ac-3', 'ec-3', 'atmos', 'opus', 'mp3')
+    if any(tag in codec for tag in lossy):
+        return f'requested {requested_quality} but resolved codec {actual_codec!r} is lossy'
+    return None
 
 
 def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack | None) -> CatalogTrack | None:

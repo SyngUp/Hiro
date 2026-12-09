@@ -12,12 +12,13 @@ The project is named after [Hiro Shinosawa (篠澤広)](https://bangumi.tv/chara
 
 ## Features
 
-- **Multiple media types**: songs, albums, playlists, and music videos; multiple links per invocation and batch lists via a manifest file.
+- **Multiple media types**: songs, albums, playlists, artist pages, and music videos; multiple links per invocation, batch lists via a manifest file, and `isrc:<CODE>` lookups.
 - **Selectable audio quality**: ALAC lossless (default), Hi-Res lossless, Dolby Atmos, AC3, and AAC.
 - **Music videos**: multiple resolution options, preserving audio, video, and subtitle tracks.
 - **Live radio recording**: record a station by ID or link for a specified duration to a local audio file.
-- **Complete metadata and lyrics**: standard tags (title, artist, album, track number, and more), embedded cover artwork, and synchronized lyrics where available.
+- **Complete metadata and lyrics**: standard tags (title, artist, album, track number, and more), embedded cover artwork, synchronized lyrics, and optional cover/lyrics sidecar files (`--save-sidecars`).
 - **Streaming-friendly output**: M4A files are faststart-optimized by default and play in mainstream local media players.
+- **Batch ergonomics**: configurable codec fallback chains (`--quality-priority`), catalog metadata pre-warming with in-flight de-duplication, and `.m3u8` playlist export (`--save-playlist`).
 
 ## Installation
 

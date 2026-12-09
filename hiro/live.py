@@ -34,6 +34,10 @@ AMP_API_HOST = 'https://amp-api.music.apple.com'
 AMP_CATALOG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/%(collection)s/%(resource_id)s'
 AMP_SONG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs/%(adam_id)s'
 AMP_LYRICS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs/%(adam_id)s/lyrics'
+AMP_ARTIST_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s'
+AMP_ARTIST_ALBUMS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/albums'
+AMP_ARTIST_SONGS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/songs'
+AMP_ISRC_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs'
 DEFAULT_ARTWORK_SIZE = 600
 _LOOKUP_ARTWORK_DIM_RE = re.compile(r'/\d+x\d+([a-zA-Z0-9._-]+)$')
 ITUNES_LOOKUP_URL = 'https://itunes.apple.com/lookup?id=%(resource_id)s&entity=song&country=%(storefront)s'
@@ -871,6 +875,45 @@ def storefront_country_code(storefront: str | None, fallback: str = 'us') -> str
     return fallback
 
 
+_STOREFRONT_PRIMARY_LANGUAGE: dict[str, str] = {
+    'us': 'en-US', 'gb': 'en-GB', 'au': 'en-AU', 'ca': 'en-CA', 'nz': 'en-NZ', 'ie': 'en-IE',
+    'fr': 'fr-FR', 'de': 'de-DE', 'at': 'de-AT', 'ch': 'de-CH', 'it': 'it-IT', 'es': 'es-ES',
+    'pt': 'pt-PT', 'br': 'pt-BR', 'nl': 'nl-NL', 'be': 'nl-BE', 'lu': 'fr-LU', 'fi': 'fi-FI',
+    'se': 'sv-SE', 'no': 'nb-NO', 'dk': 'da-DK', 'gr': 'el-GR', 'jp': 'ja-JP', 'hk': 'zh-HK',
+    'tw': 'zh-TW', 'cn': 'zh-CN', 'kr': 'ko-KR', 'sg': 'en-SG', 'in': 'en-IN', 'mx': 'es-MX',
+}
+
+
+def storefront_language(storefront: str | None, fallback: str = 'en-US') -> str:
+    """Return the primary catalog language for a storefront from an offline table."""
+    code = storefront_country_code(storefront, fallback='')
+    if not code:
+        return fallback
+    return _STOREFRONT_PRIMARY_LANGUAGE.get(code, fallback)
+
+
+def resolve_storefront_language(
+    storefront: str | None, fallback: str = 'en-US',
+) -> tuple[str, str | None]:
+    """Return ``(language, warning)`` for a storefront, flagging offline downgrades.
+
+    The warning is ``None`` when the storefront maps to a known language; otherwise
+    it explains the fallback so callers can surface a downgrade notice before any
+    catalog request. This keeps storefront/language validation fully offline.
+    """
+    code = storefront_country_code(storefront, fallback='')
+    if not code:
+        return fallback, (
+            f'unknown storefront {storefront!r}; falling back to language {fallback}'
+        )
+    language = _STOREFRONT_PRIMARY_LANGUAGE.get(code)
+    if language is None:
+        return fallback, (
+            f'storefront {code!r} has no offline language mapping; falling back to {fallback}'
+        )
+    return language, None
+
+
 def _as_dict(value: object) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -1024,6 +1067,177 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
     )
 
 
+def fetch_amp_artist_info(http, resource_id: str, storefront: str, developer_token: str) -> tuple[str, str]:
+    """Return ``(artist_name, artist_id)`` for an artist catalog id."""
+    sf = storefront_country_code(storefront)
+    url = AMP_ARTIST_URL % {'storefront': sf, 'resource_id': resource_id}
+    headers = {
+        'Authorization': 'Bearer ' + developer_token,
+        'Origin': AMP_WEB,
+        'Accept': 'application/json',
+    }
+    response = http(url, b'', headers, 'GET')
+    if response.status != 200:
+        raise PlaylistError('amp artist HTTP %d' % response.status, kind='artist', id=resource_id)
+    try:
+        doc = _json(response.body)
+    except Exception as exc:
+        raise PlaylistError('amp artist returned invalid JSON', kind='artist', id=resource_id) from exc
+    data = doc.get('data') if isinstance(doc, dict) else None
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+        raise PlaylistError('amp artist returned no artist data', kind='artist', id=resource_id)
+    attrs = _as_dict(data[0].get('attributes'))
+    name = str(attrs.get('name') or '')
+    artist_id = str(data[0].get('id') or resource_id)
+    return name, artist_id
+
+
+def _iter_amp_paged(http, url: str, headers: dict, *, kind: str, resource_id: str, max_pages: int):
+    """Yield every item across a paginated AMP catalog relationship collection."""
+    next_url: str | None = url
+    pages = 0
+    while isinstance(next_url, str) and next_url and pages < max_pages:
+        response = http(next_url, b'', headers, 'GET')
+        if response.status != 200:
+            raise PlaylistError(
+                'amp %s page HTTP %d' % (kind, response.status),
+                kind=kind, id=resource_id,
+            )
+        try:
+            doc = _json(response.body)
+        except Exception as exc:
+            raise PlaylistError('amp %s page returned invalid JSON' % kind, kind=kind, id=resource_id) from exc
+        for item in _as_list(doc.get('data') if isinstance(doc, dict) else None):
+            yield item
+        raw_next = doc.get('next') if isinstance(doc, dict) else None
+        next_url = urljoin(AMP_API_HOST + '/', raw_next) if isinstance(raw_next, str) and raw_next else None
+        pages += 1
+
+
+def fetch_amp_artist_albums(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 20) -> list[tuple[str, str, str]]:
+    """Return ``[(album_id, album_name, release_date)]`` for an artist, oldest first."""
+    sf = storefront_country_code(storefront)
+    url = AMP_ARTIST_ALBUMS_URL % {'storefront': sf, 'resource_id': resource_id}
+    headers = {
+        'Authorization': 'Bearer ' + developer_token,
+        'Origin': AMP_WEB,
+        'Accept': 'application/json',
+    }
+    albums: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages):
+        if not isinstance(item, dict):
+            continue
+        attrs = _as_dict(item.get('attributes'))
+        album_id = str(item.get('id') or _as_dict(attrs.get('playParams')).get('catalogId') or '')
+        if not album_id.isdigit() or album_id in seen:
+            continue
+        seen.add(album_id)
+        albums.append((album_id, str(attrs.get('name') or ''), str(attrs.get('releaseDate') or '')))
+    albums.sort(key=lambda row: row[2] or '9999')
+    return albums
+
+
+def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 20) -> list[CatalogTrack]:
+    """Return ``CatalogTrack`` entries for an artist participating-songs catalog."""
+    sf = storefront_country_code(storefront)
+    url = AMP_ARTIST_SONGS_URL % {'storefront': sf, 'resource_id': resource_id}
+    headers = {
+        'Authorization': 'Bearer ' + developer_token,
+        'Origin': AMP_WEB,
+        'Accept': 'application/json',
+    }
+    tracks: list[CatalogTrack] = []
+    seen: set[str] = set()
+    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages):
+        parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
+        if parsed is not None and parsed.adam_id not in seen:
+            seen.add(parsed.adam_id)
+            tracks.append(parsed)
+    return tracks
+
+
+def fetch_amp_artist_collection(
+    http, resource_id: str, storefront: str, developer_token: str, *,
+    include_songs: bool = False, max_albums: int = 100, max_pages: int = 20,
+) -> CatalogCollection:
+    """Resolve an artist page into an ordered collection of its albums or songs.
+
+    By default every album on the artist page is expanded through the existing album
+    catalog resolver and the tracks are concatenated in album release order. With
+    ``include_songs`` the artist's participating-songs relationship is used instead.
+    Duplicate ``adam_id`` values (e.g. a track on multiple releases) are collapsed.
+    """
+    sf = storefront_country_code(storefront)
+    artist_name, _artist_id = fetch_amp_artist_info(http, resource_id, storefront, developer_token)
+    tracks: list[CatalogTrack] = []
+    seen: set[str] = set()
+    skipped_albums = 0
+    if include_songs:
+        collected = fetch_amp_artist_songs(http, resource_id, storefront, developer_token, max_pages=max_pages)
+        source = 'amp-artist-songs'
+    else:
+        collected = []
+        albums = fetch_amp_artist_albums(http, resource_id, storefront, developer_token, max_pages=max_pages)
+        for album_id, _album_name, _release in albums[:max_albums]:
+            try:
+                album = fetch_amp_catalog_tracks(http, 'album', album_id, storefront, developer_token)
+            except Exception:  # noqa: BLE001 - skip unavailable album, keep the rest
+                skipped_albums += 1
+                continue
+            collected.extend(album.tracks)
+        source = 'amp-artist'
+    for track in collected:
+        if track.adam_id in seen:
+            continue
+        seen.add(track.adam_id)
+        tracks.append(track)
+    if not tracks:
+        raise PlaylistError(
+            'artist catalog contains no playable tracks'
+            + (f' ({skipped_albums} album(s) skipped)' if skipped_albums else ''),
+            kind='artist', id=resource_id,
+        )
+    return CatalogCollection(
+        kind='artist',
+        resource_id=str(resource_id),
+        storefront=sf,
+        title=artist_name or f'artist {resource_id}',
+        tracks=tuple(tracks),
+        source=source,
+    )
+
+
+def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 5) -> CatalogCollection:
+    """Resolve an ``isrc:<CODE>`` input via the AMP catalog ISRC filter."""
+    sf = storefront_country_code(storefront)
+    code = str(resource_id).strip().upper()
+    if code.lower().startswith('isrc:'):
+        code = code[5:]
+    url = (AMP_ISRC_URL % {'storefront': sf}) + '?filter[isrc]=' + code + '&limit=50'
+    headers = {
+        'Authorization': 'Bearer ' + developer_token,
+        'Origin': AMP_WEB,
+        'Accept': 'application/json',
+    }
+    tracks: list[CatalogTrack] = []
+    seen: set[str] = set()
+    for item in _iter_amp_paged(http, url, headers, kind='isrc', resource_id=code, max_pages=max_pages):
+        parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
+        if parsed is not None and parsed.adam_id not in seen:
+            seen.add(parsed.adam_id)
+            tracks.append(parsed)
+    if not tracks:
+        raise PlaylistError('no catalog result for ISRC %s' % code, kind='isrc', id=code)
+    return CatalogCollection(
+        kind='isrc',
+        resource_id=code,
+        storefront=sf,
+        title=f'ISRC {code}',
+        tracks=tuple(tracks),
+        source='amp-isrc',
+    )
+
 def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> CatalogCollection:
     """Fallback public album track lookup via the unauthenticated lookup API."""
     sf = storefront_country_code(storefront)
@@ -1110,16 +1324,35 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
 def resolve_catalog_tracks(http, kind: str, resource_id: str, storefront: str = 'us', *,
                            developer_token: str | None = None,
                            get_developer_token=None) -> tuple[CatalogCollection, str | None]:
-    """Resolve album/playlist tracks via AMP catalog API with lookup fallback for albums."""
+    """Resolve album/playlist/artist/ISRC tracks via the AMP catalog API (album lookup fallback)."""
     token = developer_token
-    amp_error = None
-    try:
+
+    def _ensure_token() -> str | None:
+        nonlocal token
         if not token:
             if get_developer_token is not None:
                 token = get_developer_token()
             else:
                 token = scrape_developer_token()
-        collection = fetch_amp_catalog_tracks(http, kind, resource_id, storefront, token)
+        return token
+
+    if kind == 'artist':
+        active = _ensure_token()
+        if not active:
+            raise PlaylistError('artist catalog requires a developer token', kind=kind, id=resource_id)
+        return fetch_amp_artist_collection(http, resource_id, storefront, active), token
+    if kind == 'isrc':
+        active = _ensure_token()
+        if not active:
+            raise PlaylistError('ISRC lookup requires a developer token', kind=kind, id=resource_id)
+        return search_isrc(http, resource_id, storefront, active), token
+
+    amp_error = None
+    try:
+        active = _ensure_token()
+        if not active:
+            raise PlaylistError('album catalog requires a developer token', kind=kind, id=resource_id)
+        collection = fetch_amp_catalog_tracks(http, kind, resource_id, storefront, active)
         return collection, token
     except Exception as exc:
         amp_error = exc

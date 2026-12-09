@@ -160,6 +160,21 @@ class BatchMockWorld:
                 }],
             }
             return FakeResponse(200, json.dumps(payload).encode('utf-8'))
+        if '/v1/catalog/' in url and '/artists/5555/albums' in url:
+            payload = {
+                'data': [
+                    {'id': '9000', 'type': 'albums',
+                     'attributes': {'name': 'Demo Album', 'releaseDate': '2020-01-01'}},
+                ],
+            }
+            return FakeResponse(200, json.dumps(payload).encode('utf-8'))
+        if '/v1/catalog/' in url and '/artists/5555' in url:
+            payload = {
+                'data': [
+                    {'id': '5555', 'type': 'artists', 'attributes': {'name': 'Demo Artist'}},
+                ],
+            }
+            return FakeResponse(200, json.dumps(payload).encode('utf-8'))
         if '/v1/catalog/' in url and '/playlists/pl.demo1' in url:
             if self.amp_fail:
                 return FakeResponse(500, b'err')
@@ -430,12 +445,21 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(summary['succeeded_count'], 3)
             self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['2001', '2002', '2003'])
 
-    def test_run_artist_raises_clear_link_error(self) -> None:
+    @with_fixed_spc(SPCK, SEED)
+    def test_run_artist_resolves_albums_and_downloads_tracks(self) -> None:
         world = BatchMockWorld()
         with tempfile.TemporaryDirectory() as tmp:
-            rt = self._make_runtime(Path(tmp), world)
-            with self.assertRaises(LinkError):
-                rt.run('https://music.apple.com/jp/artist/demo/5555')
+            root = Path(tmp)
+            rt = self._make_runtime(root, world)
+            out_dir = root / 'artist_out'
+            summary = rt.run(
+                'https://music.apple.com/jp/artist/demo/5555',
+                'alac', str(out_dir),
+            )
+            self.assertEqual(summary['mode'], 'batch')
+            self.assertEqual(summary['collection']['kind'], 'artist')
+            self.assertEqual(summary['succeeded_count'], 3)
+            self.assertEqual([x['adam_id'] for x in summary['succeeded']], ['1001', '1002', '1003'])
 
     @with_fixed_spc(SPCK, SEED)
     def test_batch_failure_does_not_abort_remaining_tracks_and_respects_overwrite(self) -> None:

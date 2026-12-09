@@ -12,7 +12,7 @@ from typing import Any, Sequence
 from .errors import ConfigError
 from .media_pipeline import validate_concurrency
 from .radio import validate_radio_duration, validate_radio_track_limit
-from .urls import parse_track_selection, validate_name_template, validate_quality, validate_video_quality
+from .urls import parse_track_selection, validate_name_template, validate_quality, validate_quality_priority, validate_video_quality
 
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
@@ -58,6 +58,9 @@ _BOOL_KEYS = frozenset({
     "no_sap",
     "ffmpeg_verify",
     "save_sidecars",
+    "save_playlist",
+    "progressive",
+    "resume",
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
@@ -220,6 +223,23 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
         if key == "quality":
             raw_quality = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["quality"] = validate_quality(raw_quality)
+            continue
+
+        if key == "quality_priority":
+            raw_qp = _require_str(value, key=raw_key, path=path, allow_empty=True)
+            parsed["quality_priority"] = validate_quality_priority(raw_qp)
+            continue
+
+        if key == "muxer":
+            raw_mux = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
+            if raw_mux not in ("auto", "none"):
+                raise ConfigError(
+                    "config key 'muxer' must be 'auto' or 'none'",
+                    key=raw_key,
+                    value=value,
+                    path=str(path),
+                )
+            parsed["muxer"] = raw_mux
             continue
 
         if key == "video_quality":

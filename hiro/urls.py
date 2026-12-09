@@ -28,6 +28,7 @@ _WINDOWS_RESERVED_NAMES = frozenset({
 })
 
 PATH_RE = re.compile(r'^/([a-zA-Z-]{2,10})?/?([a-z-]+)/(?:[^/]+/)?([A-Za-z0-9._-]+)/?$')
+_ISRC_RE = re.compile(r'^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$')
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,12 @@ def parse_link(url: str) -> StoreLink:
     """Parse a store media URL into a ``StoreLink``, raising ``LinkError`` if invalid."""
     if not url or not isinstance(url, str):
         raise LinkError('empty link')
+    raw_input = url.strip()
+    if raw_input.lower().startswith('isrc:'):
+        code = raw_input[5:].strip().upper()
+        if not _ISRC_RE.fullmatch(code):
+            raise LinkError('invalid ISRC code', isrc=code)
+        return StoreLink(kind='isrc', resource_id=code, storefront=None, url=raw_input)
     parsed = urlparse(url.strip())
     if parsed.scheme not in ('http', 'https'):
         raise LinkError('link must be http(s)', scheme=parsed.scheme)
@@ -193,6 +200,28 @@ def validate_video_quality(quality: str) -> str:
             valid=list(SUPPORTED_VIDEO_QUALITIES),
         )
     return VIDEO_QUALITY_ALIASES[normalized]
+
+
+def validate_quality_priority(spec) -> tuple[str, ...]:
+    """Parse a comma/space separated codec fallback chain into a validated tuple.
+
+    Each entry is validated like ``--quality`` (tier alias or audio-* group id);
+    duplicate entries are collapsed while preserving the declared order.
+    """
+    if spec is None:
+        return ()
+    if isinstance(spec, (list, tuple)):
+        raw_parts = [str(part) for part in spec]
+    else:
+        raw_parts = re.split(r'[,\s]+', str(spec).strip())
+    result: list[str] = []
+    for raw_part in raw_parts:
+        if not raw_part.strip():
+            continue
+        quality = validate_quality(raw_part)
+        if quality not in result:
+            result.append(quality)
+    return tuple(result)
 
 
 def validate_name_template(template: str) -> str:
