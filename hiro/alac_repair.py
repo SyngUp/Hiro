@@ -528,9 +528,9 @@ def _decode_scalar(br: _BitReader, k: int, bps: int) -> int:
     return q * ((1 << k) - 1) + b
 
 
-def _decode_rice_block(br: _BitReader, num_samples: int, bps: int, rice_mod: int, kb: int) -> list[int]:
+def _decode_rice_block(br: _BitReader, num_samples: int, bps: int, rice_mod: int, kb: int, history_init: int = 128) -> list[int]:
     out = [0] * num_samples
-    history = 128
+    history = history_init
     sign_mod = 0
     i = 0
     while i < num_samples:
@@ -627,8 +627,13 @@ def _decode_payload(br: _BitReader, cfg: ALACConfig) -> tuple[list[int], list[in
         return [br.read_signed(bits) for _ in range(n)], []
 
     extra_bits = extra_bytes * 8
-    mix_bits = br.read(8) if channels == 2 else 0
-    mix_res = br.read(8) if channels == 2 else 0
+    # The two interlacing bytes (shift + left weight) are present for *every*
+    # ALAC element, not only stereo CPEs: a mono SCE also carries them (its
+    # left weight is simply unused).  They must be consumed unconditionally so
+    # the per-channel predictor header stays byte-aligned; skipping them for
+    # mono desynchronises the bitstream and corrupts the whole frame.
+    mix_bits = br.read(8)
+    mix_res = br.read(8)
     bps = bits - extra_bits + (1 if channels == 2 else 0)
     preds: list[tuple[int, int, int, int, list[int]]] = []
     for _ in range(channels):
@@ -647,7 +652,7 @@ def _decode_payload(br: _BitReader, cfg: ALACConfig) -> tuple[list[int], list[in
     ch_data: list[list[int]] = []
     for ch_i in range(channels):
         _pt, qs, rm, od, cs = preds[ch_i]
-        err = _decode_rice_block(br, n, bps, (rm * cfg.pb) // 4, cfg.kb)
+        err = _decode_rice_block(br, n, bps, (rm * cfg.pb) // 4, cfg.kb, cfg.mb)
         ch_data.append(_lpc_unpredict(err, bps, od, qs, cs))
     if channels == 2:
         u_ch, v_ch = ch_data[0], ch_data[1]

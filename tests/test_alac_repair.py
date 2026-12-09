@@ -12,6 +12,7 @@ import unittest
 
 from hiro.alac_repair import (
     ALACConfig,
+    _decode_packet_bits,
     decode_alac_packet,
     escape_frame_ok,
     is_chunk_size_signature,
@@ -22,6 +23,15 @@ from hiro.alac_repair import (
     scan_alac_file,
 )
 from hiro.errors import MediaError
+
+# Hermetic fixture: a real ffmpeg-encoded 16-bit MONO (SCE) compressed partial
+# frame (has_size=1, 128 samples, END tag + padding).  The ALAC bitstream
+# carries the two interlacing bytes even for a mono element, so a decoder must
+# consume them; skipping them desynchronises the whole frame.
+FIXTURE_MONO_HEX = (
+    "000010000001000000130c0136016600a200b000f9ff09ff1866f4e7fc9167fc9ba5913434b3a7fc09ff56184cd30eca9c2a987ba68e3a7a0c5d35b37b036dadeadf6c5459661abf8ab397119696b6d2ed17985b5ed331a636b0d213291ea950115bd41edf12e8cb26c9db4a72238a916920092adec4f8d5e92ca10f75e962af75ae698e301c5bc7ba22dd9378c31fc812eb6b09c8aa615b6b2df83961d216c23e276ba2680620117536e43abad729c0dcda507e068f928f26d8ad65eba9f78c99580d3b9ece9cbe9c43ac07fdc2b012ed507ccf5704b1cb34f3eba7e5f704bd8b91a5c6d9533c9571ec8f49f0717628ea0710d9f0"
+)
+FIXTURE_MONO_PCM = [3123,2535,-2118,2129,2429,2352,2247,2437,-193,5513,4519,2065,4973,6447,5441,1209,5932,2414,2322,3492,6223,2199,7730,8574,4476,5862,9222,4855,8361,6673,4174,5950,4106,5723,9508,8506,6270,6238,10385,7704,6479,5965,9899,10370,9425,11415,11908,8918,7053,11487,11499,10308,10085,6453,12517,6878,8454,7406,12436,11894,8441,9861,13064,8788,10636,9427,6826,12778,7752,10075,7199,9739,11196,10642,12530,7353,7574,7627,6496,12069,5934,7018,5326,9306,10060,7093,5846,6499,8172,9003,6774,7653,4466,3769,6640,7384,3585,9008,5590,6950,2859,7598,2125,3712,4325,5280,3299,6833,4334,476,4886,5917,3169,-537,-728,2361,4804,-1069,3225,-1525,-588,-2256,-2333,1202,358,-1340,-2995,-851]
 
 
 def _box(box_type: str, payload: bytes) -> bytes:
@@ -295,6 +305,73 @@ class TestAlacContainerAndRepair(unittest.TestCase):
             self.assertEqual(dec_l, L)
             self.assertEqual(dec_r, R)
 
+
+    def test_mono_compressed_decoder_fixture(self) -> None:
+        """Hermetic regression: a mono SCE compressed frame decodes sample-exact.
+
+        The ALAC bitstream carries the two interlacing bytes (shift + left
+        weight) for a mono element as well, even though the left weight is
+        unused.  Skipping them for mono desynchronises the per-channel
+        predictor header and corrupts every sample of the frame.
+        """
+        cfg = ALACConfig(
+            frame_length=4096, compatible_version=0, bit_depth=16, pb=40, mb=10,
+            kb=14, channels=1, max_run=0, max_frame_bytes=8196,
+            avg_bit_rate=705600, sample_rate=44100,
+        )
+        pkt = bytes.fromhex(FIXTURE_MONO_HEX)
+        left, right = decode_alac_packet(pkt, cfg)
+        self.assertEqual(right, [])
+        self.assertEqual(left, FIXTURE_MONO_PCM)
+        # Only the 3-bit END tag + padding may remain after the last sample.
+        _l, _r, end_bit = _decode_packet_bits(pkt, cfg)
+        self.assertLessEqual(len(pkt) * 8 - end_bit, 10)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_pure_python_decoder_matches_ffmpeg_mono_all_bit_depths(self) -> None:
+        n = 6000
+        for bits, fmt, scale in ((16, "s16le", 12000), (24, "s24le", 3000000)):
+            mono = [int(round(scale * (0.6 * math.sin(2 * math.pi * i / 37.0) + 0.3 * math.cos(2 * math.pi * i / 13.0)))) for i in range(n)]
+            if bits == 16:
+                pcm = b"".join(struct.pack("<h", s) for s in mono)
+            else:
+                pcm = b"".join(struct.pack("<i", s)[0:3] for s in mono)
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td) / f"mono{bits}.m4a"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-f", fmt, "-ar", "44100",
+                     "-ac", "1", "-i", "pipe:0", "-c:a", "alac", str(out)],
+                    input=pcm, check=True, capture_output=True,
+                )
+                raw = out.read_bytes()
+                cfg, _kind, pkts = parse_alac_packets(raw)
+                self.assertEqual(cfg.channels, 1)
+                self.assertEqual(cfg.bit_depth, bits)
+                got: list[int] = []
+                for loc in pkts:
+                    dec_l, _dec_r = decode_alac_packet(raw[loc.offset:loc.offset + loc.size], cfg)
+                    got.extend(dec_l)
+                self.assertEqual(got[:n], mono)
+                self.assertEqual(len(scan_alac_bytes(raw).damaged_frames), 0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+    def test_clean_compressed_frames_end_bit_alignment(self) -> None:
+        """Clean compressed frames must stop within the final END+padding bits."""
+        L, R = self._synth_stereo_sine(4096 * 2 + 200, 12000)
+        pcm = b"".join(struct.pack("<hh", l, r) for l, r in zip(L, R))
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "clean.m4a"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "s16le", "-ar", "44100",
+                 "-ac", "2", "-i", "pipe:0", "-c:a", "alac", str(out)],
+                input=pcm, check=True, capture_output=True,
+            )
+            raw = out.read_bytes()
+            cfg, _kind, pkts = parse_alac_packets(raw)
+            self.assertEqual(len(scan_alac_bytes(raw).damaged_frames), 0)
+            for loc in pkts:
+                _l, _r, end_bit = _decode_packet_bits(raw[loc.offset:loc.offset + loc.size], cfg)
+                self.assertLessEqual(loc.size * 8 - end_bit, 10)
 
 if __name__ == "__main__":
     unittest.main()
