@@ -28,10 +28,10 @@ class BundledAnchorTests(unittest.TestCase):
 
     def test_gsa_handshake_verifies_with_bundled_anchor(self):
         import socket
-        from hiro.net import _new_raw_ssl_context
+        from hiro.net import _new_raw_ssl_context, _set_raw_verify_mode
         ctx = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = True
-        ctx.verify_mode = ssl.CERT_REQUIRED
+        _set_raw_verify_mode(ctx, ssl.CERT_REQUIRED)
         load_extra_trust_anchors(ctx)
         try:
             with socket.create_connection(('gsa.apple.com', 443), timeout=10) as sock:
