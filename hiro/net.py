@@ -14,6 +14,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from .certs import load_extra_trust_anchors
 from .errors import NetError, ssl_error_hint
 from .log import get_logger, sanitize_url
 
@@ -168,12 +169,18 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
         _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
         context.check_hostname = True
         context.load_verify_locations(cafile=cafile)
+        load_extra_trust_anchors(context)
         return context, False
 
     if _try_inject_truststore():
         try:
             import truststore
-            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), True
+            context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            try:
+                load_extra_trust_anchors(context)
+            except Exception:  # noqa: BLE001 - truststore may reject extra anchors
+                pass
+            return context, True
         except Exception:  # noqa: BLE001 - fall back to stdlib SSL cleanly
             pass
 
@@ -181,6 +188,7 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
     _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
     context.check_hostname = True
     context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    load_extra_trust_anchors(context)
     return context, False
 
 

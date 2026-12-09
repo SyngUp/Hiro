@@ -71,6 +71,7 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/media_pipeline.py",
     "hiro/mp4stream.py",
     "hiro/mux.py",
+    "hiro/certs.py",
     "hiro/net.py",
     "hiro/radio.py",
     "hiro/runtime.py",
