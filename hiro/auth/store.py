@@ -452,6 +452,23 @@ def _format_store_rejection(result: dict, *, prefix: str = 'store authentication
         parts.append(f'errorCode {error_code}')
     parts.append(f"customer {result.get('customerMessage') or '-'}")
     parts.append(f"action {action.get('kind') or '-'}")
+    if status is not None and str(status) not in ('', '0'):
+        parts.append(f'status {status}')
+    # A 200 reply may carry a dialog-style soft rejection (terms, account
+    # unlock, risk verification) with no failureType at all. Surface its
+    # kind and human-readable text instead of reporting 'unknown'.
+    dialog = result.get('dialog')
+    if isinstance(dialog, dict):
+        kind = dialog.get('kind') or dialog.get('type')
+        if kind:
+            parts.append(f'dialog {kind}')
+        for key in ('message', 'explanation', 'title'):
+            text = dialog.get(key)
+            if isinstance(text, str) and text.strip():
+                parts.append(f'{key} {text.strip()[:200]!r}')
+                break
+    elif isinstance(dialog, str) and dialog.strip():
+        parts.append(f'dialog {dialog.strip()[:200]!r}')
     message = f"{prefix} ({', '.join(parts)})"
     hint = service_error_hint(error_code, failure, status)
     if hint:
