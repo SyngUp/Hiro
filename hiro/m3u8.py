@@ -37,6 +37,108 @@ def parse_alac_audio_group(audio_group: str) -> tuple[int, int] | None:
     return sample_rate, int(match.group(2))
 
 
+AUDIO_GROUP_PREFIX = 'audio-'
+
+_AUDIO_GROUP_EXAMPLES = (
+    'audio-alac-stereo-192000-24',
+    'audio-HE-stereo-64',
+    'audio-atmos-256',
+    'audio-stereo-256',
+)
+_AUDIO_KEYWORD_TOKENS = frozenset({
+    'alac', 'aac', 'he', 'he2', 'heaac', 'atmos', 'ac3', 'ec3', 'eac3',
+    'mp3', 'opus', 'flac', 'lpcm', 'pcm', 'dolby',
+    'mono', 'stereo', 'binaural', '2ch', '6ch', '8ch', '5.1', '7.1',
+})
+_AUDIO_DEPTH_TOKENS = frozenset({16.0, 20.0, 24.0, 32.0})
+_AUDIO_KHZ_RATES = frozenset({32.0, 44.0, 44.1, 48.0, 88.0, 96.0, 176.0, 192.0})
+
+
+def is_audio_group_quality(value: str) -> bool:
+    """Return True when value is an audio-* HLS GROUP-ID rather than a tier alias."""
+    return isinstance(value, str) and value.strip().lower().startswith(AUDIO_GROUP_PREFIX)
+
+
+def _as_audio_number(token: str) -> float | None:
+    try:
+        return float(token)
+    except (TypeError, ValueError):
+        return None
+
+
+def _has_later_depth_token(tokens: list[str], start: int) -> bool:
+    for token in tokens[start:]:
+        number = _as_audio_number(token)
+        if number is not None and number in _AUDIO_DEPTH_TOKENS:
+            return True
+    return False
+
+
+def validate_audio_group_name(group: str) -> str:
+    """Validate an HLS audio-* GROUP-ID, returning it unchanged.
+
+    Accepts the concrete EXT-X-MEDIA group shapes used by the store
+    (audio-alac-..., audio-HE[-stereo]-<kbps>, audio-atmos-<kbps>,
+    audio-stereo-<kbps> and similar) and enforces the numeric
+    sample-rate / bit-depth / bitrate ranges. A malformed or out-of-range
+    group raises ConfigError listing the accepted example forms.
+    """
+    if not isinstance(group, str) or not group.strip():
+        raise ConfigError('empty audio group name', group=group, examples=list(_AUDIO_GROUP_EXAMPLES))
+    name = group.strip()
+    low = name.lower()
+    if not low.startswith(AUDIO_GROUP_PREFIX):
+        raise ConfigError(
+            'audio group name must start with "audio-"',
+            group=name,
+            examples=list(_AUDIO_GROUP_EXAMPLES),
+        )
+    if low.startswith('audio-alac'):
+        if parse_alac_audio_group(name) is None:
+            raise ConfigError(
+                'invalid ALAC audio group (expected audio-alac-(stereo-)?<rate>-<16|20|24|32>)',
+                group=name,
+                examples=list(_AUDIO_GROUP_EXAMPLES),
+            )
+        return name
+    body = name[len(AUDIO_GROUP_PREFIX):]
+    tokens = body.split('-')
+    if not body or any(not token for token in tokens):
+        raise ConfigError('invalid audio group syntax', group=name, examples=list(_AUDIO_GROUP_EXAMPLES))
+    saw_numeric = False
+    saw_rate = False
+    for index, token in enumerate(tokens):
+        if token.lower() in _AUDIO_KEYWORD_TOKENS:
+            continue
+        number = _as_audio_number(token)
+        if number is None:
+            raise ConfigError(
+                f'unknown audio group token {token!r}',
+                group=name,
+                token=token,
+                examples=list(_AUDIO_GROUP_EXAMPLES),
+            )
+        saw_numeric = True
+        if saw_rate and number in _AUDIO_DEPTH_TOKENS:
+            continue
+        if number >= 1000:
+            if not 8000 <= number <= 384000:
+                raise ConfigError('audio group sample rate out of range (8 kHz-384 kHz)', group=name, value=number)
+            saw_rate = True
+            continue
+        if number in _AUDIO_KHZ_RATES and _has_later_depth_token(tokens, index + 1):
+            if not 8000 <= number * 1000 <= 384000:
+                raise ConfigError('audio group sample rate out of range (8 kHz-384 kHz)', group=name, value=number)
+            saw_rate = True
+            continue
+        if saw_rate:
+            raise ConfigError('audio group bit depth must be 16/20/24/32', group=name, value=number)
+        if not 8 <= number <= 1536:
+            raise ConfigError('audio group bitrate out of range (8-1536 kbps)', group=name, value=number)
+    if not saw_numeric:
+        raise ConfigError('audio group name must carry a rate/bitrate/depth token', group=name, examples=list(_AUDIO_GROUP_EXAMPLES))
+    return name
+
 
 def _attrs(line: str, tag: str) -> dict:
     body = line[len(tag) + 1:]
@@ -216,6 +318,8 @@ class MasterPlaylist:
 
     def by_quality(self, quality: str, *, alac_max: int = 192000) -> Variant | None:
         """Select the best matching ``Variant`` for ``quality`` within ceiling limits."""
+        if is_audio_group_quality(quality):
+            return self.select_audio_group(quality)
         if quality not in QUALITIES:
             raise PlaylistError('unknown quality', quality=quality)
         if quality == 'auto':
@@ -246,6 +350,27 @@ class MasterPlaylist:
             return None
         return max(candidates, key=lambda v: v.bandwidth)
 
+    def select_audio_group(self, group_id: str) -> Variant:
+        """Return the Variant whose AUDIO attribute exactly matches group_id.
+
+        Raises PlaylistError listing the group ids present in the master
+        playlist when no variant references the requested GROUP-ID (no silent
+        fallback to a different tier).
+        """
+        target = group_id.strip()
+        matches = [v for v in self.variants if v.audio == target]
+        if not matches:
+            available: list[str] = []
+            for variant in self.variants:
+                if variant.audio and variant.audio not in available:
+                    available.append(variant.audio)
+            for rendition in self.media:
+                if rendition.is_audio and rendition.group_id and rendition.group_id not in available:
+                    available.append(rendition.group_id)
+            raise PlaylistError('unknown audio group', group=target, available=available)
+        audio_only = [v for v in matches if not v.is_video]
+        pool = audio_only or matches
+        return max(pool, key=lambda v: (v.bandwidth, v.sample_rate))
     def audio_renditions(self, group_id: str | None = None) -> tuple[MediaRendition, ...]:
         """Return independent ``#EXT-X-MEDIA`` audio renditions, optionally filtered by ``group_id``."""
         items = [r for r in self.media if r.is_audio and r.uri]

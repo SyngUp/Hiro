@@ -9,7 +9,7 @@ from string import Formatter
 from urllib.parse import parse_qs, urlparse
 
 from .errors import ConfigError, LinkError
-from .m3u8 import QUALITIES
+from .m3u8 import QUALITIES, is_audio_group_quality, validate_audio_group_name
 
 STORE_HOST = 'music.apple.com'
 SUPPORTED_KINDS = ('album', 'song', 'playlist', 'artist', 'music-video', 'station')
@@ -151,19 +151,25 @@ def read_batch_file(path: str | Path) -> list[str]:
 
 
 def validate_quality(quality: str) -> str:
-    """Validate and normalize a --quality value against SUPPORTED_QUALITIES."""
+    """Validate and normalize a --quality value (tier alias or audio-* group id)."""
     if not isinstance(quality, str) or not quality.strip():
         raise ConfigError(
             f"invalid --quality {quality!r}; valid choices: {', '.join(SUPPORTED_QUALITIES)}",
             quality=quality,
             valid=list(SUPPORTED_QUALITIES),
+            examples=['audio-alac-stereo-192000-24', 'audio-HE-stereo-64', 'audio-stereo-256'],
         )
-    normalized = quality.strip().lower()
+    stripped = quality.strip()
+    if is_audio_group_quality(stripped):
+        return validate_audio_group_name(stripped)
+    normalized = stripped.lower()
     if normalized not in SUPPORTED_QUALITIES:
         raise ConfigError(
-            f"unsupported --quality {quality!r}; valid choices: {', '.join(SUPPORTED_QUALITIES)}",
+            f"unsupported --quality {quality!r}; valid choices: {', '.join(SUPPORTED_QUALITIES)}"
+            " or an HLS audio group id like 'audio-alac-stereo-192000-24'",
             quality=quality,
             valid=list(SUPPORTED_QUALITIES),
+            examples=['audio-alac-stereo-192000-24', 'audio-HE-stereo-64', 'audio-stereo-256'],
         )
     return normalized
 

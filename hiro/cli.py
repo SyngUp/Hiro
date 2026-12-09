@@ -75,6 +75,14 @@ DEFAULT_STATE = Path('state')
 _log = get_logger('cli')
 
 
+def _quality_arg(value: str) -> str:
+    """argparse type adapter for --quality: accept tier aliases and audio-* group ids."""
+    try:
+        return validate_quality(value)
+    except ConfigError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 
 def _format_login_summary(result: dict[str, Any]) -> str:
     storefront = str(result.get("storefront") or "")
@@ -1174,8 +1182,12 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("urls", nargs="*", metavar="URL", help="One or more media link URLs (song, album, playlist, or video).")
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
-    run.add_argument("--quality", choices=SUPPORTED_QUALITIES, default="alac", help="Preferred audio quality (default: alac).")
+    run.add_argument("--quality", type=_quality_arg, default="alac", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: alac." % ", ".join(SUPPORTED_QUALITIES))
     run.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for music-video/Classic assets (default: best).")
+    run.add_argument("--no-alac-repair", action="store_true", help="Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks.")
+    run.add_argument("--ffmpeg-verify", action="store_true", help="Decode the finished file once with ffmpeg (when installed) to prove it plays.")
+    run.add_argument("--lyrics-format", choices=("plain", "lrc", "karaoke", "ttml"), default="plain", help="Format used for the embedded lyrics tag and sidecar files (default: plain).")
+    run.add_argument("--save-sidecars", action="store_true", help="Write a lyrics sidecar (.txt/.lrc/.ttml) next to each downloaded track.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
     run.add_argument("--artwork-size", type=int, default=600, help="Square artwork dimension in pixels (default: 600).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
@@ -1265,7 +1277,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("station", help="Station ID (e.g. ra.978194965) or full station URL.")
     radio.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds (default: full episode for VOD, 30s for live streams).")
     radio.add_argument("--limit", type=int, default=DEFAULT_RADIO_TRACK_LIMIT, help=f"Number of tracks to fetch from a tracks-based station (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
-    radio.add_argument("--quality", choices=SUPPORTED_QUALITIES, default="auto", help="Preferred audio quality (default: auto).")
+    radio.add_argument("--quality", type=_quality_arg, default="auto", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: auto." % ", ".join(SUPPORTED_QUALITIES))
     radio.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for video radio episodes/streams (default: best).")
     radio.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help=f"Concurrent segment downloads ({MIN_CONCURRENCY}-{MAX_CONCURRENCY}, default: {DEFAULT_CONCURRENCY}).")
     radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")
