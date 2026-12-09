@@ -1283,9 +1283,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     )
     run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
     run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
-    run.add_argument("--muxer", choices=("none", "auto"), default="none", help="Audio/video muxer backend (default: none; 'auto' uses the pure-Python muxer when available; pending IMPL-E wiring).")
-    run.add_argument("--progressive", action="store_true", help="Request progressive MP4 finalization when the defrag module is available (pending IMPL-E wiring).")
-    run.add_argument("--resume", action="store_true", help="Enable box-boundary resume for large single-file streams when the streaming module is available (pending IMPL-F wiring).")
+    run.add_argument("--muxer", choices=("none", "auto"), default="none", help="Audio/video muxer backend for dual-track output: \"none\" uses the pure-Python muxer (default, no ffmpeg needed); \"auto\" prefers the pure-Python muxer and falls back to ffmpeg when it fails.")
+    run.add_argument("--progressive", action="store_true", help="After download, defragment fragmented MP4 output into a seekable progressive MP4 (moves samples out of moof/mdat, no ffmpeg needed).")
+    run.add_argument("--resume", action="store_true", help="Resume large single-file/Classic downloads from the last complete MP4 box in the existing .part file instead of restarting; falls back to a full re-download on any error.")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",

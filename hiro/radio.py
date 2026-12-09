@@ -1675,6 +1675,7 @@ def record_radio_dual_stream(
     key_server_query_parameters: dict[str, Any] | None = None,
     allowed_key_servers: tuple[str, ...] | None = None,
     ffmpeg_bin: str = "ffmpeg",
+    muxer: str = "python",
 ) -> dict[str, Any]:
     """Record/download separate radio video and audio HLS tracks and mux them into one MP4.
 
@@ -1761,6 +1762,7 @@ def record_radio_dual_stream(
                 muxed_tmp,
                 overwrite=True,
                 faststart=False,
+                muxer=muxer,
                 ffmpeg_bin=ffmpeg_bin,
             )
             finalize_m4a_file(muxed_tmp, metadata=metadata, faststart=faststart)
@@ -1772,6 +1774,7 @@ def record_radio_dual_stream(
                 target,
                 overwrite=overwrite,
                 faststart=faststart,
+                muxer=muxer,
                 ffmpeg_bin=ffmpeg_bin,
             )
 

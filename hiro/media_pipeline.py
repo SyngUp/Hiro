@@ -337,6 +337,7 @@ def write_plaintext_stream(
     keep_part_on_error: bool = False,
     metadata: TrackMetadata | None = None,
     faststart: bool = False,
+    progressive: bool = False,
 ) -> Path:
     """Stream-decrypt media segments to disk with optional key rotation and M4A finalization."""
     # Same output as write_plaintext, but one segment is held in memory at a time,
@@ -383,8 +384,8 @@ def write_plaintext_stream(
                     last_logged = count
             handle.flush()
             os.fsync(handle.fileno())
-        if faststart or (metadata is not None and not metadata.is_empty()):
-            finalize_m4a_file(part, metadata=metadata, faststart=faststart)
+        if faststart or progressive or (metadata is not None and not metadata.is_empty()):
+            finalize_m4a_file(part, metadata=metadata, faststart=faststart, progressive=progressive)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         if not keep_part_on_error:
@@ -565,6 +566,7 @@ def download_and_decrypt_segments(
     keep_part_on_error: bool = False,
     metadata: TrackMetadata | None = None,
     faststart: bool = False,
+    progressive: bool = False,
     concurrency: int = DEFAULT_CONCURRENCY,
     segment_retries: int = DEFAULT_SEGMENT_RETRIES,
     segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
@@ -631,6 +633,7 @@ def download_and_decrypt_segments(
         keep_part_on_error=keep_part_on_error,
         metadata=metadata,
         faststart=faststart,
+        progressive=progressive,
     )
 
 
@@ -700,6 +703,61 @@ def _download_classic_bytes(
     )
 
 
+def _download_classic_bytes_resumable(
+    *,
+    url: str,
+    headers: dict | None,
+    part: Path,
+    expected_size: int | None,
+    stream_client,
+) -> bytes:
+    """Stream a Classic asset into ``part`` resuming at the last complete box.
+
+    ``part`` (the target ``.part``) accumulates raw downloaded bytes. When a
+    previous attempt left a partial file, :func:`hiro.mp4stream.resume_offset`
+    yields a box-boundary restart point that never lands mid-box; any trailing
+    incomplete box is truncated before the resumed range is appended. Any
+    transport, size or box-completeness failure raises so the caller can fall
+    back to a fresh, non-resumed download.
+    """
+    from .mp4stream import resume_offset
+
+    start = 0
+    if part.exists():
+        try:
+            start = resume_offset(part)
+        except OSError:
+            start = 0
+        current = part.stat().st_size
+        if start < current:
+            with part.open('r+b') as handle:
+                handle.truncate(start)
+        elif start > current:
+            start = 0
+    mode = 'ab' if start > 0 else 'wb'
+    iterator = stream_client.stream_bytes(url, start=start, headers=headers)
+    try:
+        with part.open(mode) as handle:
+            for chunk in iterator:
+                if chunk:
+                    handle.write(chunk)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        close = getattr(iterator, 'close', None)
+        if callable(close):
+            close()
+    total = part.stat().st_size
+    if expected_size is not None and total != expected_size:
+        raise MediaError(
+            'resumed classic download size mismatch',
+            expected=expected_size,
+            actual=total,
+        )
+    if resume_offset(part) != total:
+        raise MediaError('resumed classic download left a truncated trailing box')
+    return part.read_bytes()
+
 def download_and_decrypt_classic(
     http,
     asset,
@@ -711,6 +769,9 @@ def download_and_decrypt_classic(
     keep_part_on_error: bool = False,
     metadata: TrackMetadata | None = None,
     faststart: bool = True,
+    progressive: bool = False,
+    resume: bool = False,
+    stream_client=None,
     verify_chunks: bool = True,
     patch_boxes: bool = True,
     retries: int = DEFAULT_SEGMENT_RETRIES,
@@ -725,15 +786,33 @@ def download_and_decrypt_classic(
     target.parent.mkdir(parents=True, exist_ok=True)
     part = part_path_for(target)
     try:
-        raw = _download_classic_bytes(
-            http,
-            asset.url,
-            headers,
-            expected_size=getattr(asset, 'file_size', None),
-            retries=retries,
-            backoff_base=backoff_base,
-            sleep_fn=sleep_fn,
-        )
+        raw = None
+        if resume and stream_client is not None and hasattr(stream_client, 'stream_bytes'):
+            try:
+                raw = _download_classic_bytes_resumable(
+                    url=asset.url,
+                    headers=headers,
+                    part=part,
+                    expected_size=getattr(asset, 'file_size', None),
+                    stream_client=stream_client,
+                )
+            except BaseException as resume_exc:
+                _log.warning(
+                    'classic resume failed (%s: %s); re-downloading from scratch',
+                    type(resume_exc).__name__, resume_exc,
+                )
+                _cleanup_part(part)
+                raw = None
+        if raw is None:
+            raw = _download_classic_bytes(
+                http,
+                asset.url,
+                headers,
+                expected_size=getattr(asset, 'file_size', None),
+                retries=retries,
+                backoff_base=backoff_base,
+                sleep_fn=sleep_fn,
+            )
         chunk_report = None
         if verify_chunks:
             chunk_report = verify_classic_chunks(
@@ -750,11 +829,12 @@ def download_and_decrypt_classic(
         plaintext, dec_stats = decrypt_classic_mp4(raw, keys_by_track, patch_boxes=patch_boxes)
         part.write_bytes(plaintext)
         apply_meta = metadata is not None and not metadata.is_empty()
-        if apply_meta or faststart:
+        if apply_meta or faststart or progressive:
             finalize_m4a_file(
                 part,
                 metadata=metadata if apply_meta else None,
                 faststart=faststart,
+                progressive=progressive,
             )
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
@@ -767,10 +847,27 @@ def download_and_decrypt_classic(
         'total_bytes': target.stat().st_size,
         'chunk_verification': chunk_report,
         'faststart': bool(faststart),
+        'progressive': bool(progressive),
         'metadata_applied': bool(apply_meta),
     }
     return target, info
 
+
+def resolve_muxer(value: str) -> str:
+    """Map a CLI/config muxer value to an internal backend.
+
+    ``none`` and ``python`` select the pure-Python muxer; ``ffmpeg`` selects the
+    legacy ffmpeg stream-copy backend; ``auto`` prefers the pure-Python muxer and
+    falls back to ffmpeg on failure. Unknown values raise :class:`ConfigError`.
+    """
+    token = str(value or 'none').strip().lower()
+    if token in ('', 'none', 'python', 'py'):
+        return 'python'
+    if token == 'ffmpeg':
+        return 'ffmpeg'
+    if token == 'auto':
+        return 'auto'
+    raise ConfigError('unsupported muxer', muxer=value)
 
 def _mux_av_tracks_ffmpeg(video_path, audio_path, part: Path, *, faststart: bool, ffmpeg_bin: str) -> None:
     """Legacy ffmpeg stream-copy mux into the given part path (fallback path)."""
@@ -826,14 +923,25 @@ def mux_av_tracks(
     target.parent.mkdir(parents=True, exist_ok=True)
     part = part_path_for(target)
     try:
-        if muxer == 'ffmpeg':
+        backend = resolve_muxer(muxer)
+        if backend == 'ffmpeg':
             _mux_av_tracks_ffmpeg(video_path, audio_path, part, faststart=faststart, ffmpeg_bin=ffmpeg_bin)
-        elif muxer == 'python':
+        elif backend == 'python':
             from .mux import mux_av_fmp4_files
 
             mux_av_fmp4_files(video_path, audio_path, part)
-        else:
-            raise ConfigError('unsupported muxer', muxer=muxer)
+        else:  # 'auto': pure-Python first, ffmpeg fallback
+            try:
+                from .mux import mux_av_fmp4_files
+
+                mux_av_fmp4_files(video_path, audio_path, part)
+            except BaseException as python_exc:
+                _log.warning(
+                    'pure-Python muxer failed (%s: %s); retrying with ffmpeg',
+                    type(python_exc).__name__, python_exc,
+                )
+                _cleanup_part(part)
+                _mux_av_tracks_ffmpeg(video_path, audio_path, part, faststart=faststart, ffmpeg_bin=ffmpeg_bin)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         _cleanup_part(part)
@@ -923,6 +1031,6 @@ def download_and_decrypt_dual_hls(
         'audio_bytes': audio_bytes,
         'total_bytes': target.stat().st_size,
         'faststart': bool(faststart),
-        'muxer': muxer,
+        'muxer': resolve_muxer(muxer),
     }
     return target, info

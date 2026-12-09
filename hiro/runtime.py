@@ -34,6 +34,7 @@ from .media_pipeline import (
     DEFAULT_CONCURRENCY,
     download_and_decrypt_classic,
     download_and_decrypt_segments,
+    resolve_muxer,
     segment_progress_context,
     validate_concurrency,
 )
@@ -1294,6 +1295,9 @@ class Runtime:
             overwrite=overwrite,
             metadata=media_meta,
             faststart=faststart,
+            progressive=bool(ctx.get('progressive')),
+            resume=bool(ctx.get('resume')),
+            stream_client=getattr(self, 'http', None),
         )
         out_bytes = path.stat().st_size
         _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
@@ -1493,7 +1497,7 @@ class Runtime:
                     path = download_and_decrypt_segments(
                         traced_http, media, primary.key, primary.iv, variant_url, target,
                         headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
-                        metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, concurrency=concurrency,
+                        metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency,
                     )
                 alac_info = _finalize_alac_output(path, quality, ctx)
                 sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
@@ -1616,7 +1620,7 @@ class Runtime:
                 path = download_and_decrypt_segments(
                     traced_http, media, material.key, material.iv,
                     variant_url, target, overwrite=overwrite,
-                    metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, concurrency=concurrency,
+                    metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency,
                 )
             alac_info = _finalize_alac_output(path, quality, ctx)
             sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
@@ -1747,6 +1751,7 @@ class Runtime:
         ctx['quality_priority'] = validate_quality_priority(quality_priority)
         ctx['save_playlist'] = bool(save_playlist)
         ctx['muxer'] = str(muxer or 'none').strip().lower()
+        ctx['muxer_backend'] = resolve_muxer(ctx['muxer'])
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
         self._run_subscription_precheck(ctx)
@@ -2389,6 +2394,7 @@ class Runtime:
                 concurrency=concurrency_val,
                 station_id=station_info.station_id,
                 key_server_query_parameters=asset.key_server_query_parameters,
+                muxer=ctx.get('muxer_backend', 'python'),
             )
         else:
             rec = record_radio_stream(
@@ -2510,6 +2516,7 @@ class Runtime:
         ctx['quality_priority'] = validate_quality_priority(quality_priority)
         ctx['save_playlist'] = bool(save_playlist)
         ctx['muxer'] = str(muxer or 'none').strip().lower()
+        ctx['muxer_backend'] = resolve_muxer(ctx['muxer'])
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
         if media_user_token:
