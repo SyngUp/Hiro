@@ -357,7 +357,14 @@ class StoreClient:
         code = ''
         retried = False
         redirects = 0
-        provisioned = False
+        # A client that already carries a valid ADI must never bootstrap via SP:
+        # re-provisioning would overwrite a working device.json and can mint an
+        # identity the account was never authorized for (root cause of repeat 5113).
+        provisioned = bool(
+            self.profile is not None
+            and getattr(self.profile, 'state', None) is not None
+            and bool(self.machine_id_header)
+        )
         while True:
             profile_guid = getattr(self.profile, 'guid', '')
             if guid is not None:

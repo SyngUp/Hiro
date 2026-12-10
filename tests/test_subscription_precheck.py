@@ -208,20 +208,6 @@ class SubscriptionSessionRetentionTests(unittest.TestCase):
         self.assertEqual(unknown["state"], "unknown")
         self.assertIsNone(unknown["active"])
 
-    def test_evaluate_subscription_status_family_and_live_enabled_override_past_expiry(self) -> None:
-        now = 1796900000.0
-        past = str(int((now - 86400) * 1000))
-        cases = [
-            ({"status": "Enabled", "reason": "Member", "isFamilySubscription": True, "isPurchaser": False, "expirationDate": past}, "session", "active", True, True, None),
-            ({"status": "Enabled", "isPurchaser": False, "expirationDate": past}, "session", "active", True, False, None),
-            ({"status": "Enabled", "expirationDate": past}, SUBSCRIPTION_STATUS_ENDPOINT, "active", True, False, None),
-            ({"status": "Expired", "isFamilySubscription": True}, SUBSCRIPTION_STATUS_ENDPOINT, "expired", False, True, None),
-            ({"status": "Disabled", "isFamilySubscription": True, "isPurchaser": False}, SUBSCRIPTION_STATUS_ENDPOINT, "inactive", False, True, None),
-        ]
-        for music, source, state, active, is_family, expires_at in cases:
-            res = evaluate_subscription_status({"music": music}, now=now, source=source)
-            self.assertEqual((res["state"], res["active"], res["is_family"], res["expires_at"]), (state, active, is_family, expires_at))
-
 
 class SubscriptionPrecheckTests(unittest.TestCase):
     def _session(self, account: dict) -> StoreSession:
@@ -251,7 +237,7 @@ class SubscriptionPrecheckTests(unittest.TestCase):
         self.assertEqual(res["requests"], 0)
         self.assertEqual(called, [])
 
-    def test_precheck_online_getSubscriptionStatusSrv_and_fallback_account_flags(self) -> None:
+    def test_precheck_online_probes_only_account_flags(self) -> None:
         seen = []
 
         class _Client:
@@ -260,26 +246,30 @@ class SubscriptionPrecheckTests(unittest.TestCase):
 
             def request(self, session, endpoint, body=b"", method="GET", headers=None):
                 seen.append(endpoint)
+                if endpoint not in self.responses:
+                    raise AssertionError("unexpected endpoint " + endpoint)
                 return self.responses[endpoint]
 
+        # Active subscription resolved through the real account-flags bag endpoint.
         sess = self._session({})
         client_ok = _Client({
-            SUBSCRIPTION_STATUS_ENDPOINT: FakeResponse(
+            ACCOUNT_FLAGS_ENDPOINT: FakeResponse(
                 200,
-                json.dumps({"status": 0, "music": {"status": "Enabled", "expirationDate": "1900000000000"}}).encode(),
+                json.dumps({"status": 0, "subscriptionStatus": {"status": "Enabled", "expirationDate": "1900000000000"}}).encode(),
             )
         })
         res = precheck_subscription(client_ok, sess, now=1700000000.0)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["source"], SUBSCRIPTION_STATUS_ENDPOINT)
+        self.assertEqual(res["source"], ACCOUNT_FLAGS_ENDPOINT)
         self.assertEqual(res["requests"], 1)
-        self.assertEqual(seen, [SUBSCRIPTION_STATUS_ENDPOINT])
+        # The invalid getSubscriptionStatusSrv endpoint must never be probed.
+        self.assertEqual(seen, [ACCOUNT_FLAGS_ENDPOINT])
+        self.assertNotIn(SUBSCRIPTION_STATUS_ENDPOINT, seen)
 
-        # Fallback to account-flags when subscription status endpoint returns 404
+        # Account flags restricted -> clear restricted error from account-flags.
         seen.clear()
         sess2 = self._session({})
         client_restricted = _Client({
-            SUBSCRIPTION_STATUS_ENDPOINT: FakeResponse(404, b""),
             ACCOUNT_FLAGS_ENDPOINT: FakeResponse(
                 200,
                 json.dumps({"accountFlags": {"isInBadCredit": True}}).encode(),
@@ -289,49 +279,31 @@ class SubscriptionPrecheckTests(unittest.TestCase):
         self.assertFalse(res2["ok"])
         self.assertEqual(res2["state"], "restricted")
         self.assertEqual(res2["source"], ACCOUNT_FLAGS_ENDPOINT)
-        self.assertEqual(seen, [SUBSCRIPTION_STATUS_ENDPOINT, ACCOUNT_FLAGS_ENDPOINT])
+        self.assertEqual(seen, [ACCOUNT_FLAGS_ENDPOINT])
 
-        # HTTP 401 signals session_expired rather than subscription_inactive
+        # HTTP 401 still signals session_expired rather than subscription_inactive.
+        seen.clear()
         sess3 = self._session({})
-        client_401 = _Client({SUBSCRIPTION_STATUS_ENDPOINT: FakeResponse(401, b"")})
+        client_401 = _Client({ACCOUNT_FLAGS_ENDPOINT: FakeResponse(401, b"")})
         res3 = precheck_subscription(client_401, sess3, now=1700000000.0)
         self.assertFalse(res3["ok"])
         self.assertTrue(res3.get("session_expired"))
         self.assertEqual(res3["state"], "session_expired")
 
-    def test_precheck_family_member_with_past_expiry_and_cached_recheck(self) -> None:
-        now, past = 1796900000.0, str(int((1796900000.0 - 86400) * 1000))
-
-        class _Client:
-            def __init__(self, responses):
-                self.responses = responses
-
-            def request(self, session, endpoint, body=b"", method="GET", headers=None):
-                return self.responses[endpoint]
-
-        def _json_resp(payload: dict) -> FakeResponse:
-            return FakeResponse(200, json.dumps(payload).encode())
-
-        # Live Family Sharing member succeeds and caches family flags for 0-request reuse.
-        sess = self._session({})
-        client = _Client({SUBSCRIPTION_STATUS_ENDPOINT: _json_resp({
-            "music": {"status": "Enabled", "reason": "Member", "isFamilySubscription": True, "isPurchaser": False, "expirationDate": past},
-        })})
-        self.assertEqual((precheck_subscription(client, sess, now=now)["ok"], precheck_subscription(client, sess, now=now)["requests"]), (True, 0))
-
-        # Stale cached expiry re-verifies online; falls back to expired offline or when status endpoint fails.
-        stale = {"subscriptionStatus": {"music": {"status": "Enabled", "expirationDate": past}}}
-        renewed = _Client({SUBSCRIPTION_STATUS_ENDPOINT: _json_resp({"music": {"status": "Enabled", "expirationDate": past}})})
-        self.assertEqual((precheck_subscription(renewed, self._session(stale), now=now)["ok"],), (True,))
-
-        fallback = _Client({
-            SUBSCRIPTION_STATUS_ENDPOINT: FakeResponse(404, b""),
-            ACCOUNT_FLAGS_ENDPOINT: _json_resp({"accountFlags": {"isDisabledAccount": False}}),
+        # A 5113 playback refusal is a clear authorization error, never session expiry.
+        seen.clear()
+        sess4 = self._session({})
+        client_5113 = _Client({
+            ACCOUNT_FLAGS_ENDPOINT: FakeResponse(
+                200,
+                json.dumps({"failureType": "5113"}).encode(),
+            ),
         })
-        res_fb = precheck_subscription(fallback, self._session(stale), now=now)
-        self.assertEqual((res_fb["ok"], res_fb["state"], res_fb["requests"]), (False, "expired", 2))
-        res_off = precheck_subscription(fallback, self._session(stale), now=now, allow_online=False)
-        self.assertEqual((res_off["ok"], res_off["state"], res_off["requests"]), (False, "expired", 0))
+        res4 = precheck_subscription(client_5113, sess4, now=1700000000.0)
+        self.assertFalse(res4["ok"])
+        self.assertEqual(res4["state"], "authorization_refused")
+        self.assertFalse(res4.get("session_expired"))
+        self.assertEqual(res4["source"], ACCOUNT_FLAGS_ENDPOINT)
 
     @with_fixed_spc(SPCK, SEED)
     def test_runtime_run_blocks_inactive_subscription_before_dispatch_and_allows_skip_precheck(self) -> None:

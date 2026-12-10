@@ -33,6 +33,12 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `hiro.auth.gsa_provisioning`, `hiro.auth.state_probe`) as well as the `pycryptodome` fallback
   and `DEFAULT_TLV*` constant aliases in `hiro.sbsync`.
 
+## [0.1.1] - 2026-12-10
+
+### Fixed
+- The store device profile now follows the account storefront: `backend()`/`backend_for()` pass the persisted session storefront into provisioning, first-boot bootstrap uses the storefront from the native login response, and login reconciles `device.json` when it disagrees with the session.
+- `5113`/`3077`/`3046` playback-authorization codes are no longer misread as an expired session. The subscription precheck now surfaces a clear authorization/service error (no forced relogin, no batch abort), and the non-existent `getSubscriptionStatusSrv` probe was removed so only `account-flags` is queried.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added

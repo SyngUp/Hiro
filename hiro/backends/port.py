@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import shutil
+import time
 from pathlib import Path
 
 from .. import session as session_mod
@@ -22,7 +24,13 @@ from ..auth.store import (  # noqa: F401 - re-exported for the app layer
 )
 from ..auth_types import DeviceState, StoreSessionInfo
 from ..errors import ConfigError
-from ..identity import android_id_from_username, android_user_agent, build_identity, identity_from_username
+from ..identity import (
+    DeviceIdentity,
+    android_id_from_username,
+    android_user_agent,
+    build_identity,
+    identity_from_username,
+)
 
 
 def _guid_f2(guid: object) -> str | None:
@@ -51,6 +59,22 @@ def _write_json(path: Path, data: dict) -> None:
         except OSError:
             pass
         raise
+
+def _storefront_from_response(response) -> str:
+    """Return the storefront advertised by a native login response headers, if any."""
+    headers = getattr(response, 'raw_headers', None) or getattr(response, 'headers', None) or {}
+    try:
+        items = list(headers.items())
+    except AttributeError:
+        items = []
+    pairs = [(str(key).lower(), value) for key, value in items]
+    for key, value in pairs:
+        if value and key.startswith('x-set-') and key.endswith('store-front'):
+            return str(value)
+    for key, value in pairs:
+        if value and key.startswith('x-') and key.endswith('store-front'):
+            return str(value)
+    return ''
 
 
 class PortBackend:
@@ -114,7 +138,8 @@ class PortBackend:
 
     def provision(self, state_dir: Path, *, device: str = 'mac',
                   username: str = '', start_url: str | None = None,
-                  start_headers: dict | None = None) -> DeviceState:
+                  start_headers: dict | None = None,
+                  storefront: str | None = None) -> DeviceState:
         """Provision a store device profile and persist identity/device JSON files."""
         target = Path(state_dir).expanduser()
         target.mkdir(parents=True, exist_ok=True)
@@ -135,7 +160,7 @@ class PortBackend:
                 break
         identity = identity_from_username(effective_username, f2=f2)
         profile = provision_store(self._require_http(), identity, now=self._now(),
-                                  storefront=self.storefront, start_url=start_url,
+                                  storefront=storefront or self.storefront, start_url=start_url,
                                   start_headers=start_headers)
         _write_json(target / 'identity.json', {
             'username': username or (stored or {}).get('username', ''),
@@ -179,11 +204,9 @@ class PortBackend:
             else:
                 client = StoreClient(self._require_http(), profile=profile, sap=None,
                                      clock=self._now, user_agent=self.user_agent)
-            android_id = getattr(profile, 'android_id', '')
-            if android_id:
-                f2 = _guid_f2(getattr(profile, 'guid', ''))
-                ident = build_identity(android_id, f2=f2) if f2 is not None else build_identity(android_id)
-                self._attach_login_provisioner(client, ident, base)
+            # An existing provisioned profile must NOT be given a login-time
+            # provisioner: an unexpected SP challenge would otherwise overwrite a
+            # working device.json (and its authorized identity) without a backup.
             login_guid = getattr(profile, 'guid', '') or profile.store_id
         if self.sap_opener is not None:
             client.sap = self.sap_opener(client, 'android')
@@ -239,11 +262,34 @@ class PortBackend:
         def provisioner(spim, result=None, response=None):
             bag = getattr(client, 'bag', None) or {}
             finish_url = bag.get('amd-finish-provisioning')
+            storefront = _storefront_from_response(response) or self.storefront
+            provision_identity = identity
+            device_path = Path(base) / 'device.json'
+            if device_path.exists():
+                stamp = time.strftime('%Y%m%d-%H%M%S')
+                backup = device_path.with_name(device_path.name + '.bak-' + stamp)
+                counter = 1
+                while backup.exists():
+                    backup = device_path.with_name(device_path.name + '.bak-' + stamp + '-' + str(counter))
+                    counter += 1
+                shutil.copyfile(device_path, backup)
+                existing = _read_json(device_path)
+                if isinstance(existing, dict) and existing.get('android_id'):
+                    try:
+                        preserved = DeviceProfile.from_dict(existing)
+                    except Exception:  # noqa: BLE001 - a damaged profile cannot be preserved
+                        preserved = None
+                    if preserved is not None:
+                        provision_identity = DeviceIdentity(
+                            android_id=getattr(preserved, 'android_id', '') or getattr(identity, 'android_id', ''),
+                            guid=getattr(preserved, 'guid', '') or getattr(identity, 'guid', ''),
+                            device_id=getattr(preserved, 'device_id', '') or getattr(identity, 'device_id', ''),
+                        )
             profile = provision_store_from_challenge(
-                self._require_http(), identity, spim,
-                now=self._now(), storefront=self.storefront, finish_url=finish_url,
+                self._require_http(), provision_identity, spim,
+                now=self._now(), storefront=storefront, finish_url=finish_url,
             )
-            _write_json(Path(base) / 'device.json', profile.to_dict())
+            _write_json(device_path, profile.to_dict())
             return profile
         try:
             client.provisioner = provisioner

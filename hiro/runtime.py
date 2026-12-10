@@ -325,13 +325,17 @@ class Runtime:
     def backend(self):
         """Return the cached auth backend for ``self.store_state_dir``."""
         if self._backend is None:
+            options = self._backend_hooks()
+            storefront = self._account_storefront_hint()
+            if storefront:
+                options['storefront'] = storefront
             self._backend = get_backend(
                 self.backend_name,
                 http=self._http_callable(),
                 clock=self.clock.now,
                 user_agent=self.user_agent,
                 store_state=self.store_state_dir,
-                **self._backend_hooks(),
+                **options,
             )
         return self._backend
 
@@ -341,13 +345,17 @@ class Runtime:
         path = Path(store_state).expanduser() if store_state is not None else self.store_state_dir
         if path is None or path == self.store_state_dir:
             return self.backend()
+        options = self._backend_hooks()
+        storefront = self._account_storefront_hint()
+        if storefront:
+            options['storefront'] = storefront
         return get_backend(
             self.backend_name,
             http=self._http_callable(),
             clock=self.clock.now,
             user_agent=self.user_agent,
             store_state=path,
-            **self._backend_hooks(),
+            **options,
         )
 
     def _backend_hooks(self) -> dict:
@@ -357,6 +365,33 @@ class Runtime:
             'sap_opener': lambda client, platform='android': self.open_sap(client, platform),
             'client_factory': lambda profile, sap=None: self.store_client(profile, sap),
         }
+
+    def _account_storefront_hint(self) -> str | None:
+        """Return the account persisted storefront, or None when no session exists."""
+        try:
+            session = self.store_session()
+        except Exception:  # noqa: BLE001 - a missing/unreadable session only drops the hint
+            return None
+        storefront = getattr(session, 'storefront', '') or ''
+        return str(storefront) if storefront else None
+
+    def _reconcile_device_storefront(self, store_dir: Path, storefront: str | None) -> bool:
+        """Rewrite device.json storefront to the account value when they disagree."""
+        if not storefront:
+            return False
+        target = Path(store_dir).expanduser() / 'device.json'
+        try:
+            data = json.loads(target.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        if data.get('storefront') == storefront:
+            return False
+        data['storefront'] = storefront
+        target.write_text(json.dumps(data, indent=2), encoding='utf-8')
+        _log.info('login: aligned device.json storefront with account (storefront={})', storefront)
+        return True
 
     # ---- persistence ----
     def _path(self, name: str) -> Path:
@@ -376,11 +411,13 @@ class Runtime:
         return load_profile(target)
 
     def provision_device(self, username: str, start_url: str | None = None,
-                         start_headers: dict | None = None) -> DeviceProfile:
-        """Provision a new device profile in ``state_dir`` and return the loaded ``DeviceProfile``."""
+                         start_headers: dict | None = None,
+                         storefront: str | None = None) -> DeviceProfile:
+        """Provision a new device profile in state_dir and return the loaded DeviceProfile."""
         _log.info('device: provisioning new profile (state={}, backend={})', self.state_dir, self.backend_name)
         self.backend().provision(self.state_dir, device='mac', username=username,
-                                 start_url=start_url, start_headers=start_headers)
+                                 start_url=start_url, start_headers=start_headers,
+                                 storefront=storefront)
         profile = self.device()
         if profile is None:
             raise ConfigError('provisioning produced no device.json')
@@ -527,6 +564,12 @@ class Runtime:
                 storefront=session.storefront,
                 user_agent=session.user_agent,
             )
+        store_dir = (
+            Path(store_state).expanduser()
+            if store_state is not None
+            else (self.store_state_dir or self.state_dir)
+        )
+        self._reconcile_device_storefront(store_dir, session.storefront)
         _log.info(
             'login: session saved to {} (storefront={}, dsid={})',
             session_file,
@@ -704,12 +747,32 @@ class Runtime:
                 if self._handle_session_expired(ctx, failure_info):
                     continue
             if not result.get('ok', True):
+                state = result.get('state')
+                if state in ('authorization_refused', 'service_error'):
+                    # Playback/region authorization is content-specific: keep the batch
+                    # alive so each track surfaces a clear per-track error, never cache
+                    # the failure on the context, and never trigger a relogin.
+                    _log.warning(
+                        'precheck: {} (source={}, status={}); continuing per-track',
+                        state,
+                        result.get('source'),
+                        result.get('raw_status'),
+                    )
+                    return {
+                        'skipped': False,
+                        'ok': False,
+                        'state': state,
+                        'source': result.get('source'),
+                        'raw_status': result.get('raw_status'),
+                        'expires_at': result.get('expires_at'),
+                        'requests': int(result.get('requests') or 0),
+                    }
                 message = format_subscription_error(result)
                 _log.error('{}', message)
                 raise ConfigError(
                     message,
-                    code=f"subscription_{result.get('state') or 'invalid'}",
-                    subscription_state=result.get('state'),
+                    code=f"subscription_{state or 'invalid'}",
+                    subscription_state=state,
                     source=result.get('source'),
                 )
             summary = {
