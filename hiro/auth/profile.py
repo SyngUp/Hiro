@@ -18,6 +18,7 @@ from .adi_windows import decode_windows_device_key, generate_windows_otp, window
 from ..identity import (
     DeviceIdentity,
     STORE_GUID_LEN,
+    android_user_agent,
     device_id_from_android_id,
     store_guid_from_android_id,
 )
@@ -60,6 +61,78 @@ CLIENT_ENVIRONMENTS = {
     ),
 }
 
+# Numeric storefront header -> ISO country code, used to pick a locale and a
+# time zone so store and provisioning headers follow the account's region
+# instead of a single fixed UTC/en-US fingerprint.
+STOREFRONT_COUNTRY_CODES: dict[str, str] = {
+    '143441': 'us', '143442': 'fr', '143443': 'de', '143444': 'gb', '143445': 'at',
+    '143446': 'be', '143447': 'fi', '143448': 'gr', '143449': 'ie', '143450': 'it',
+    '143451': 'lu', '143452': 'nl', '143453': 'pt', '143454': 'es', '143455': 'ca',
+    '143456': 'se', '143457': 'no', '143458': 'dk', '143459': 'ch', '143460': 'au',
+    '143461': 'nz', '143462': 'jp', '143463': 'hk', '143464': 'sg', '143465': 'cn',
+    '143466': 'kr', '143467': 'in', '143468': 'mx', '143470': 'tw', '143503': 'br',
+}
+
+STOREFRONT_REGION: dict[str, tuple[str, str]] = {
+    'us': ('en_US', 'America/New_York'),
+    'gb': ('en_GB', 'Europe/London'),
+    'cn': ('zh_CN', 'Asia/Shanghai'),
+    'jp': ('ja_JP', 'Asia/Tokyo'),
+    'hk': ('zh_HK', 'Asia/Hong_Kong'),
+    'tw': ('zh_TW', 'Asia/Taipei'),
+    'kr': ('ko_KR', 'Asia/Seoul'),
+    'de': ('de_DE', 'Europe/Berlin'),
+    'fr': ('fr_FR', 'Europe/Paris'),
+    'au': ('en_AU', 'Australia/Sydney'),
+    'ca': ('en_CA', 'America/Toronto'),
+    'it': ('it_IT', 'Europe/Rome'),
+    'es': ('es_ES', 'Europe/Madrid'),
+    'nl': ('nl_NL', 'Europe/Amsterdam'),
+    'br': ('pt_BR', 'America/Sao_Paulo'),
+    'mx': ('es_MX', 'America/Mexico_City'),
+    'in': ('en_IN', 'Asia/Kolkata'),
+    'sg': ('en_SG', 'Asia/Singapore'),
+    'nz': ('en_NZ', 'Pacific/Auckland'),
+    'se': ('sv_SE', 'Europe/Stockholm'),
+    'no': ('nb_NO', 'Europe/Oslo'),
+    'dk': ('da_DK', 'Europe/Copenhagen'),
+    'fi': ('fi_FI', 'Europe/Helsinki'),
+    'at': ('de_AT', 'Europe/Vienna'),
+    'ch': ('de_CH', 'Europe/Zurich'),
+    'be': ('nl_BE', 'Europe/Brussels'),
+    'ie': ('en_IE', 'Europe/Dublin'),
+    'pt': ('pt_PT', 'Europe/Lisbon'),
+    'gr': ('el_GR', 'Europe/Athens'),
+    'lu': ('fr_LU', 'Europe/Luxembourg'),
+}
+
+
+
+
+def storefront_country(storefront: str | None, fallback: str = 'us') -> str:
+    """Reduce a numeric storefront header or a two-letter code to a country code."""
+    if not storefront:
+        return fallback
+    raw = str(storefront).strip()
+    if not raw:
+        return fallback
+    if len(raw) == 2 and raw.isalpha():
+        return raw.lower()
+    head = raw.split('-', 1)[0].split(',', 1)[0].strip()
+    if head in STOREFRONT_COUNTRY_CODES:
+        return STOREFRONT_COUNTRY_CODES[head]
+    if len(head) == 2 and head.isalpha():
+        return head.lower()
+    return fallback
+
+
+def storefront_region(storefront: str | None, fallback: str = 'us') -> tuple[str, str]:
+    """Return the locale and IANA time zone for a storefront header."""
+    return STOREFRONT_REGION.get(storefront_country(storefront, fallback), STOREFRONT_REGION['us'])
+
+
+
+
 
 def hardware_hash(android_id: str) -> bytes:
     """Derive a deterministic 20-byte hardware binding digest from ``android_id``."""
@@ -82,11 +155,22 @@ class DeviceProfile:
     local_user_hash: str = ''
     routing_info: str = ''
     platform_name: str = 'store'
+    agent: str = ''
 
     def client_environment(self) -> tuple[str, str, str]:
         """Return ``(user_agent, client_info, app_name)`` matched to ``platform_name``."""
         # User agent, client info and client app name for the login headers.
         return CLIENT_ENVIRONMENTS.get(self.platform_name, CLIENT_ENVIRONMENTS['mac'])
+
+    def user_agent(self) -> str:
+        """Return this profile's User-Agent, deriving a per-device Android agent when unset."""
+        if self.agent:
+            return self.agent
+        if self.platform_name in ('store', 'android'):
+            return android_user_agent(self.android_id)
+        return self.client_environment()[0]
+
+
     @property
     def store_device_id(self) -> str:
         """Return the 36-character UUID device identifier for store and control requests."""
@@ -183,6 +267,7 @@ class DeviceProfile:
             'local_user_hash': self.local_user_hash,
             'routing_info': self.routing_info,
             'platform_name': self.platform_name,
+            'user_agent': self.agent,
             'state': self.state.to_dict(),
         }
 
@@ -199,6 +284,7 @@ class DeviceProfile:
             local_user_hash=data.get('local_user_hash', ''),
             routing_info=data.get('routing_info', ''),
             platform_name=data.get('platform_name', 'store'),
+            agent=data.get('user_agent', ''),
         )
 
 

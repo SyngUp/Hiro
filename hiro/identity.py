@@ -142,3 +142,39 @@ def hardware_hash_from_android_id(android_id: str) -> bytes:
     if not android_id:
         raise IdentityError('android_id must not be empty')
     return hashlib.sha1(('hiro:hardware:v1:' + android_id).encode('utf-8')).digest()
+
+# A rotating table of real Android handsets.  Each entry carries the Android
+# release, an authentic build id and the AMS `dt` token for that model family.
+# A profile's User-Agent is picked from this table by a stable hash of its
+# android_id, so distinct devices look distinct while any one device keeps the
+# same agent across machines (it is the same device identity).
+ANDROID_DEVICE_MODELS: tuple[tuple[str, str, str, str], ...] = (
+    ('Pixel 7', '13', 'TQ3A.230805.001', '65'),
+    ('Pixel 8', '14', 'UQ1A.240205.004', '66'),
+    ('Pixel 8 Pro', '14', 'UQ1A.240205.004', '67'),
+    ('SM-S918B', '14', 'UP1A.231005.007', '67'),
+    ('SM-G991B', '13', 'TP1A.220624.014', '66'),
+    ('22081212C', '13', 'TP1A.220624.014', '65'),
+    ('V2134A', '13', 'TP1A.220624.014', '64'),
+    ('SM-A536B', '14', 'UP1A.231005.007', '66'),
+    ('moto g84 5G', '14', 'U1SMS34.102-13-6', '65'),
+    ('CPH2451', '13', 'TP1A.220905.001', '64'),
+)
+
+ANDROID_UA_SALT = 'hiro:ua-model:v1:'
+
+
+def android_device_model(android_id: str) -> tuple[str, str, str, str]:
+    """Return the ``(model, os_version, build, dt)`` chosen deterministically for ``android_id``."""
+    index = int(hashlib.sha1((ANDROID_UA_SALT + (android_id or '')).encode('utf-8')).hexdigest(), 16)
+    return ANDROID_DEVICE_MODELS[index % len(ANDROID_DEVICE_MODELS)]
+
+
+def android_user_agent(android_id: str) -> str:
+    """Build the per-device AMS store User-Agent for ``android_id``."""
+    model, os_version, build, dt = android_device_model(android_id)
+    return ('Music/6.0 Android/' + os_version + ' model/' + model
+            + ' build/' + build + ' (dt:' + dt + ')')
+
+
+

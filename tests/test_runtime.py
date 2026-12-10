@@ -232,7 +232,7 @@ class RuntimeTests(unittest.TestCase):
 
                 def handler(url, body, headers, method):
                     seen.append((method, url, dict(headers), body))
-                    if method == 'GET' and url == STORE_BAG_URL:
+                    if method == 'GET' and url.startswith(STORE_BAG_URL):
                         return FakeResponse(200, plistlib.dumps({
                             'authenticateAccount': auth_url,
                             'storeFrontId': '143462',
@@ -255,7 +255,8 @@ class RuntimeTests(unittest.TestCase):
                                              clock=lambda: 1700000000.0, user_agent='ua',
                                              store_state=self.store_state)
                 result = runtime.login('user@example.com', 'secret', **kwargs)
-                self.assertEqual([url for _, url, _, _ in seen], [STORE_BAG_URL, auth_url])
+                self.assertTrue(seen[0][1].startswith(STORE_BAG_URL))
+                self.assertEqual(seen[1][1], auth_url)
                 _, _, auth_headers, auth_body = seen[1]
                 payload = plistlib.loads(auth_body)
                 self.assertEqual(payload['password'], 'secret')
@@ -273,7 +274,7 @@ class RuntimeTests(unittest.TestCase):
 
         def handler(url, body, headers, method):
             seen.append((method, url, dict(headers), body))
-            if method == 'GET' and url == STORE_BAG_URL:
+            if method == 'GET' and url.startswith(STORE_BAG_URL):
                 return FakeResponse(200, plistlib.dumps({
                     'authenticateAccount': auth_url,
                     'storeFrontId': '143441',
@@ -332,7 +333,7 @@ class RuntimeTests(unittest.TestCase):
 
         def handler(url, body, headers, method):
             seen.append((method, url, dict(headers), body))
-            if method == 'GET' and url == STORE_BAG_URL:
+            if method == 'GET' and url.startswith(STORE_BAG_URL):
                 return FakeResponse(200, plistlib.dumps({
                     'authenticateAccount': auth_url,
                     'storeFrontId': '143441',

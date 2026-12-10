@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from ..crypto import b64encode
 from ..errors import service_error_hint
 from .adi_state import PROFILE_GRANDSLAM, PROFILE_STORE
+from .profile import storefront_region
 
 STORE_BAG_URL = 'https://init.itunes.apple.com/bag.xml?ix=6'
 DEFAULT_STOREFRONT = '143441'
@@ -253,11 +254,27 @@ class StoreClient:
         self.otp_header = otp_header
         self.sap = sap
         self.clock = clock
-        self.user_agent = user_agent
+        # A store profile carries a per-device agent; only an explicit,
+        # caller-supplied agent overrides it. The constant stays the
+        # fallback for profile-less clients.
+        if (user_agent is None or user_agent == DEFAULT_AGENT) and profile is not None:
+            resolver = getattr(profile, 'user_agent', None)
+            self.user_agent = resolver() if callable(resolver) else (user_agent or DEFAULT_AGENT)
+        else:
+            self.user_agent = user_agent or DEFAULT_AGENT
         self.protocol = protocol
         self.bag_url = bag_url
         self.bag: dict | None = None
         self.storefront = DEFAULT_STOREFRONT
+
+    def bag_request_url(self) -> str:
+        """Return the bag URL with the JSON/locale query a real Android client sends."""
+        if self.protocol == 'windows' or 'format=json' in self.bag_url:
+            return self.bag_url
+        storefront = getattr(self.profile, 'storefront', None) or self.storefront
+        locale, _tz_name = storefront_region(storefront)
+        separator = '&' if '?' in self.bag_url else '?'
+        return self.bag_url + separator + 'format=json&locale=' + locale.replace('_', '-')
 
     def load_bag(self, extra_headers: dict[str, str] | None = None) -> dict:
         """Fetch and cache the store URL bag dictionary and storefront identifier."""
@@ -266,7 +283,7 @@ class StoreClient:
         headers = {'User-Agent': self.user_agent}
         if extra_headers:
             headers.update(extra_headers)
-        response = self.http(self.bag_url, b'', headers, 'GET')
+        response = self.http(self.bag_request_url(), b'', headers, 'GET')
         if response.status != 200:
             raise StoreError('bag request failed (HTTP %d)' % response.status)
         bag = decode_store_body(response.body)
@@ -279,11 +296,15 @@ class StoreClient:
         return self.bag
 
     def base_headers(self) -> dict:
-        """Build default store request headers including storefront and AMD proofs."""
+        """Build default store request headers with storefront, AMD proofs and a locale-matched language."""
+        if self.protocol == 'windows':
+            locale = 'en_US'
+        else:
+            locale, _tz_name = storefront_region(self.storefront)
         return {
             'User-Agent': self.user_agent,
             'Content-Type': 'application/x-apple-plist',
-            'Accept-Language': 'en-US',
+            'Accept-Language': locale.replace('_', '-'),
             'X-Apple-Store-Front': self.storefront,
             'X-Apple-AMD-M': self.machine_id_header,
             'X-Apple-AMD': self.otp_header(),

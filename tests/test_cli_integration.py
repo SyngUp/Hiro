@@ -95,7 +95,7 @@ class CliIntegrationTests(unittest.TestCase):
         auth_url = 'https://buy.example/auth'
 
         def handler(url, body, headers, method):
-            if method == 'GET' and url == STORE_BAG_URL:
+            if method == 'GET' and url.startswith(STORE_BAG_URL):
                 return FakeResponse(200, plistlib.dumps({
                     'authenticateAccount': auth_url,
                     'storeFrontId': '143462',

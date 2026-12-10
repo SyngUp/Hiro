@@ -193,7 +193,7 @@ class SessionCheckTests(unittest.TestCase):
 
         def fake_http(url: str, body: bytes = b"", headers: dict | None = None, method: str = "GET"):
             calls.append((method, url, dict(headers or {})))
-            if url == STORE_BAG_URL:
+            if url.startswith(STORE_BAG_URL):
                 return SimpleNamespace(status=bag_status, body=bag_xml, headers={})
             return SimpleNamespace(status=probe_status, body=probe_body, headers={})
 
@@ -212,7 +212,7 @@ class SessionCheckTests(unittest.TestCase):
         self.assertFalse(result["used_device_profile"])
         self.assertIsNone(result["guidance"])
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][1], STORE_BAG_URL)
+        self.assertTrue(calls[0][1].startswith(STORE_BAG_URL))
         self.assertEqual(calls[1][1], "https://buy.example.invalid/commerce/account/flags")
         self.assertEqual(calls[1][2]["X-Dsid"], "9876543210")
         self.assertEqual(calls[1][2]["X-Token"], "PT-SECRET-VALUE-9999")
