@@ -169,6 +169,7 @@ class MediaRendition:
     channels: str = ''
     default: bool = False
     autoselect: bool = False
+    forced: bool = False
     characteristics: str = ''
     stable_id: str = ''
 
@@ -176,6 +177,11 @@ class MediaRendition:
     def is_audio(self) -> bool:
         """Return ``True`` if this rendition declares ``TYPE=AUDIO``."""
         return self.media_type.upper() == 'AUDIO'
+
+    @property
+    def is_subtitles(self) -> bool:
+        """Return ``True`` if this rendition declares ``TYPE=SUBTITLES``."""
+        return self.media_type.upper() == 'SUBTITLES'
 
     @property
     def bitrate_hint(self) -> int:
@@ -200,6 +206,7 @@ class Variant:
     video_range: str = ''
     average_bandwidth: int = 0
     frame_rate: str = ''
+    subtitles: str = ''
 
     @property
     def width(self) -> int:
@@ -378,6 +385,13 @@ class MasterPlaylist:
             items = [r for r in items if r.group_id == group_id]
         return tuple(items)
 
+    def subtitle_renditions(self, group_id: str | None = None) -> tuple[MediaRendition, ...]:
+        """Return independent ``#EXT-X-MEDIA`` subtitle renditions, optionally filtered by ``group_id``."""
+        items = [r for r in self.media if r.is_subtitles and r.uri]
+        if group_id is not None:
+            items = [r for r in items if r.group_id == group_id]
+        return tuple(items)
+
     def select_video(
         self,
         video_quality: str = 'best',
@@ -452,6 +466,7 @@ def parse_master(text: str) -> MasterPlaylist:
                     channels=attrs.get('CHANNELS', ''),
                     default=attrs.get('DEFAULT', '').upper() == 'YES',
                     autoselect=attrs.get('AUTOSELECT', '').upper() == 'YES',
+                    forced=attrs.get('FORCED', '').upper() == 'YES',
                     characteristics=attrs.get('CHARACTERISTICS', ''),
                     stable_id=attrs.get('STABLE-RENDITION-ID', ''),
                 )
@@ -475,6 +490,7 @@ def parse_master(text: str) -> MasterPlaylist:
                     video_range=pending.get('VIDEO-RANGE', ''),
                     average_bandwidth=int(pending.get('AVERAGE-BANDWIDTH', '0') or 0),
                     frame_rate=pending.get('FRAME-RATE', ''),
+                    subtitles=pending.get('SUBTITLES', ''),
                 )
             )
             pending = None

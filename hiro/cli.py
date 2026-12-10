@@ -39,6 +39,7 @@ from .radio import (
     DEFAULT_RADIO_TRACK_LIMIT,
     validate_radio_duration,
     validate_radio_track_limit,
+    validate_subtitles_mode,
 )
 from .runtime import (
     Runtime,
@@ -491,6 +492,7 @@ def _run_inspect(
                 track_limit=int(kwargs.get('track_limit', DEFAULT_RADIO_TRACK_LIMIT)),
                 list_variants=bool(list_variants),
                 dry_run=not list_variants,
+                subtitles=kwargs.get('subtitles', 'sidecar'),
             )
             print_json(radio_summary)
             return 0
@@ -803,6 +805,7 @@ def _run_inspect(
                 list_variants=bool(list_variants),
                 dry_run=not list_variants,
                 used_names=used_names if is_collection_or_batch else None,
+                subtitles=kwargs.get('subtitles', 'sidecar'),
             )
             raw_ctrl = radio_entry.get('control_requests')
             if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
@@ -944,6 +947,8 @@ def _run(args) -> int:
         kwargs['save_playlist'] = True
     if getattr(args, 'muxer', None) and args.muxer != 'none':
         kwargs['muxer'] = args.muxer
+    if getattr(args, 'subtitles', None):
+        kwargs['subtitles'] = validate_subtitles_mode(args.subtitles)
     if getattr(args, 'progressive', False):
         kwargs['progressive'] = True
     if getattr(args, 'resume', False):
@@ -1010,6 +1015,7 @@ def _radio(args) -> int:
         'store_state': store_state,
         'list_variants': bool(getattr(args, 'list_variants', False)),
         'dry_run': bool(getattr(args, 'dry_run', False)),
+        'subtitles': getattr(args, 'subtitles', 'sidecar'),
     }
     if getattr(args, 'storefront', None):
         kwargs['storefront'] = args.storefront
@@ -1300,6 +1306,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         action="store_true",
         help="Manage a subscription playback lease (start -> auto-renew -> local stop) during subplayback runs.",
     )
+    run.add_argument("--subtitles", choices=("off", "embed", "sidecar"), default="sidecar", help="Subtitle handling for video radio streams that expose a SUBTITLES track: off, embed (falls back to sidecar), or sidecar (default).")
     run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
     run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
     run.add_argument("--muxer", choices=("none", "auto"), default="none", help="Audio/video muxer backend for dual-track output: \"none\" uses the pure-Python muxer (default, no ffmpeg needed); \"auto\" prefers the pure-Python muxer and falls back to ffmpeg when it fails.")
@@ -1329,6 +1336,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds (default: full episode for VOD, 30s for live streams).")
     radio.add_argument("--limit", type=int, default=DEFAULT_RADIO_TRACK_LIMIT, help=f"Number of tracks to fetch from a tracks-based station (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
     radio.add_argument("--quality", type=_quality_arg, default="auto", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: auto." % ", ".join(SUPPORTED_QUALITIES))
+    radio.add_argument("--subtitles", choices=("off", "embed", "sidecar"), default="sidecar", help="Subtitle handling for video radio streams that expose a SUBTITLES track: off, embed (falls back to sidecar; pure-Python muxer has no mov_text), or sidecar (default).")
     radio.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for video radio episodes/streams (default: best).")
     radio.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help=f"Concurrent segment downloads ({MIN_CONCURRENCY}-{MAX_CONCURRENCY}, default: {DEFAULT_CONCURRENCY}).")
     radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")

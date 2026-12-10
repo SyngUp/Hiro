@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 from .errors import ConfigError
 from .media_pipeline import validate_concurrency
-from .radio import validate_radio_duration, validate_radio_track_limit
+from .radio import validate_radio_duration, validate_radio_track_limit, validate_subtitles_mode
 from .urls import parse_track_selection, validate_dir_template, validate_name_template, validate_quality, validate_quality_priority, validate_video_quality
 
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
@@ -241,6 +241,11 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
                     path=str(path),
                 )
             parsed["muxer"] = raw_mux
+            continue
+
+        if key == "subtitles":
+            raw_subtitles = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["subtitles"] = validate_subtitles_mode(raw_subtitles)
             continue
 
         if key == "video_quality":

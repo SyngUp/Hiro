@@ -152,6 +152,8 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 `hiro radio` 的 `--quality` 默认值为 `auto`（视频单集可用 `--video-quality` 选择清晰度，默认 `best`），并支持 `--concurrency`（默认 `4`）与 `--storefront <code2>`（默认沿用当前会话所属地区）。
 
+当视频电台单集/直播发布 HLS `SUBTITLES` 字幕轨时，会同时在媒体文件旁保存 `.vtt` 字幕 sidecar（与媒体同名同基名；存在多条字幕轨时追加 `.<语言>` 后缀）。可用 `--subtitles off|embed|sidecar` 控制（默认 `sidecar`；`embed` 目前回退为 sidecar，因为内置纯 Python muxer 暂不支持 `mov_text`）。
+
 ### 输出命名与元数据
 
 批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`track`、`disc`、`year`、`adam_id`。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲直链保持 `downloads/` 平铺。

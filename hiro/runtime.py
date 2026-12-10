@@ -88,6 +88,8 @@ from .radio import (
     resolve_radio_playlist,
     validate_radio_duration,
     validate_radio_track_limit,
+    download_radio_subtitles,
+    validate_subtitles_mode,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
 from .session import (
@@ -1706,6 +1708,7 @@ class Runtime:
             muxer: str = 'none',
             progressive: bool = False,
             resume: bool = True,
+            subtitles: str = 'sidecar',
             fsync: bool = True) -> dict:
         """Resolve, download, decrypt, and tag a single track, collection, or radio station URL."""
         link = parse_link(url)
@@ -1740,6 +1743,7 @@ class Runtime:
                 source=source,
                 lease=lease,
                 muxer=muxer,
+                subtitles=subtitles,
             )
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
@@ -1994,12 +1998,14 @@ class Runtime:
         lease: bool = False,
         used_names: set[str] | None = None,
         muxer: str = 'none',
+        subtitles: str = 'sidecar',
     ) -> dict:
         """Resolve any Apple Music ``ra.`` station (tracks queue, VOD episode, or live stream)."""
         station_id, url_storefront = normalize_station_id(station)
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency_val = validate_concurrency(concurrency)
+        subtitles_mode = validate_subtitles_mode(subtitles)
         duration_val = validate_radio_duration(duration) if duration is not None else None
         limit_val = validate_radio_track_limit(track_limit)
         if name_template is not None:
@@ -2336,6 +2342,18 @@ class Runtime:
                 }
                 for r in resolved.audio_renditions
             ]
+            serialized_subtitles = [
+                {
+                    'group_id': r.group_id,
+                    'name': r.name,
+                    'language': r.language,
+                    'default': r.default,
+                    'forced': r.forced,
+                    'characteristics': r.characteristics,
+                    'uri': _urljoin(asset.hls_url, r.uri),
+                }
+                for r in resolved.subtitle_renditions
+            ]
             if resolved.selected_variant is not None:
                 selected_variant_dict: dict[str, Any] = {
                     'bandwidth': resolved.selected_variant.bandwidth,
@@ -2387,6 +2405,8 @@ class Runtime:
                 )
             if serialized_audio:
                 result_inspect['audio_renditions'] = serialized_audio
+            if serialized_subtitles:
+                result_inspect['subtitle_renditions'] = serialized_subtitles
             if resolved.is_dual_track and resolved.selected_audio_rendition is not None:
                 result_inspect['selected_audio_rendition'] = {
                     'group_id': resolved.selected_audio_rendition.group_id,
@@ -2426,6 +2446,17 @@ class Runtime:
                     _log.debug('radio artwork fetch skipped: {}', exc)
             track_meta = station_info.to_track_metadata(artwork=art_bytes, artwork_mime=art_mime)
 
+        subtitle_tracks: list[dict[str, Any]] = []
+        if resolved.subtitle_renditions:
+            for rendition in resolved.subtitle_renditions:
+                subtitle_tracks.append({
+                    'url': _urljoin(asset.hls_url, rendition.uri),
+                    'language': rendition.language,
+                    'name': rendition.name,
+                    'default': rendition.default,
+                    'forced': rendition.forced,
+                })
+
         if resolved.is_dual_track:
             rec = record_radio_dual_stream(
                 http,
@@ -2446,6 +2477,8 @@ class Runtime:
                 station_id=station_info.station_id,
                 key_server_query_parameters=asset.key_server_query_parameters,
                 muxer=ctx.get('muxer_backend', resolve_muxer(muxer)),
+                subtitle_tracks=subtitle_tracks,
+                subtitles=subtitles_mode,
             )
         else:
             rec = record_radio_stream(
@@ -2467,6 +2500,15 @@ class Runtime:
                 key_server_query_parameters=asset.key_server_query_parameters,
                 initial_playlist=resolved.direct_playlist,
             )
+            if subtitle_tracks:
+                rec['subtitles'] = download_radio_subtitles(
+                    http,
+                    subtitle_tracks,
+                    target,
+                    headers={'User-Agent': ua, 'Accept': '*/*'},
+                    overwrite=overwrite,
+                    mode=subtitles_mode,
+                )
         actual_info = inspect_mp4_artifact(target)
         _log.info(
             'radio: wrote {} ({}, {:.1f}s, {} segs, {} key(s))',
@@ -2501,6 +2543,8 @@ class Runtime:
             'key_uris': rec['key_uris'],
             'key_rotations': rec['key_rotations'],
             'polls': rec['polls'],
+            'subtitles': rec.get('subtitles', []),
+            'subtitles_mode': subtitles_mode,
             'metadata_applied': bool(embed_metadata),
             'artwork_embedded': artwork_embedded,
             'faststart': bool(faststart),
@@ -2539,6 +2583,7 @@ class Runtime:
                   progressive: bool = False,
                   resume: bool = True,
                   song_concurrency: int = 4,
+                  subtitles: str = 'sidecar',
                   fsync: bool = True) -> dict:
         """Process multiple media URLs sequentially under shared session/lease state and return a summary."""
         quality = validate_quality(quality)
@@ -2547,6 +2592,7 @@ class Runtime:
         song_concurrency = validate_concurrency(song_concurrency)
         duration_val = validate_radio_duration(duration) if duration is not None else None
         limit_val = validate_radio_track_limit(track_limit)
+        subtitles_mode = validate_subtitles_mode(subtitles)
         if name_template is not None:
             validate_name_template(name_template)
         if playlist_name_template is not None:
@@ -2799,6 +2845,7 @@ class Runtime:
                     lease=lease,
                     used_names=used_names,
                     muxer=muxer,
+                    subtitles=subtitles_mode,
                 )
                 raw_ctrl = station_res.get('control_requests')
                 if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):

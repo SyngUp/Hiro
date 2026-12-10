@@ -153,6 +153,8 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 `hiro radio` defaults to `--quality auto` (and `--video-quality best` for video broadcasts/episodes), supports `--concurrency` (default: `4`), and accepts a two-letter region code via `--storefront <code2>` (defaults to the session region).
 
+Video radio episodes/streams that publish an HLS `SUBTITLES` rendition also save a `.vtt` sidecar next to the media file, using the same base name (a `.<language>` suffix is appended when several subtitle tracks exist). Control this with `--subtitles off|embed|sidecar` (default: `sidecar`; `embed` currently falls back to a sidecar because the built-in pure-Python muxer has no `mov_text` support).
+
 ### Output Naming and Metadata
 
 For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields: `artist`, `title`, `album`, `track`, `disc`, `year`, `adam_id`. Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.

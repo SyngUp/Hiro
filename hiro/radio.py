@@ -279,6 +279,7 @@ class ResolvedRadioStream:
     selected_audio_rendition: playlist_mod.MediaRendition | None = None
     variants: tuple[playlist_mod.Variant, ...] = ()
     audio_renditions: tuple[playlist_mod.MediaRendition, ...] = ()
+    subtitle_renditions: tuple[playlist_mod.MediaRendition, ...] = ()
     direct_playlist: RadioMediaPlaylist | None = None
 
     @property
@@ -1004,6 +1005,7 @@ def resolve_radio_playlist(
             selected_audio_rendition=audio_rend if audio_url else None,
             variants=master.variants,
             audio_renditions=master.audio_renditions(),
+            subtitle_renditions=master.subtitle_renditions(chosen_video.subtitles) if chosen_video.subtitles else master.subtitle_renditions(),
         )
 
     audio_master = (
@@ -1037,6 +1039,7 @@ def resolve_radio_playlist(
         selected_variant=chosen,
         variants=master.variants,
         audio_renditions=master.audio_renditions(),
+        subtitle_renditions=master.subtitle_renditions(chosen.subtitles) if chosen.subtitles else master.subtitle_renditions(),
     )
 
 
@@ -1342,8 +1345,148 @@ def _align_dual_live_playlists(
     )
 
 
-def record_radio_stream(
+SUBTITLES_MODES = ("off", "embed", "sidecar")
+DEFAULT_SUBTITLES_MODE = "sidecar"
+
+
+def validate_subtitles_mode(mode: str | None) -> str:
+    """Validate and normalize a --subtitles mode (``off``/``embed``/``sidecar``)."""
+    if mode is None:
+        return DEFAULT_SUBTITLES_MODE
+    normalized = str(mode).strip().lower()
+    if normalized not in SUBTITLES_MODES:
+        raise ConfigError(
+            f"invalid --subtitles {mode!r}; valid choices: off, embed, sidecar",
+            subtitles=mode,
+            valid=list(SUBTITLES_MODES),
+        )
+    return normalized
+
+
+def merge_webvtt_segments(segment_texts) -> str:
+    """Merge HLS WebVTT segment bodies into one WebVTT document.
+
+    Each HLS subtitle segment repeats its own ``WEBVTT`` header (and often an
+    ``X-TIMESTAMP-MAP`` line). The store's VOD VTT segments already carry absolute
+    cue timestamps, so dropping every per-segment header and joining the cue blocks
+    yields one valid, monotonically increasing document.
+    """
+    cues: list[str] = []
+    for text in segment_texts:
+        if not isinstance(text, str):
+            text = bytes(text).decode("utf-8", errors="replace")
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        index = 0
+        while index < len(lines):
+            stripped = lines[index].strip()
+            if stripped == "":
+                index += 1
+                break
+            if stripped == "WEBVTT" or stripped.startswith("X-TIMESTAMP-MAP") or stripped.startswith("NOTE"):
+                index += 1
+                continue
+            break
+        cue = "\n".join(lines[index:]).strip("\n").strip()
+        if cue:
+            cues.append(cue)
+    body = "\n\n".join(cues)
+    return "WEBVTT\n\n" + body + ("\n" if body else "")
+
+
+def _subtitle_output_path(target, language: str, index: int, total: int):
+    base = Path(target)
+    stem_path = base.with_suffix("") if base.suffix else base
+    suffix = (f".{language}" if language else f".{index}") if total > 1 else ""
+    return stem_path.with_name(f"{stem_path.name}{suffix}.vtt")
+
+
+def download_radio_subtitles(
     http,
+    subtitle_tracks,
+    target,
+    *,
+    headers: dict[str, str] | None = None,
+    overwrite: bool = False,
+    mode: str = DEFAULT_SUBTITLES_MODE,
+    key_fetcher=None,
+    decrypt_fn=None,
+) -> list[dict[str, Any]]:
+    """Download radio subtitle renditions and write sidecar ``.vtt`` files.
+
+    Plaintext WebVTT segments (the store default) are fetched and concatenated
+    directly. Encrypted/fMP4 segments reuse the CKC key plus cbcs decrypt pipeline
+    through the injectable ``key_fetcher``/``decrypt_fn`` hooks.
+    """
+    requested = validate_subtitles_mode(mode)
+    if requested == "off" or not subtitle_tracks:
+        return []
+    # Pure-Python mux.py has no mov_text subtitle support, so embed falls back to sidecar.
+    effective = "sidecar"
+    request_headers = dict(headers or {})
+    if "Accept" not in request_headers:
+        request_headers["Accept"] = "*/*"
+    tracks = list(subtitle_tracks)
+    total = len(tracks)
+    results: list[dict[str, Any]] = []
+    for position, track in enumerate(tracks, 1):
+        url = str(track.get("url") or track.get("uri") or "")
+        language = str(track.get("language") or "").strip()
+        entry: dict[str, Any] = {
+            "language": language,
+            "name": str(track.get("name") or ""),
+            "default": bool(track.get("default")),
+            "forced": bool(track.get("forced")),
+            "requested_mode": requested,
+            "mode": effective,
+            "embed_fallback": requested == "embed",
+        }
+        try:
+            response = http(url, b"", request_headers, "GET")
+            if response.status != 200:
+                raise PlaylistError(f"subtitle media playlist HTTP {response.status}", status=response.status)
+            playlist = parse_radio_media_playlist(response.body.decode("utf-8", errors="replace"), url)
+            segment_texts: list[str] = []
+            init_cache: dict[str, tuple[bytes, dict[int, dict[str, Any]]]] = {}
+            for seg in playlist.segments:
+                byte_range = (seg.offset, seg.length) if seg.ranged else None
+                raw = _fetch_range_with_retry(http, seg.uri, request_headers, byte_range, label="subtitle")
+                if seg.key is not None and seg.key.uri:
+                    material = key_fetcher(seg.key) if key_fetcher is not None else None
+                    if decrypt_fn is not None:
+                        raw = decrypt_fn(seg, raw, material)
+                    else:
+                        if material is None:
+                            raise MediaError("encrypted subtitle segment requires an FPS key", uri=sanitize_url(seg.uri))
+                        tencs: dict[int, dict[str, Any]] = {}
+                        if seg.map_uri:
+                            cache_key = f"{seg.map_uri}|{seg.map_range}"
+                            if cache_key not in init_cache:
+                                map_range = playlist_mod.parse_range(seg.map_range) if seg.map_range else None
+                                raw_init = _fetch_range_with_retry(http, seg.map_uri, request_headers, map_range, label="subtitle-init")
+                                init_cache[cache_key] = (raw_init, parse_tenc_entries(raw_init))
+                            tencs = init_cache[cache_key][1]
+                        seg_iv = parse_hex_iv(seg.key.iv) or material.iv
+                        raw = decrypt_segment(raw, material.key, tencs, seg_iv)
+                segment_texts.append(raw.decode("utf-8", errors="replace"))
+            merged = merge_webvtt_segments(segment_texts)
+            out_path = _subtitle_output_path(target, language, position, total)
+            if out_path.exists() and not overwrite:
+                raise MediaError("subtitle sidecar already exists", path=str(out_path))
+            out_path.write_text(merged, encoding="utf-8")
+            entry.update({
+                "output": str(out_path),
+                "bytes": out_path.stat().st_size,
+                "segments": len(playlist.segments),
+                "cues": merged.count("-->"),
+            })
+        except Exception as exc:  # noqa: BLE001 - a missing subtitle must not sink the AV output
+            entry["error_type"] = type(exc).__name__
+            entry["error"] = str(exc)
+        results.append(entry)
+    return results
+
+
+def record_radio_stream(    http,
     store_client,
     session,
     media_playlist_url: str,
@@ -1676,6 +1819,8 @@ def record_radio_dual_stream(
     allowed_key_servers: tuple[str, ...] | None = None,
     ffmpeg_bin: str = "ffmpeg",
     muxer: str = "python",
+    subtitle_tracks: list[dict[str, Any]] | None = None,
+    subtitles: str = DEFAULT_SUBTITLES_MODE,
 ) -> dict[str, Any]:
     """Record/download separate radio video and audio HLS tracks and mux them into one MP4.
 
@@ -1778,6 +1923,15 @@ def record_radio_dual_stream(
                 ffmpeg_bin=ffmpeg_bin,
             )
 
+    subtitle_results = download_radio_subtitles(
+        http,
+        subtitle_tracks or [],
+        target,
+        headers=media_headers,
+        overwrite=overwrite,
+        mode=subtitles,
+    )
+
     merged_keys: list[str] = []
     for uri in list(video_rec["key_uris"]) + list(audio_rec["key_uris"]):
         if uri not in merged_keys:
@@ -1797,4 +1951,5 @@ def record_radio_dual_stream(
         "key_rotations": int(video_rec["key_rotations"]) + int(audio_rec["key_rotations"]),
         "polls": max(int(video_rec["polls"]), int(audio_rec["polls"])),
         "base_decode_time": video_rec["base_decode_time"],
+        "subtitles": subtitle_results,
     }
