@@ -15,11 +15,13 @@ STORE_HOST = 'music.apple.com'
 SUPPORTED_KINDS = ('album', 'song', 'playlist', 'artist', 'music-video', 'station')
 SUPPORTED_QUALITIES = QUALITIES
 DEFAULT_NAME_TEMPLATE = '{disc}-{track:02d} {title}'
+DEFAULT_PLAYLIST_NAME_TEMPLATE = '{playlist_index:02d}. {artist} - {title}'
 DEFAULT_DIR_TEMPLATE = '{album_artist}/{album}'
 DEFAULT_PLAYLIST_DIR_TEMPLATE = 'playlists/{playlist}'
 NAME_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
     'track', 'disc', 'year', 'id', 'adam_id', 'genre',
+    'playlist_index', 'playlist', 'playlist_artist',
 })
 DIR_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
@@ -310,11 +312,21 @@ def sanitize_filename(value: str, *, max_length: int = 180) -> str:
     return cleaned
 
 
-def format_dir_name(track, *, template: str = DEFAULT_DIR_TEMPLATE) -> str:
+def format_dir_name(
+    track,
+    *,
+    template: str = DEFAULT_DIR_TEMPLATE,
+    playlist_name: str | None = None,
+    playlist_artist: str | None = None,
+) -> str:
     """Render a sanitized relative directory path from metadata and a --dir-template pattern."""
     tmpl = validate_dir_template(template)
 
     def _get(name: str, default=''):
+        if name == 'playlist' and playlist_name is not None:
+            return playlist_name
+        if name == 'playlist_artist' and playlist_artist is not None:
+            return playlist_artist
         if isinstance(track, dict):
             return track.get(name, default)
         return getattr(track, name, default)
@@ -385,10 +397,19 @@ def format_track_filename(
     *,
     template: str = DEFAULT_NAME_TEMPLATE,
     ext: str | None = None,
+    playlist_index: int | None = None,
+    playlist_name: str | None = None,
+    playlist_artist: str | None = None,
 ) -> str:
     """Render a safe track filename from metadata and a --name-template pattern."""
     tmpl = validate_name_template(template)
     def _get(name: str, default=''):
+        if name == 'playlist_index' and playlist_index is not None:
+            return playlist_index
+        if name == 'playlist' and playlist_name is not None:
+            return playlist_name
+        if name == 'playlist_artist' and playlist_artist is not None:
+            return playlist_artist
         if isinstance(track, dict):
             return track.get(name, default)
         return getattr(track, name, default)
@@ -422,6 +443,10 @@ def format_track_filename(
             return None
         return number if number > 0 else None
 
+    playlist_index_int = _as_positive_int(_get('playlist_index', None))
+    playlist_name_val = str(_get('playlist', '') or '')
+    playlist_artist_val = str(_get('playlist_artist', '') or '')
+
     if tmpl == DEFAULT_NAME_TEMPLATE:
         track_index = _as_positive_int(track_num)
         if track_index is None:
@@ -430,6 +455,9 @@ def format_track_filename(
             disc_index = _as_positive_int(disc_num) or 1
             rendered = f'{disc_index}-{track_index:02d} {title}'
     else:
+        effective_tmpl = tmpl
+        if tmpl == DEFAULT_PLAYLIST_NAME_TEMPLATE and playlist_index_int is None:
+            effective_tmpl = '{artist} - {title}'
         values = {
             'title': title,
             'artist': artist,
@@ -441,9 +469,12 @@ def format_track_filename(
             'id': adam_id,
             'adam_id': adam_id,
             'genre': genre,
+            'playlist_index': playlist_index_int,
+            'playlist': playlist_name_val,
+            'playlist_artist': playlist_artist_val,
         }
         pieces: list[str] = []
-        for literal, field_name, format_spec, conv in Formatter().parse(tmpl):
+        for literal, field_name, format_spec, conv in Formatter().parse(effective_tmpl):
             if literal:
                 pieces.append(literal)
             if field_name is None:

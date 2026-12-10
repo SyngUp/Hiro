@@ -117,6 +117,8 @@ from .tokens import scrape_developer_token
 from .urls import (
     DEFAULT_DIR_TEMPLATE,
     DEFAULT_NAME_TEMPLATE,
+    DEFAULT_PLAYLIST_DIR_TEMPLATE,
+    DEFAULT_PLAYLIST_NAME_TEMPLATE,
     StoreLink,
     format_dir_name,
     format_track_filename,
@@ -1682,6 +1684,7 @@ class Runtime:
             session_path=None, cert_path=None,
             tracks: str | None = None, overwrite: bool = False,
             name_template: str | None = None,
+            playlist_name_template: str | None = None,
             dir_template: str | None = None,
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
@@ -1743,6 +1746,8 @@ class Runtime:
         concurrency = validate_concurrency(concurrency)
         if name_template is not None:
             validate_name_template(name_template)
+        if playlist_name_template is not None:
+            validate_name_template(playlist_name_template)
         if dir_template is not None:
             validate_dir_template(dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
@@ -1791,6 +1796,7 @@ class Runtime:
                 collection_dir = _track_output_dir(
                     out_dir, selected[0], collection.kind,
                     is_default=(out is None), dir_template=dir_template,
+                    playlist_name=collection.title if collection.kind == 'playlist' else None,
                 )
             _log.info(
                 'catalog: {} {} ({}) -> {}/{} tracks via {}',
@@ -1804,13 +1810,22 @@ class Runtime:
             succeeded: list[dict] = []
             failed: list[dict] = []
             used_names: set[str] = set()
+            is_playlist_collection = collection.kind == 'playlist'
+            if is_playlist_collection and name_template is None:
+                track_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
+            else:
+                track_template = effective_template
             lease_summary = None
             try:
                 if selected:
                     self._start_lease(ctx)
                 for pos, track in enumerate(selected, 1):
                     self._renew_lease_if_needed(ctx)
-                    target = _unique_batch_target(collection_dir, track, effective_template, used_names)
+                    target = _unique_batch_target(
+                        collection_dir, track, track_template, used_names,
+                        playlist_index=pos if is_playlist_collection else None,
+                        playlist_name=collection.title if is_playlist_collection else None,
+                    )
                     _log.info(
                         'track {}/{}: id={}{} -> {}',
                         pos,
@@ -1886,7 +1901,7 @@ class Runtime:
                     'selected_tracks': len(selected),
                 },
                 'quality': quality,
-                'name_template': effective_template,
+                'name_template': track_template,
                 'output_dir': str(collection_dir),
                 'total': len(selected),
                 'succeeded_count': len(succeeded),
@@ -1972,6 +1987,7 @@ class Runtime:
         concurrency: int = DEFAULT_CONCURRENCY,
         track_limit: int = DEFAULT_RADIO_TRACK_LIMIT,
         name_template: str | None = None,
+        playlist_name_template: str | None = None,
         dir_template: str | None = None,
         fetch_lyrics: bool = True,
         source: str = 'subplayback',
@@ -1988,6 +2004,8 @@ class Runtime:
         limit_val = validate_radio_track_limit(track_limit)
         if name_template is not None:
             validate_name_template(name_template)
+        if playlist_name_template is not None:
+            validate_name_template(playlist_name_template)
         if dir_template is not None:
             validate_dir_template(dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
@@ -2131,12 +2149,17 @@ class Runtime:
                     self._start_lease(ctx)
                 for pos, track in enumerate(tracks, 1):
                     self._renew_lease_if_needed(ctx)
+                    station_playlist_naming = name_template is None and playlist_name_template is not None
+                    station_template = playlist_name_template if (name_template is None and playlist_name_template is not None) else effective_template
                     target = _unique_batch_target(
                         _track_output_dir(
                             out_dir, track, 'playlist',
                             is_default=(out is None), dir_template=dir_template,
+                            playlist_name=station_info.name if station_playlist_naming else None,
                         ),
-                        track, effective_template, local_used_names,
+                        track, station_template, local_used_names,
+                        playlist_index=pos if station_playlist_naming else None,
+                        playlist_name=station_info.name if station_playlist_naming else None,
                     )
                     _log.info(
                         'track {}/{}: id={}{} -> {}',
@@ -2493,6 +2516,7 @@ class Runtime:
                   source: str = 'subplayback', session_path=None,
                   cert_path=None, tracks: str | None = None,
                   overwrite: bool = False, name_template: str | None = None,
+                  playlist_name_template: str | None = None,
                   dir_template: str | None = None,
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
@@ -2525,6 +2549,8 @@ class Runtime:
         limit_val = validate_radio_track_limit(track_limit)
         if name_template is not None:
             validate_name_template(name_template)
+        if playlist_name_template is not None:
+            validate_name_template(playlist_name_template)
         if dir_template is not None:
             validate_dir_template(dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
@@ -2563,6 +2589,8 @@ class Runtime:
         collections: list[dict] = []
         queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
         queue_dirs: list[Path] = []
+        queue_kinds: list[str] = []
+        queue_playlists: list[str] = []
         station_links: list[StoreLink] = []
         parsed_links: list[StoreLink] = []
 
@@ -2627,16 +2655,21 @@ class Runtime:
                         track_id=track.adam_id,
                     )
                     queue.append((track_link, track.adam_id, track, track.kind))
+                    queue_kinds.append(collection.kind)
+                    queue_playlists.append(collection.title if collection.kind == 'playlist' else '')
                     queue_dirs.append(
                         _track_output_dir(
                             out_dir, track, collection.kind,
                             is_default=(out is None), dir_template=dir_template,
+                            playlist_name=collection.title if collection.kind == 'playlist' else None,
                         )
                     )
             else:
                 adam_id = link.track_id or link.resource_id
                 single_meta = self._resolve_song_meta(ctx, link, adam_id)
                 queue.append((link, adam_id, single_meta, link.kind))
+                queue_kinds.append(link.kind)
+                queue_playlists.append('')
                 queue_dirs.append(out_dir)
 
         prefetch_pairs = [
@@ -2655,8 +2688,18 @@ class Runtime:
                 self._renew_lease_if_needed(ctx)
                 title = track_meta.title if track_meta is not None else ''
                 naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                item_kind = queue_kinds[pos - 1]
+                item_playlist = item_kind == 'playlist'
+                if item_playlist and name_template is None:
+                    item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
+                else:
+                    item_template = effective_template
                 with names_lock:
-                    target = _unique_batch_target(queue_dirs[pos - 1], naming_track, effective_template, used_names)
+                    target = _unique_batch_target(
+                        queue_dirs[pos - 1], naming_track, item_template, used_names,
+                        playlist_index=pos if item_playlist else None,
+                        playlist_name=(queue_playlists[pos - 1] or None) if item_playlist else None,
+                    )
                 _log.info(
                     'track {}/{}: id={}{} -> {}',
                     pos,
@@ -3087,11 +3130,19 @@ def _track_filename(
     *,
     track: CatalogTrack | None = None,
     name_template: str | None = None,
+    playlist_index: int | None = None,
+    playlist_name: str | None = None,
+    playlist_artist: str | None = None,
 ) -> str:
     ext = '.mp4' if kind in ('music-video', 'music-videos') else '.m4a'
     if name_template is not None:
         target_track = track if track is not None else CatalogTrack(adam_id=adam_id, kind=kind)
-        return format_track_filename(target_track, template=name_template, ext=ext)
+        return format_track_filename(
+            target_track, template=name_template, ext=ext,
+            playlist_index=playlist_index,
+            playlist_name=playlist_name or None,
+            playlist_artist=playlist_artist or None,
+        )
     return f'{adam_id}{ext}'
 
 
@@ -3100,8 +3151,15 @@ def _unique_batch_target(
     track: CatalogTrack,
     name_template: str,
     used_names: set[str],
+    *,
+    playlist_index: int | None = None,
+    playlist_name: str | None = None,
+    playlist_artist: str | None = None,
 ) -> Path:
-    name = _track_filename(track.adam_id, track.kind, track=track, name_template=name_template)
+    name = _track_filename(
+        track.adam_id, track.kind, track=track, name_template=name_template,
+        playlist_index=playlist_index, playlist_name=playlist_name, playlist_artist=playlist_artist,
+    )
     key = name.lower()
     if key in used_names:
         stem, dot, ext = name.rpartition('.')
@@ -3192,12 +3250,19 @@ def _track_output_dir(
     *,
     is_default: bool,
     dir_template: str | None = None,
+    playlist_name: str | None = None,
+    playlist_artist: str | None = None,
 ) -> Path:
     """Resolve a collection track's directory, applying the album/artist template only for default output."""
     if not is_default:
         return base
     if collection_kind in ('music-video', 'music-videos'):
         return base / 'music-videos'
+    if collection_kind == 'playlist' and playlist_name:
+        template = DEFAULT_PLAYLIST_DIR_TEMPLATE if dir_template is None else dir_template
+        name = format_dir_name(track, template=template, playlist_name=playlist_name, playlist_artist=playlist_artist)
+        if name:
+            return base / name
     if collection_kind in ('album', 'artist'):
         template = DEFAULT_DIR_TEMPLATE if dir_template is None else dir_template
         name = format_dir_name(track, template=template)

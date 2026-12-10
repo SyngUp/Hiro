@@ -61,6 +61,7 @@ from .subplayback import (
 from .urls import (
     DEFAULT_DIR_TEMPLATE,
     DEFAULT_NAME_TEMPLATE,
+    DEFAULT_PLAYLIST_NAME_TEMPLATE,
     SUPPORTED_QUALITIES,
     SUPPORTED_VIDEO_QUALITIES,
     StoreLink,
@@ -888,6 +889,8 @@ def _run(args) -> int:
         kwargs['overwrite'] = True
     if getattr(args, 'name_template', None) is not None:
         kwargs['name_template'] = args.name_template
+    if getattr(args, 'playlist_name_template', None) is not None:
+        kwargs['playlist_name_template'] = validate_name_template(args.playlist_name_template)
     if getattr(args, 'dir_template', None):
         kwargs['dir_template'] = args.dir_template
     if getattr(args, 'no_metadata', False):
@@ -1028,6 +1031,8 @@ def _radio(args) -> int:
         kwargs['video_quality'] = args.video_quality
     if getattr(args, 'name_template', None):
         kwargs['name_template'] = validate_name_template(args.name_template)
+    if getattr(args, 'playlist_name_template', None):
+        kwargs['playlist_name_template'] = validate_name_template(args.playlist_name_template)
     if getattr(args, 'dir_template', None):
         kwargs['dir_template'] = args.dir_template
     if getattr(args, 'fetch_lyrics', True) is False:
@@ -1224,6 +1229,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.set_defaults(save_sidecars=True)
     run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
+    run.add_argument("--playlist-name-template", default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
     run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist collections (default: {DEFAULT_DIR_TEMPLATE}).")
     run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
@@ -1328,6 +1334,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")
     radio.add_argument("-o", "--out", default=None, help="Output file path (.m4a/.mp4) or target directory.")
     radio.add_argument("--name-template", default=None, help="Filename template for tracks-based station downloads (default: '{artist} - {title}').")
+    radio.add_argument("--playlist-name-template", default=None, help=f"Filename template for ordered playlist-style station downloads (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
     radio.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for collection output (default: {DEFAULT_DIR_TEMPLATE}).")
     radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
     radio.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")

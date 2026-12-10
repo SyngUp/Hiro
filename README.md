@@ -73,7 +73,7 @@ First-time use consists of three steps: initialize a device identity, sign in, a
 
 ### Albums and Playlists
 
-To download an entire album or playlist, specify an output directory (default file naming is `{disc}-{track:02d} {title}`; without `-o`, albums/artists go to `downloads/<album_artist>/<album>/`, while playlists and single links stay flat under `downloads/`):
+To download an entire album or playlist, specify an output directory. Default album file naming is `{disc}-{track:02d} {title}`; without `-o`, albums/artists go to `downloads/<album_artist>/<album>/`. Playlists default to `downloads/playlists/<playlist name>/` with naming `{playlist_index:02d}. {artist} - {title}` (the 1-based position within the playlist); single links stay flat under `downloads/`:
 
 ```bash
 # Download a full album into a directory
@@ -155,10 +155,11 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 ### Output Naming and Metadata
 
-For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields: `artist`, `title`, `album`, `track`, `disc`, `year`, `adam_id`. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`); playlists and single links stay flat under `downloads/`.
+For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields: `artist`, `title`, `album`, `track`, `disc`, `year`, `adam_id`. Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
+hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {title}"
 ```
 
 | Option | Description |

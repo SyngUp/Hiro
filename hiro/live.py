@@ -106,6 +106,7 @@ class CatalogTrack:
     duration_ms: int | None = None
     sample_rate: int | None = None
     bit_rate: int | None = None
+    playlist_index: int | None = None
 
     @property
     def year(self) -> str:
@@ -178,6 +179,8 @@ class CatalogTrack:
             data['sample_rate'] = self.sample_rate
         if self.bit_rate is not None:
             data['bit_rate'] = self.bit_rate
+        if self.playlist_index is not None:
+            data['playlist_index'] = self.playlist_index
         return data
 
 

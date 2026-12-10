@@ -72,7 +72,7 @@ hiro doctor
 
 ### 专辑与歌单
 
-下载整张专辑或歌单时，指定输出目录路径（默认文件命名格式为 `{disc}-{track:02d} {title}`；省略 `-o` 时专辑/艺人输出至 `downloads/<album_artist>/<album>/`，歌单与单曲直链保持 `downloads/` 平铺）：
+下载整张专辑或歌单时，指定输出目录路径。专辑默认文件命名为 `{disc}-{track:02d} {title}`；省略 `-o` 时专辑/艺人输出至 `downloads/<album_artist>/<album>/`。歌单默认输出至 `downloads/playlists/<歌单名>/`，命名格式为 `{playlist_index:02d}. {artist} - {title}`（`playlist_index` 为歌单内从 1 开始的位置）；单曲直链保持 `downloads/` 平铺：
 
 ```bash
 # 下载整张专辑至指定目录
@@ -154,10 +154,11 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 ### 输出命名与元数据
 
-批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`track`、`disc`、`year`、`adam_id`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`）；歌单与单曲直链保持 `downloads/` 平铺。
+批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`track`、`disc`、`year`、`adam_id`。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲直链保持 `downloads/` 平铺。
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
+hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {title}"
 ```
 
 | 选项 | 说明 |

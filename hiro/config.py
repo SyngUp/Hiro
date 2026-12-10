@@ -301,6 +301,11 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["name_template"] = validate_name_template(raw_tmpl)
             continue
 
+        if key == "playlist_name_template":
+            raw_pl_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["playlist_name_template"] = validate_name_template(raw_pl_tmpl)
+            continue
+
         if key == "dir_template":
             raw_dir_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["dir_template"] = validate_dir_template(raw_dir_tmpl)
