@@ -194,6 +194,9 @@ class CatalogCollection:
     title: str
     tracks: tuple[CatalogTrack, ...]
     source: str
+    artwork_url: str = ''
+    artwork_width: int = 0
+    artwork_height: int = 0
 
     def to_dict(self) -> dict:
         """Serialize collection metadata and track count into a summary dictionary."""
@@ -204,6 +207,7 @@ class CatalogCollection:
             'title': self.title,
             'catalog_source': self.source,
             'total_tracks': len(self.tracks),
+            **({'artwork_url': self.artwork_url} if self.artwork_url else {}),
         }
 
 
@@ -1060,6 +1064,10 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
                 )
             enriched.append(t)
         tracks = enriched
+    _root_art = _as_dict(root_attrs.get('artwork'))
+    _art_url = str(_root_art.get('url') or '')
+    _raw_art_w = _root_art.get('width')
+    _raw_art_h = _root_art.get('height')
     return CatalogCollection(
         kind=kind,
         resource_id=str(resource_id),
@@ -1067,6 +1075,9 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
         title=title,
         tracks=tuple(tracks),
         source='amp-catalog',
+        artwork_url=_art_url,
+        artwork_width=int(_raw_art_w) if isinstance(_raw_art_w, int) else 0,
+        artwork_height=int(_raw_art_h) if isinstance(_raw_art_h, int) else 0,
     )
 
 

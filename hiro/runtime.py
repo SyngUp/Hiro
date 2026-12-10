@@ -41,6 +41,7 @@ from .media_pipeline import (
 from . import m3u8 as playlist_mod
 from .live import (
     BUNDLE_VERSION,
+    CatalogCollection,
     CatalogTrack,
     acquire_amp_tokens,
     is_api_token_fresh,
@@ -1361,6 +1362,7 @@ class Runtime:
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
         video_quality: str = 'best',
+        write_track_cover: bool = True,
     ) -> dict:
         normalized_source = ctx['normalized_source']
         store_profile = ctx['store_profile']
@@ -1510,7 +1512,8 @@ class Runtime:
                     )
                 alac_info = _finalize_alac_output(path, quality, ctx)
                 sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
-                _write_cover_sidecar(path, meta_info, ctx)
+                if write_track_cover:
+                    _write_cover_sidecar(path, meta_info, ctx)
                 out_bytes = path.stat().st_size
                 dispatch_vmeta = extract_dispatch_verification_meta(doc)
                 declared_dur = (merged_track.duration_ms if merged_track else None) or dispatch_vmeta.get('duration_ms')
@@ -1633,7 +1636,8 @@ class Runtime:
                 )
             alac_info = _finalize_alac_output(path, quality, ctx)
             sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
-            _write_cover_sidecar(path, meta_info, ctx)
+            if write_track_cover:
+                _write_cover_sidecar(path, meta_info, ctx)
             out_bytes = path.stat().st_size
             declared_dur = resolved_track.duration_ms if resolved_track else None
             declared_sr = resolved_track.sample_rate if resolved_track else None
@@ -1815,6 +1819,10 @@ class Runtime:
             failed: list[dict] = []
             used_names: set[str] = set()
             is_playlist_collection = collection.kind == 'playlist'
+            if is_playlist_collection and selected:
+                _write_collection_cover(
+                    collection_dir, collection, ctx, artwork_size=artwork_size,
+                )
             if is_playlist_collection and name_template is None:
                 track_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
             else:
@@ -1856,6 +1864,7 @@ class Runtime:
                             faststart=faststart,
                             concurrency=concurrency,
                             video_quality=video_quality,
+                            write_track_cover=not is_playlist_collection,
                         )
                         succeeded.append({
                             'index': pos,
@@ -2710,6 +2719,15 @@ class Runtime:
                             playlist_name=collection.title if collection.kind == 'playlist' else None,
                         )
                     )
+                if collection.kind == 'playlist' and selected:
+                    _write_collection_cover(
+                        _track_output_dir(
+                            out_dir, selected[0], collection.kind,
+                            is_default=(out is None), dir_template=dir_template,
+                            playlist_name=collection.title,
+                        ),
+                        collection, ctx, artwork_size=artwork_size,
+                    )
             else:
                 adam_id = link.track_id or link.resource_id
                 single_meta = self._resolve_song_meta(ctx, link, adam_id)
@@ -2765,6 +2783,7 @@ class Runtime:
                         faststart=faststart,
                         concurrency=concurrency,
                         video_quality=video_quality,
+                        write_track_cover=not item_playlist,
                     )
                     return 'ok', {
                         'index': pos,
@@ -3076,6 +3095,52 @@ def _write_cover_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
         _log.warning('cover sidecar write failed ({}): {}', sidecar, exc)
         return None
     _log.info('cover sidecar: {}', sidecar)
+    return str(sidecar)
+
+
+def _write_collection_cover(
+    collection_dir: Path,
+    collection: CatalogCollection,
+    ctx: dict,
+    *,
+    artwork_size: int = DEFAULT_ARTWORK_SIZE,
+) -> str | None:
+    """Write a single collection ``cover.<ext>`` sidecar from the collection's own artwork.
+
+    Playlist covers are written once per collection directory; a collection without
+    its own artwork writes no cover (no per-track fallback).
+    """
+    if not bool(ctx.get('save_sidecars', False)):
+        return None
+    artwork_url = str(getattr(collection, 'artwork_url', '') or '')
+    if not artwork_url:
+        return None
+    try:
+        cached = fetch_artwork_cached(
+            COVER_CACHE,
+            ctx['traced_http'],
+            artwork_url,
+            size=artwork_size,
+            max_width=int(getattr(collection, 'artwork_width', 0) or 0),
+            max_height=int(getattr(collection, 'artwork_height', 0) or 0),
+        )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning('collection artwork fetch failed: {}', exc)
+        return None
+    if not cached:
+        return None
+    data, mime = cached
+    sidecar = Path(collection_dir) / ('cover' + _cover_sidecar_extension(mime))
+    try:
+        with sidecar.open('wb') as handle:
+            handle.write(data)
+            handle.flush()
+            if bool(ctx.get('fsync', True)):
+                os.fsync(handle.fileno())
+    except OSError as exc:
+        _log.warning('collection cover sidecar write failed ({}): {}', sidecar, exc)
+        return None
+    _log.info('playlist cover sidecar: {}', sidecar)
     return str(sidecar)
 
 
