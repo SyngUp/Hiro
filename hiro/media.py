@@ -378,46 +378,73 @@ def _senc_ivs(moof: bytes, senc: Box, *, iv_size: int = 16) -> list:
 
 
 SAMPLE_ENTRY_ALIAS = {'enca': 'mp4a', 'encv': 'avc1', 'encs': 'mp4a', 'drms': 'mp4a', 'drmi': 'avc1'}
+_STRIP_DROP_BOXES = frozenset({'sinf', 'pssh'})
+_STRIP_ENCRYPTION_GROUPS = frozenset({b'seig', b'seam'})
+_STRIP_RECURSIVE_CONTAINERS = frozenset({
+    'moov', 'trak', 'mdia', 'minf', 'stbl', 'mvex', 'edts', 'dinf', 'wave',
+})
 
 
 def strip_protection(init: bytes) -> bytes:
-    """Rewrite encrypted sample entries and ``sinf`` boxes in an init segment to clear equivalents."""
-    # A decrypted track must stop advertising encryption: a demuxer that still sees
-    # enca/encv plus sinf treats the plaintext samples as ciphertext. Box types are
-    # four bytes wide, so they are renamed in place and every offset stays valid.
-    data = bytearray(init)
-    _relabel(data, 0, len(data))
-    return bytes(data)
+    """Rewrite encrypted sample entries and strip ``sinf``/``pssh``/encryption sample groups."""
+    # A decrypted track must stop advertising encryption: remove sinf/pssh and
+    # encryption sbgp/sgpd (seig/seam) boxes instead of relabelling sinf to
+    # free inside sample entries (leaving trailing free boxes inside an alac
+    # sample entry breaks extradata extraction in strict MP4 splitters).
+    raw = bytes(init)
+    return _strip_boxes(raw, 0, len(raw))
 
 
-def _relabel(data: bytearray, start: int, end: int) -> None:
+def _is_encryption_sample_group(data: bytes, box: Box) -> bool:
+    if box.type not in ('sbgp', 'sgpd'):
+        return False
+    if box.end - box.payload_start < 8:
+        return False
+    return data[box.payload_start + 4:box.payload_start + 8] in _STRIP_ENCRYPTION_GROUPS
+
+
+def _strip_boxes(data: bytes, start: int, end: int) -> bytes:
+    parts: list[bytes] = []
     offset = start
     while offset + 8 <= end:
         size = int.from_bytes(data[offset:offset + 4], 'big')
         header = 8
         if size == 1:
             if offset + 16 > end:
-                return
+                parts.append(data[offset:end])
+                break
             size = int.from_bytes(data[offset + 8:offset + 16], 'big')
             header = 16
         elif size == 0:
             size = end - offset
         if size < header or offset + size > end:
-            return
+            parts.append(data[offset:end])
+            break
+        box_end = offset + size
         box_type = data[offset + 4:offset + 8].decode('latin-1')
         payload = offset + header
+        box = Box(type=box_type, start=offset, size=size)
+        if box_type in _STRIP_DROP_BOXES or _is_encryption_sample_group(data, box):
+            offset = box_end
+            continue
         if box_type in SAMPLE_ENTRY_ALIAS:
-            child_start = _sample_entry_child_start(bytes(data), box_type, payload, offset + size)
-            original = _frma(bytes(data), child_start, offset + size)
+            child_start = _sample_entry_child_start(data, box_type, payload, box_end)
+            original = _frma(data, child_start, box_end)
             name = (original or SAMPLE_ENTRY_ALIAS[box_type])[:4]
-            data[offset + 4:offset + 8] = name.encode('latin-1')
-            _relabel(data, child_start, offset + size)
-        elif box_type == 'sinf':
-            data[offset + 4:offset + 8] = b'free'
-        elif box_type in CONTAINERS:
-            child = payload + 8 if box_type == 'stsd' else payload
-            _relabel(data, child, offset + size)
-        offset += size
+            fixed_header = data[payload:child_start]
+            children = _strip_boxes(data, child_start, box_end)
+            parts.append(_pack_box(name.encode('latin-1'), fixed_header + children))
+        elif box_type == 'stsd' and payload + 8 <= box_end:
+            prefix = data[payload:payload + 8]
+            children = _strip_boxes(data, payload + 8, box_end)
+            parts.append(_pack_box(b'stsd', prefix + children))
+        elif box_type in _STRIP_RECURSIVE_CONTAINERS:
+            children = _strip_boxes(data, payload, box_end)
+            parts.append(_pack_box(box_type.encode('latin-1'), children))
+        else:
+            parts.append(data[offset:box_end])
+        offset = box_end
+    return b''.join(parts)
 
 
 def _frma(data: bytes, start: int, end: int) -> str:

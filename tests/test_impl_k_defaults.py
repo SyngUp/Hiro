@@ -31,6 +31,7 @@ class DefaultConstantsTests(unittest.TestCase):
             ("lyrics_format", "lrc"),
             ("save_sidecars", True),
             ("resume", True),
+            ("progressive", True),
             ("fsync", True),
         ):
             self.assertEqual(run_sig.parameters[name].default, expected, msg=name)
@@ -38,6 +39,7 @@ class DefaultConstantsTests(unittest.TestCase):
         self.assertEqual(batch_sig.parameters["song_concurrency"].default, 4)
         self.assertEqual(batch_sig.parameters["save_sidecars"].default, True)
         self.assertEqual(batch_sig.parameters["resume"].default, True)
+        self.assertEqual(batch_sig.parameters["progressive"].default, True)
         self.assertEqual(batch_sig.parameters["fsync"].default, True)
 
 
@@ -49,11 +51,13 @@ class ParserAndConfigTests(unittest.TestCase):
         self.assertEqual(a.lyrics_format, "lrc")
         self.assertEqual(a.artwork_size, 5000)
         self.assertTrue(a.resume)
+        self.assertTrue(a.progressive)
         self.assertTrue(a.fsync)
         self.assertEqual(a.song_concurrency, 4)
-        b = parser.parse_args(["run", "https://x/song/1", "--no-sidecars", "--no-resume", "--no-fsync", "--song-concurrency", "1"])
+        b = parser.parse_args(["run", "https://x/song/1", "--no-sidecars", "--no-resume", "--no-progressive", "--no-fsync", "--song-concurrency", "1"])
         self.assertFalse(b.save_sidecars)
         self.assertFalse(b.resume)
+        self.assertFalse(b.progressive)
         self.assertFalse(b.fsync)
         self.assertEqual(b.song_concurrency, 1)
         c = parser.parse_args(["run", "https://x/song/1", "--save-sidecars"])

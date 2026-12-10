@@ -211,20 +211,39 @@ _TAG_COPY_CHUNK = 8 * 1024
 _MAX_MOOV_BYTES = 64 * 1024 * 1024
 
 
-def _defragment_in_place(target: Path) -> None:
-    """Convert a fragmented MP4 file to progressive MP4 in place when it has moof boxes."""
-    from .defrag import defragment_file
+def _defragment_in_place(
+    target: Path,
+    *,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = True,
+    fsync: bool = True,
+) -> bool:
+    """Convert a fragmented MP4 file to progressive M4A/MP4 in place when it has moof boxes.
+
+    Returns ``True`` when defragmentation ran (including metadata/faststart/free-padding
+    in a single pass), or ``False`` when the file was not fragmented.
+    """
+    from .defrag import FASTSTART_FREE_PADDING_BYTES, defragment_file
 
     top_boxes = list_top_level_boxes(target)
     if not any(entry[0] == 'moof' for entry in top_boxes):
-        return
+        return False
     temporary = target.with_name(target.name + '.defrag.part')
     try:
-        defragment_file(target, temporary, overwrite=True)
+        defragment_file(
+            target,
+            temporary,
+            overwrite=True,
+            metadata=metadata,
+            faststart=faststart,
+            free_padding=FASTSTART_FREE_PADDING_BYTES if faststart else 0,
+            fsync=fsync,
+        )
         os.replace(temporary, target)
     except BaseException:
         _cleanup_part(temporary)
         raise
+    return True
 
 
 def finalize_m4a_file(
@@ -237,8 +256,14 @@ def finalize_m4a_file(
 ) -> Path:
     """Stream-remux an MP4/M4A file in place with faststart, metadata, and/or progressive defrag."""
     target = Path(path)
-    if progressive:
-        _defragment_in_place(target)
+    has_meta = metadata is not None and not metadata.is_empty()
+    if progressive and _defragment_in_place(
+        target,
+        metadata=metadata if has_meta else None,
+        faststart=faststart,
+        fsync=fsync,
+    ):
+        return target
     top = list_top_level_boxes(target)
     if not top:
         return target
@@ -252,7 +277,6 @@ def finalize_m4a_file(
             size=_moov_size,
             limit=_MAX_MOOV_BYTES,
         )
-    has_meta = metadata is not None and not metadata.is_empty()
     already_faststart = is_faststart_boxes([entry[0].encode('latin-1') for entry in top])
     if not has_meta and (not faststart or already_faststart):
         return target

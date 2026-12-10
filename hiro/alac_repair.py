@@ -34,7 +34,7 @@ import time
 from typing import Callable, Iterator
 
 from .errors import MediaError
-from .media import Box, find_path, iter_boxes
+from .media import Box, _sample_entry_child_start, find_path, iter_boxes
 
 # Known little-endian uint32 glibc heap chunk-size signatures seen in damaged escape tails.
 KNOWN_CHUNK_SIZE_LE32: frozenset[int] = frozenset({0x4010, 0x6010, 0x8010, 0x8050})
@@ -210,8 +210,7 @@ def _parse_alac_config_from_stsd(data: bytes, stsd_start: int, stsd_end: int) ->
     for entry in iter_boxes(data, stsd_start + 8, stsd_end):
         if entry.type != "alac":
             continue
-        # AudioSampleEntry has 28 fixed bytes before child boxes.
-        child_start = entry.payload_start + 28
+        child_start = _sample_entry_child_start(data, entry.type, entry.payload_start, entry.end)
         if child_start + 8 > entry.end:
             continue
         for sub in iter_boxes(data, child_start, entry.end):

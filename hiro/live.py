@@ -2494,7 +2494,9 @@ def inspect_mp4_artifact(path: Path | str) -> dict:
                                             stsd_sample_rate = sr_int
                                         # Parse ALACSpecificConfig inside nested alac box (supports >65535 Hz)
                                         try:
-                                            for sub in iter_boxes(ep, 28, len(ep)):
+                                            from .media import _sample_entry_child_start
+                                            child_off = _sample_entry_child_start(stsd_p, entry.type, entry.payload_start, entry.end) - entry.payload_start
+                                            for sub in iter_boxes(ep, child_off, len(ep)):
                                                 if sub.type == 'alac':
                                                     ap = ep[sub.payload_start:sub.end]
                                                     if len(ap) >= 28:
