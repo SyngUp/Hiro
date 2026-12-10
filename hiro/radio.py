@@ -10,6 +10,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 import time
@@ -1347,6 +1348,13 @@ def _align_dual_live_playlists(
 
 SUBTITLES_MODES = ("off", "embed", "sidecar")
 DEFAULT_SUBTITLES_MODE = "sidecar"
+_MPEGTS_CLOCK = 90000
+_MPEGTS_MOD = 1 << 33
+_MPEGTS_HALF = _MPEGTS_MOD // 2
+_VTT_TS_RE = re.compile(r"^(?:(\d{2,}):)?(\d{2}):(\d{2})\.(\d{3})$")
+_VTT_CUE_RE = re.compile(
+    r"^((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{2,}:)?\d{2}:\d{2}\.\d{3})(.*)$"
+)
 
 
 def validate_subtitles_mode(mode: str | None) -> str:
@@ -1363,33 +1371,243 @@ def validate_subtitles_mode(mode: str | None) -> str:
     return normalized
 
 
-def merge_webvtt_segments(segment_texts) -> str:
-    """Merge HLS WebVTT segment bodies into one WebVTT document.
+def _extract_init_timescale(raw_init: bytes) -> int | None:
+    """Return the first track ``mdhd`` timescale from a CMAF init segment, or ``None``."""
+    for top in iter_boxes(raw_init):
+        if top.type != "moov":
+            continue
+        moov_slice = raw_init[top.start:top.end]
+        for start, end in find_path(moov_slice, ["moov", "trak", "mdia", "mdhd"]):
+            payload = moov_slice[start:end]
+            if len(payload) < 16:
+                continue
+            version = payload[0]
+            if version == 1 and len(payload) >= 24:
+                ts = int.from_bytes(payload[20:24], "big")
+                return ts if ts > 0 else None
+            if version == 0:
+                ts = int.from_bytes(payload[12:16], "big")
+                return ts if ts > 0 else None
+    return None
 
-    Each HLS subtitle segment repeats its own ``WEBVTT`` header (and often an
-    ``X-TIMESTAMP-MAP`` line). The store's VOD VTT segments already carry absolute
-    cue timestamps, so dropping every per-segment header and joining the cue blocks
-    yields one valid, monotonically increasing document.
+
+def _media_base_pts_90k(base_decode_time: int | None, media_timescale: int | None) -> int | None:
+    """Convert an fMP4 ``base_decode_time`` into a 33-bit 90 kHz MPEG-TS clock value."""
+    if base_decode_time is None or not media_timescale or media_timescale <= 0:
+        return None
+    return ((int(base_decode_time) * _MPEGTS_CLOCK + media_timescale // 2) // media_timescale) % _MPEGTS_MOD
+
+
+def _parse_vtt_timestamp_ms(token: str) -> int | None:
+    m = _VTT_TS_RE.match(token.strip())
+    if m is None:
+        return None
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2))
+    seconds = int(m.group(3))
+    millis = int(m.group(4))
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
+
+
+def _format_vtt_timestamp_ms(ms: int) -> str:
+    if ms < 0:
+        ms = 0
+    total_s, rem_ms = divmod(ms, 1000)
+    total_m, sec = divmod(total_s, 60)
+    hours, minutes = divmod(total_m, 60)
+    return f"{hours:02d}:{minutes:02d}:{sec:02d}.{rem_ms:03d}"
+
+
+def _parse_x_timestamp_map(line: str) -> tuple[int, int] | None:
+    """Parse an RFC 8216 ``X-TIMESTAMP-MAP`` line into ``(local_ms, mpegts)``."""
+    if "=" not in line:
+        return None
+    raw_value = line.split("=", 1)[1].strip()
+    local_ms: int | None = None
+    mpegts: int | None = None
+    for part in raw_value.split(","):
+        item = part.strip()
+        if ":" not in item:
+            continue
+        key, val = item.split(":", 1)
+        upper = key.strip().upper()
+        val = val.strip()
+        if upper == "LOCAL":
+            local_ms = _parse_vtt_timestamp_ms(val)
+        elif upper == "MPEGTS":
+            try:
+                mpegts = int(val)
+            except ValueError:
+                return None
+    if local_ms is None or mpegts is None:
+        return None
+    return local_ms, mpegts
+
+
+def _rebase_vtt_ms(
+    cue_ms: int,
+    ts_map: tuple[int, int] | None,
+    media_base_pts_90k: int | None,
+) -> int:
+    if ts_map is None or media_base_pts_90k is None:
+        return cue_ms
+    local_ms, mpegts = ts_map
+    cue_pts_90k = (mpegts + (cue_ms - local_ms) * 90) % _MPEGTS_MOD
+    delta_ticks = (cue_pts_90k - media_base_pts_90k) % _MPEGTS_MOD
+    if delta_ticks >= _MPEGTS_HALF:
+        delta_ticks -= _MPEGTS_MOD
+    return int(round(delta_ticks / 90.0))
+
+
+def _is_vtt_block_start(lines: list[str], idx: int) -> bool:
+    stripped = lines[idx].strip()
+    if not stripped:
+        return False
+    if _VTT_CUE_RE.match(stripped) is not None:
+        return True
+    if stripped.startswith(("STYLE", "REGION", "NOTE")):
+        return True
+    if idx + 1 < len(lines) and _VTT_CUE_RE.match(lines[idx + 1].strip()) is not None:
+        return True
+    return False
+
+
+def merge_webvtt_segments(
+    segment_texts,
+    *,
+    media_base_pts_90k: int | None = None,
+    max_duration: float | None = None,
+) -> str:
+    """Merge HLS WebVTT segment bodies into one deduplicated WebVTT document.
+
+    When ``media_base_pts_90k`` is supplied, each segment's ``X-TIMESTAMP-MAP``
+    header (RFC 8216 Section 3.5) is applied to align cue timestamps to the
+    zero-rebased output media timeline. Duplicate cues repeated across adjacent
+    HLS segment boundaries are collapsed, and cues are ordered monotonically.
     """
-    cues: list[str] = []
+    max_ms = int(round(max_duration * 1000)) if (max_duration is not None and max_duration > 0) else None
+    header_blocks: list[str] = []
+    seen_headers: set[str] = set()
+    cues: list[tuple[int, int, str, str, str]] = []
+    seen_cues: set[tuple[int, int, str, str]] = set()
+
     for text in segment_texts:
         if not isinstance(text, str):
             text = bytes(text).decode("utf-8", errors="replace")
+        if text.startswith("\ufeff"):
+            text = text[1:]
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         index = 0
+        ts_map: tuple[int, int] | None = None
         while index < len(lines):
             stripped = lines[index].strip()
             if stripped == "":
                 index += 1
                 break
-            if stripped == "WEBVTT" or stripped.startswith("X-TIMESTAMP-MAP") or stripped.startswith("NOTE"):
+            if stripped.startswith("X-TIMESTAMP-MAP"):
+                parsed_map = _parse_x_timestamp_map(stripped)
+                if parsed_map is not None:
+                    ts_map = parsed_map
+                index += 1
+                continue
+            if stripped == "WEBVTT" or stripped.startswith(("WEBVTT ", "WEBVTT\t", "Kind:", "Language:")):
                 index += 1
                 continue
             break
-        cue = "\n".join(lines[index:]).strip("\n").strip()
-        if cue:
-            cues.append(cue)
-    body = "\n\n".join(cues)
+
+        while index < len(lines):
+            stripped = lines[index].strip()
+            if not stripped:
+                index += 1
+                continue
+            if stripped.startswith("NOTE"):
+                index += 1
+                while index < len(lines) and lines[index].strip():
+                    index += 1
+                continue
+            if stripped.startswith(("STYLE", "REGION")):
+                start_idx = index
+                index += 1
+                while index < len(lines) and lines[index].strip():
+                    index += 1
+                block = "\n".join(lines[start_idx:index]).strip()
+                if block and block not in seen_headers:
+                    seen_headers.add(block)
+                    header_blocks.append(block)
+                continue
+
+            cue_id = ""
+            m = _VTT_CUE_RE.match(stripped)
+            if m is None and index + 1 < len(lines):
+                next_match = _VTT_CUE_RE.match(lines[index + 1].strip())
+                if next_match is not None:
+                    cue_id = stripped
+                    index += 1
+                    m = next_match
+            if m is None:
+                index += 1
+                continue
+
+            raw_start = _parse_vtt_timestamp_ms(m.group(1))
+            raw_end = _parse_vtt_timestamp_ms(m.group(2))
+            settings = m.group(3).strip()
+            index += 1
+
+            # Apple's CEA-608 WebVTT packager occasionally inserts one blank line
+            # between a cue timing line and its payload text; recover that payload
+            # when the following non-empty line is not a new cue/header block.
+            if (
+                index < len(lines)
+                and not lines[index].strip()
+                and index + 1 < len(lines)
+                and lines[index + 1].strip()
+                and not _is_vtt_block_start(lines, index + 1)
+            ):
+                index += 1
+
+            payload_lines: list[str] = []
+            while index < len(lines) and lines[index].strip():
+                payload_lines.append(lines[index].rstrip())
+                index += 1
+            payload = "\n".join(payload_lines).strip("\n")
+
+            if raw_start is None or raw_end is None:
+                continue
+            start_ms = _rebase_vtt_ms(raw_start, ts_map, media_base_pts_90k)
+            end_ms = _rebase_vtt_ms(raw_end, ts_map, media_base_pts_90k)
+            if end_ms <= 0:
+                continue
+            if start_ms < 0:
+                start_ms = 0
+            if max_ms is not None:
+                if start_ms >= max_ms:
+                    continue
+                if end_ms > max_ms:
+                    end_ms = max_ms
+            if end_ms <= start_ms:
+                continue
+
+            dedup_key = (start_ms, end_ms, settings, payload)
+            if dedup_key in seen_cues:
+                continue
+            seen_cues.add(dedup_key)
+            cues.append((start_ms, end_ms, settings, cue_id, payload))
+
+    cues.sort(key=lambda item: (item[0], item[1]))
+    blocks: list[str] = list(header_blocks)
+    for start_ms, end_ms, settings, cue_id, payload in cues:
+        timing = f"{_format_vtt_timestamp_ms(start_ms)} --> {_format_vtt_timestamp_ms(end_ms)}"
+        if settings:
+            timing = f"{timing} {settings}"
+        parts = []
+        if cue_id:
+            parts.append(cue_id)
+        parts.append(timing)
+        if payload:
+            parts.append(payload)
+        blocks.append("\n".join(parts))
+
+    body = "\n\n".join(blocks)
     return "WEBVTT\n\n" + body + ("\n" if body else "")
 
 
@@ -1410,18 +1628,30 @@ def download_radio_subtitles(
     mode: str = DEFAULT_SUBTITLES_MODE,
     key_fetcher=None,
     decrypt_fn=None,
+    media_base_pts_90k: int | None = None,
+    base_decode_time: int | None = None,
+    media_timescale: int | None = None,
+    max_duration: float | None = None,
+    concurrency: int = DEFAULT_CONCURRENCY,
 ) -> list[dict[str, Any]]:
     """Download radio subtitle renditions and write sidecar ``.vtt`` files.
 
-    Plaintext WebVTT segments (the store default) are fetched and concatenated
-    directly. Encrypted/fMP4 segments reuse the CKC key plus cbcs decrypt pipeline
-    through the injectable ``key_fetcher``/``decrypt_fn`` hooks.
+    Plaintext WebVTT segments (the store default) are fetched and merged with
+    ``X-TIMESTAMP-MAP`` alignment and boundary cue deduplication. Encrypted/fMP4
+    segments reuse the CKC key plus cbcs decrypt pipeline through the injectable
+    ``key_fetcher``/``decrypt_fn`` hooks.
     """
     requested = validate_subtitles_mode(mode)
     if requested == "off" or not subtitle_tracks:
         return []
     # Pure-Python mux.py has no mov_text subtitle support, so embed falls back to sidecar.
     effective = "sidecar"
+    workers = validate_concurrency(concurrency)
+    resolved_base_pts = (
+        media_base_pts_90k
+        if media_base_pts_90k is not None
+        else _media_base_pts_90k(base_decode_time, media_timescale)
+    )
     request_headers = dict(headers or {})
     if "Accept" not in request_headers:
         request_headers["Accept"] = "*/*"
@@ -1445,13 +1675,43 @@ def download_radio_subtitles(
             if response.status != 200:
                 raise PlaylistError(f"subtitle media playlist HTTP {response.status}", status=response.status)
             playlist = parse_radio_media_playlist(response.body.decode("utf-8", errors="replace"), url)
-            segment_texts: list[str] = []
+            if playlist.endlist and max_duration is not None and max_duration > 0:
+                # Include one target_duration of slack because VTT segment cuts can
+                # lead or lag video segment boundaries by several seconds.
+                selected_segs = _select_vod_prefix(
+                    playlist.segments,
+                    max_duration + playlist.target_duration,
+                )
+            else:
+                selected_segs = list(playlist.segments)
+
+            # Pre-resolve init segments and FPS keys on the main thread before parallel fetches.
             init_cache: dict[str, tuple[bytes, dict[int, dict[str, Any]]]] = {}
-            for seg in playlist.segments:
-                byte_range = (seg.offset, seg.length) if seg.ranged else None
-                raw = _fetch_range_with_retry(http, seg.uri, request_headers, byte_range, label="subtitle")
+            key_materials: dict[str, Any] = {}
+            for seg in selected_segs:
                 if seg.key is not None and seg.key.uri:
-                    material = key_fetcher(seg.key) if key_fetcher is not None else None
+                    if seg.key.uri not in key_materials:
+                        key_materials[seg.key.uri] = key_fetcher(seg.key) if key_fetcher is not None else None
+                    if decrypt_fn is None and seg.map_uri:
+                        cache_key = f"{seg.map_uri}|{seg.map_range}"
+                        if cache_key not in init_cache:
+                            map_range = playlist_mod.parse_range(seg.map_range) if seg.map_range else None
+                            raw_init = _fetch_range_with_retry(http, seg.map_uri, request_headers, map_range, label="subtitle-init")
+                            init_cache[cache_key] = (raw_init, parse_tenc_entries(raw_init))
+
+            def _fetch_sub_seg(_idx: int, seg: RadioMediaSegment) -> bytes:
+                byte_range = (seg.offset, seg.length) if seg.ranged else None
+                return _fetch_range_with_retry(http, seg.uri, request_headers, byte_range, label="subtitle")
+
+            if workers > 1 and len(selected_segs) > 1:
+                raw_segments = iter_segments_concurrent(selected_segs, _fetch_sub_seg, concurrency=workers)
+            else:
+                raw_segments = (_fetch_sub_seg(idx, seg) for idx, seg in enumerate(selected_segs))
+
+            segment_texts: list[str] = []
+            for seg, raw in zip(selected_segs, raw_segments):
+                if seg.key is not None and seg.key.uri:
+                    material = key_materials.get(seg.key.uri)
                     if decrypt_fn is not None:
                         raw = decrypt_fn(seg, raw, material)
                     else:
@@ -1460,15 +1720,15 @@ def download_radio_subtitles(
                         tencs: dict[int, dict[str, Any]] = {}
                         if seg.map_uri:
                             cache_key = f"{seg.map_uri}|{seg.map_range}"
-                            if cache_key not in init_cache:
-                                map_range = playlist_mod.parse_range(seg.map_range) if seg.map_range else None
-                                raw_init = _fetch_range_with_retry(http, seg.map_uri, request_headers, map_range, label="subtitle-init")
-                                init_cache[cache_key] = (raw_init, parse_tenc_entries(raw_init))
                             tencs = init_cache[cache_key][1]
                         seg_iv = parse_hex_iv(seg.key.iv) or material.iv
                         raw = decrypt_segment(raw, material.key, tencs, seg_iv)
                 segment_texts.append(raw.decode("utf-8", errors="replace"))
-            merged = merge_webvtt_segments(segment_texts)
+            merged = merge_webvtt_segments(
+                segment_texts,
+                media_base_pts_90k=resolved_base_pts,
+                max_duration=max_duration,
+            )
             out_path = _subtitle_output_path(target, language, position, total)
             if out_path.exists() and not overwrite:
                 raise MediaError("subtitle sidecar already exists", path=str(out_path))
@@ -1476,7 +1736,7 @@ def download_radio_subtitles(
             entry.update({
                 "output": str(out_path),
                 "bytes": out_path.stat().st_size,
-                "segments": len(playlist.segments),
+                "segments": len(selected_segs),
                 "cues": merged.count("-->"),
             })
         except Exception as exc:  # noqa: BLE001 - a missing subtitle must not sink the AV output
@@ -1543,6 +1803,7 @@ def record_radio_stream(    http,
     polls = 0
     idle_polls = 0
     base_decode_time: int | None = None
+    media_timescale: int | None = None
     init_written = False
     is_vod = False
     target_duration_req: float | None = duration_cap
@@ -1613,8 +1874,9 @@ def record_radio_stream(    http,
         )
 
     def _write_segment(handle, seg: RadioMediaSegment, raw_seg: bytes, raw_init: bytes, tencs: dict[int, dict[str, Any]]) -> None:
-        nonlocal init_written, written_bytes, segments_recorded, recorded_duration, base_decode_time
+        nonlocal init_written, written_bytes, segments_recorded, recorded_duration, base_decode_time, media_timescale
         if not init_written:
+            media_timescale = _extract_init_timescale(raw_init)
             plain_init = strip_protection(raw_init) if tencs else raw_init
             handle.write(plain_init)
             handle.flush()
@@ -1792,6 +2054,7 @@ def record_radio_stream(    http,
         "key_rotations": key_rotations,
         "polls": polls,
         "base_decode_time": base_decode_time,
+        "media_timescale": media_timescale,
     }
 
 
@@ -1923,6 +2186,18 @@ def record_radio_dual_stream(
                 ffmpeg_bin=ffmpeg_bin,
             )
 
+    recorded_total = max(float(video_rec["duration_recorded"]), float(audio_rec["duration_recorded"]))
+    sub_base_pts_90k = _media_base_pts_90k(
+        video_rec.get("base_decode_time"),
+        video_rec.get("media_timescale"),
+    )
+    if sub_base_pts_90k is None:
+        sub_base_pts_90k = _media_base_pts_90k(
+            audio_rec.get("base_decode_time"),
+            audio_rec.get("media_timescale"),
+        )
+    sub_max_duration = recorded_total if (duration is not None or not both_vod) else None
+
     subtitle_results = download_radio_subtitles(
         http,
         subtitle_tracks or [],
@@ -1930,6 +2205,9 @@ def record_radio_dual_stream(
         headers=media_headers,
         overwrite=overwrite,
         mode=subtitles,
+        media_base_pts_90k=sub_base_pts_90k,
+        max_duration=sub_max_duration,
+        concurrency=concurrency,
     )
 
     merged_keys: list[str] = []
@@ -1943,13 +2221,14 @@ def record_radio_dual_stream(
         "is_vod": bool(video_rec["is_vod"] and audio_rec["is_vod"]),
         "dual_track": True,
         "duration_requested": video_rec["duration_requested"],
-        "duration_recorded": round(max(float(video_rec["duration_recorded"]), float(audio_rec["duration_recorded"])), 3),
+        "duration_recorded": round(recorded_total, 3),
         "segments_recorded": int(video_rec["segments_recorded"]) + int(audio_rec["segments_recorded"]),
         "video_segments": int(video_rec["segments_recorded"]),
         "audio_segments": int(audio_rec["segments_recorded"]),
         "key_uris": merged_keys,
         "key_rotations": int(video_rec["key_rotations"]) + int(audio_rec["key_rotations"]),
         "polls": max(int(video_rec["polls"]), int(audio_rec["polls"])),
-        "base_decode_time": video_rec["base_decode_time"],
+        "base_decode_time": video_rec.get("base_decode_time"),
+        "media_timescale": video_rec.get("media_timescale"),
         "subtitles": subtitle_results,
     }

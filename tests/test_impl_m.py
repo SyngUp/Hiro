@@ -89,6 +89,80 @@ class MergeTests(unittest.TestCase):
     def test_merge_empty_list(self) -> None:
         self.assertEqual(radio.merge_webvtt_segments([]), "WEBVTT\n\n")
 
+    def test_merge_rebase_x_timestamp_map_table(self) -> None:
+        mod = 1 << 33
+        cases = [
+            (
+                "trimmed_live_vod_64bit_tfdt",
+                "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:453298512\n\n21:35:52.599 --> 21:35:56.737\n>> This feeling.\n",
+                radio._media_base_pts_90k(4623868080506, 30000),
+                None,
+                "00:00:13.582 --> 00:00:17.720\n>> This feeling.",
+            ),
+            (
+                "standard_vod_zero_shift",
+                "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:900000\n\n00:00:05.000 --> 00:00:08.500\nhello\n",
+                radio._media_base_pts_90k(300000, 30000),
+                None,
+                "00:00:05.000 --> 00:00:08.500\nhello",
+            ),
+            (
+                "reversed_attrs_nonzero_local_and_mmss",
+                "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:01:00.000\n\n01:02.500 --> 01:04.000\nshort\n",
+                900000,
+                None,
+                "00:00:02.500 --> 00:00:04.000\nshort",
+            ),
+            (
+                "mpegts_33bit_wraparound",
+                f"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:{mod - 900000}\n\n00:00:25.000 --> 00:00:28.000\nwrapped\n",
+                mod - 900000,
+                None,
+                "00:00:25.000 --> 00:00:28.000\nwrapped",
+            ),
+            (
+                "pre_start_cue_clamped_and_max_duration_clipped",
+                "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n"
+                "00:00:01.000 --> 00:00:04.000\nbefore\n\n"
+                "00:00:08.000 --> 00:00:12.000\nspans-zero\n\n"
+                "00:00:28.000 --> 00:00:34.000\nclipped-end\n\n"
+                "00:00:40.000 --> 00:00:42.000\npast-cap\n",
+                900000,
+                20.0,
+                "00:00:00.000 --> 00:00:02.000\nspans-zero\n\n00:00:18.000 --> 00:00:20.000\nclipped-end",
+            ),
+        ]
+        for label, seg, base_pts, max_dur, expected in cases:
+            with self.subTest(label=label):
+                merged = radio.merge_webvtt_segments(
+                    [seg],
+                    media_base_pts_90k=base_pts,
+                    max_duration=max_dur,
+                )
+                self.assertEqual(merged, f"WEBVTT\n\n{expected}\n")
+
+    def test_merge_dedup_sort_settings_style_and_blank_line_payload(self) -> None:
+        seg1 = (
+            "\ufeffWEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:453298512\n\n"
+            "STYLE\n::cue { color: white; }\n\n"
+            "21:36:49.890 --> 21:36:55.896\n[cheering]\n\n"
+        )
+        seg2 = (
+            "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:453298512\n\n"
+            "STYLE\n::cue { color: white; }\n\n"
+            "21:36:49.890 --> 21:36:55.896\n[cheering]\n\n"
+            "21:36:49.690 --> 21:36:59.533 align:middle line:-3\n\n♪\n♪ ♪\n\n"
+            "21:36:59.933 --> 21:37:05.939\n♪ [instrumental]\n\n"
+        )
+        base_pts = radio._media_base_pts_90k(4623868080506, 30000)
+        merged = radio.merge_webvtt_segments([seg1, seg2], media_base_pts_90k=base_pts)
+        self.assertEqual(merged.count("STYLE"), 1)
+        self.assertEqual(merged.count("[cheering]"), 1)
+        self.assertEqual(merged.count("-->"), 3)
+        self.assertIn("00:01:10.673 --> 00:01:20.516 align:middle line:-3\n♪\n♪ ♪", merged)
+        # Sorted monotonically: 00:01:10.673 appears before 00:01:10.873.
+        self.assertLess(merged.index("00:01:10.673"), merged.index("00:01:10.873"))
+
 
 PLAYLIST_PLAIN = "\n".join([
     "#EXTM3U",
@@ -183,6 +257,57 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(seen.get("key_uri"), "skd://linear/seg-key")
             self.assertEqual(res[0].get("error_type"), None)
             self.assertIn("encrypted", Path(res[0]["output"]).read_text(encoding="utf-8"))
+
+    def test_download_rebases_and_slices_vod_by_max_duration(self) -> None:
+        playlist = "\n".join([
+            "#EXTM3U",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            "#EXT-X-TARGETDURATION:6",
+            "#EXTINF:6,",
+            "seg_0.vtt",
+            "#EXTINF:6,",
+            "seg_1.vtt",
+            "#EXTINF:6,",
+            "seg_2.vtt",
+            "#EXTINF:6,",
+            "seg_3.vtt",
+            "#EXTINF:6,",
+            "seg_4.vtt",
+            "#EXT-X-ENDLIST",
+        ])
+        fetched: list[str] = []
+
+        def fake_fetch(_http, url, *a, **k):
+            name = url.rsplit("/", 1)[-1]
+            fetched.append(name)
+            if name == "seg_0.vtt":
+                return b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:453298512\n\n21:35:41.017 --> 21:35:45.017\nfirst\n"
+            if name == "seg_1.vtt":
+                return b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:453298512\n\n21:35:41.017 --> 21:35:45.017\nfirst\n\n21:35:50.017 --> 21:35:53.017\nsecond\n"
+            return b"WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:453298512\n\n21:36:10.017 --> 21:36:12.017\nlate\n"
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            http = _http_for_playlist(playlist.encode())
+            with patch("hiro.radio._fetch_range_with_retry", side_effect=fake_fetch):
+                res = radio.download_radio_subtitles(
+                    http,
+                    [{"url": "https://cdn.example/vtt/index.m3u8", "language": "en"}],
+                    tmp / "episode.mp4",
+                    overwrite=True,
+                    base_decode_time=4623868080506,
+                    media_timescale=30000,
+                    max_duration=12.0,
+                    concurrency=2,
+                )
+            # 12s cap + 6s target_duration slack -> fetches only 3 of 5 segments.
+            self.assertEqual(sorted(fetched), ["seg_0.vtt", "seg_1.vtt", "seg_2.vtt"])
+            self.assertEqual(res[0]["segments"], 3)
+            body = Path(res[0]["output"]).read_text(encoding="utf-8")
+            self.assertIn("00:00:02.000 --> 00:00:06.000\nfirst", body)
+            self.assertIn("00:00:11.000 --> 00:00:12.000\nsecond", body)
+            self.assertEqual(body.count("first"), 1)
+            self.assertNotIn("late", body)
 
 
 class WiringTests(unittest.TestCase):

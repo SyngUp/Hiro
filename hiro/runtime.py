@@ -2668,6 +2668,11 @@ class Runtime:
                 initial_playlist=resolved.direct_playlist,
             )
             if subtitle_tracks:
+                sub_max_duration = (
+                    float(rec['duration_recorded'])
+                    if (duration_val is not None or not rec.get('is_vod'))
+                    else None
+                )
                 rec['subtitles'] = download_radio_subtitles(
                     http,
                     subtitle_tracks,
@@ -2675,6 +2680,10 @@ class Runtime:
                     headers={'User-Agent': ua, 'Accept': '*/*'},
                     overwrite=overwrite,
                     mode=subtitles_mode,
+                    base_decode_time=rec.get('base_decode_time'),
+                    media_timescale=rec.get('media_timescale'),
+                    max_duration=sub_max_duration,
+                    concurrency=concurrency_val,
                 )
         actual_info = inspect_mp4_artifact(target)
         _log.info(
