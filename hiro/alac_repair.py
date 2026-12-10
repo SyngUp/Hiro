@@ -213,9 +213,15 @@ def _parse_alac_config_from_stsd(data: bytes, stsd_start: int, stsd_end: int) ->
         child_start = _sample_entry_child_start(data, entry.type, entry.payload_start, entry.end)
         if child_start + 8 > entry.end:
             continue
+        alac_boxes: list[Box] = []
         for sub in iter_boxes(data, child_start, entry.end):
-            if sub.type != "alac":
-                continue
+            if sub.type == "alac":
+                alac_boxes.append(sub)
+            elif sub.type == "wave":
+                for nested in iter_boxes(data, sub.payload_start, sub.end):
+                    if nested.type == "alac":
+                        alac_boxes.append(nested)
+        for sub in alac_boxes:
             pl = data[sub.payload_start:sub.end]
             if len(pl) >= 28:
                 cfg_bytes = pl[4:28]

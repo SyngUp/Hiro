@@ -22,6 +22,7 @@ from .log import format_bytes, get_logger, sanitize_url
 from .media import (
     FASTSTART_HEAD_TYPES,
     TrackMetadata,
+    _iter_raw_boxes,
     _patch_moov_chunk_offsets,
     decrypt_classic_mp4,
     decrypt_fragment,
@@ -349,6 +350,36 @@ def finalize_m4a_file(
     return target
 
 
+def _shift_segment_base_offsets(segment: bytes, delta: int) -> bytes:
+    """Shift explicit ``tfhd.base_data_offset`` values in a segment by ``delta`` bytes."""
+    if delta == 0 or not segment:
+        return segment
+    data: bytearray | None = None
+    for b_type, _b_start, b_payload, b_end in _iter_raw_boxes(segment, 0, len(segment)):
+        if b_type != b'moof':
+            continue
+        for c_type, _c_start, c_payload, c_end in _iter_raw_boxes(segment, b_payload, b_end):
+            if c_type != b'traf':
+                continue
+            for t_type, _t_start, t_payload, t_end in _iter_raw_boxes(segment, c_payload, c_end):
+                if t_type != b'tfhd' or t_end - t_payload < 16:
+                    continue
+                flags = int.from_bytes(segment[t_payload + 1:t_payload + 4], 'big')
+                if flags & 0x000001:
+                    old_off = int.from_bytes(segment[t_payload + 8:t_payload + 16], 'big')
+                    new_off = old_off + delta
+                    if new_off < 0:
+                        raise MediaError(
+                            'shifted tfhd base_data_offset is negative',
+                            old_offset=old_off,
+                            delta=delta,
+                        )
+                    if data is None:
+                        data = bytearray(segment)
+                    data[t_payload + 8:t_payload + 16] = new_off.to_bytes(8, 'big')
+    return bytes(data) if data is not None else segment
+
+
 def write_plaintext_stream(
     path,
     init: bytes,
@@ -384,6 +415,7 @@ def write_plaintext_stream(
             total = None
     step = max(1, (total + 3) // 4) if (total is not None and total > 0) else 5
     init_out = strip_protection(init) if strip else init
+    init_delta = len(init_out) - len(init)
     written_bytes = len(init_out)
     count = 0
     last_logged = 0
@@ -398,6 +430,8 @@ def write_plaintext_stream(
                 else:
                     seg_key, seg_iv = key, iv
                 plain = decrypt_segment(segment, seg_key, tencs, seg_iv)
+                if init_delta != 0:
+                    plain = _shift_segment_base_offsets(plain, init_delta)
                 handle.write(plain)
                 handle.flush()
                 written_bytes += len(plain)

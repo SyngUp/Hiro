@@ -1905,6 +1905,8 @@ class Runtime:
                 source=source,
                 lease=lease,
                 muxer=muxer,
+                progressive=progressive,
+                resume=resume,
                 subtitles=subtitles,
             )
         quality = validate_quality(quality)
@@ -2165,6 +2167,8 @@ class Runtime:
         lease: bool = False,
         used_names: set[str] | None = None,
         muxer: str = 'none',
+        progressive: bool = True,
+        resume: bool = True,
         subtitles: str = 'sidecar',
     ) -> dict:
         """Resolve any Apple Music ``ra.`` station (tracks queue, VOD episode, or live stream)."""
@@ -2195,6 +2199,8 @@ class Runtime:
             skip_precheck=skip_precheck,
             lease=lease,
         )
+        ctx['progressive'] = bool(progressive)
+        ctx['resume'] = bool(resume)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
@@ -3031,6 +3037,8 @@ class Runtime:
                     lease=lease,
                     used_names=used_names,
                     muxer=muxer,
+                    progressive=progressive,
+                    resume=resume,
                     subtitles=subtitles_mode,
                 )
                 raw_ctrl = station_res.get('control_requests')

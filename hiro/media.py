@@ -21,11 +21,12 @@ class Box:
     type: str
     start: int
     size: int
+    header_size: int = 8
 
     @property
     def payload_start(self) -> int:
-        """Return the byte offset immediately following the 8-byte box header."""
-        return self.start + 8
+        """Return the byte offset immediately following the box header (8 or 16 bytes)."""
+        return self.start + self.header_size
 
     @property
     def end(self) -> int:
@@ -50,7 +51,7 @@ def iter_boxes(data: bytes, start: int = 0, end: int | None = None):
             size = end - offset
         if size < header or offset + size > end:
             raise MediaError('malformed box', box=box_type, offset=offset, size=size)
-        yield Box(type=box_type, start=offset, size=size)
+        yield Box(type=box_type, start=offset, size=size, header_size=header)
         offset += size
 
 
@@ -423,7 +424,7 @@ def _strip_boxes(data: bytes, start: int, end: int) -> bytes:
         box_end = offset + size
         box_type = data[offset + 4:offset + 8].decode('latin-1')
         payload = offset + header
-        box = Box(type=box_type, start=offset, size=size)
+        box = Box(type=box_type, start=offset, size=size, header_size=header)
         if box_type in _STRIP_DROP_BOXES or _is_encryption_sample_group(data, box):
             offset = box_end
             continue

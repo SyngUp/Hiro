@@ -1,9 +1,10 @@
 """Pure-Python fragmented MP4 to progressive M4A/MP4 conversion (bounded memory).
 
 Rebuild stts/stsc/stsz/stco (or co64) sample tables from fragmented moof/trun
-metadata, drop mvex and encryption sample groups (seig/seam), clean and collapse
-duplicate stsd sample entries, normalize ALAC sample-entry headers, rewrite
-audio ftyp to ``M4A ``, and emit canonical faststart layout
+(and any initial moov/stbl) metadata, drop mvex and encryption sample groups
+(seig/seam), clean and collapse identical stsd sample entries, normalize ALAC
+v0/v1 sample-entry headers, rewrite audio ftyp to ``M4A ``, preserve tfdt
+timeline offsets, and emit canonical faststart layout
 (``ftyp -> moov -> free(16 KiB) -> mdat``) with bit-identical media samples,
 no re-encode, and no external binaries.
 """
@@ -19,6 +20,7 @@ from typing import Any, Callable
 from .errors import MediaError
 from .media import (
     TrackMetadata,
+    _boxes_fill_exactly,
     _iter_raw_boxes,
     _pack_box,
     _sample_entry_child_start,
@@ -38,7 +40,6 @@ _I32_MIN = -(1 << 31)
 _I32_MAX = (1 << 31) - 1
 _ENCRYPTION_GROUPING_TYPES = frozenset({b"seig", b"seam"})
 _FRAGMENTED_MAJOR_BRANDS = frozenset({b"iso5", b"iso6", b"cmfc", b"dash", b"hlsf"})
-_AUDIO_SAMPLE_ENTRY_TYPES = frozenset({b"alac", b"mp4a", b"ec-3", b"ac-3", b"ac-4", b"mlpa", b"Opus", b"fLaC"})
 _SAMPLE_ENTRY_DROP_CHILDREN = frozenset({b"sinf", b"free", b"pssh"})
 
 AudioFallback = dict
@@ -104,7 +105,7 @@ def trak_track_id(trak: bytes) -> int:
     return _read_uint(payload, off, 4)
 
 
-def _trak_mdhd(trak: bytes):
+def _trak_mdhd_payload(trak: bytes) -> bytes | None:
     mdia_span = find_child(trak, b"mdia")
     if mdia_span is None:
         return None
@@ -112,7 +113,7 @@ def _trak_mdhd(trak: bytes):
     mdhd_span = find_child(mdia, b"mdhd")
     if mdhd_span is None:
         return None
-    return mdia[mdhd_span[1]:mdhd_span[3]]
+    return bytes(mdia[mdhd_span[2]:mdhd_span[3]])
 
 
 def trak_handler_type(trak: bytes) -> bytes:
@@ -131,11 +132,10 @@ def trak_handler_type(trak: bytes) -> bytes:
 
 
 def trak_timescale(trak: bytes) -> int:
-    """Return the media timescale from a trak mdhd box."""
-    mdhd = _trak_mdhd(trak)
-    if mdhd is None:
+    """Return the media timescale from a trak mdhd box (handling 32- and 64-bit box headers)."""
+    payload = _trak_mdhd_payload(trak)
+    if payload is None or not payload:
         return 0
-    payload = mdhd[8:]
     version = payload[0]
     off = 20 if version == 1 else 12
     if len(payload) < off + 4:
@@ -155,9 +155,9 @@ def parse_mvhd(moov: bytes) -> tuple[int, int]:
     return _read_uint(payload, 12, 4), _read_uint(payload, 16, 4)
 
 
-def parse_trex_defaults(moov: bytes) -> dict[int, tuple[int, int, int]]:
-    """Return per-track (default_duration, default_size, default_flags) from mvex trex boxes."""
-    defaults: dict[int, tuple[int, int, int]] = {}
+def parse_trex_defaults(moov: bytes) -> dict[int, tuple[int, int, int, int]]:
+    """Return per-track (default_desc_index, default_duration, default_size, default_flags) from mvex trex boxes."""
+    defaults: dict[int, tuple[int, int, int, int]] = {}
     span = find_child(moov, b"mvex")
     if span is None:
         return defaults
@@ -169,10 +169,11 @@ def parse_trex_defaults(moov: bytes) -> dict[int, tuple[int, int, int]]:
         if len(payload) < 24:
             continue
         track_id = _read_uint(payload, 4, 4)
+        desc_index = _read_uint(payload, 8, 4)
         duration = _read_uint(payload, 12, 4)
         size = _read_uint(payload, 16, 4)
         flags = _read_uint(payload, 20, 4)
-        defaults[track_id] = (duration, size, flags)
+        defaults[track_id] = (desc_index, duration, size, flags)
     return defaults
 
 
@@ -225,11 +226,15 @@ def _build_progressive_ftyp(orig_ftyp: bytes, tracks: list[_Track]) -> bytes:
 
 def _patch_mvhd_duration(box: bytes, duration: int) -> bytes:
     data = bytearray(box)
-    version = data[8]
+    top = list(_iter_raw_boxes(data, 0, len(data)))
+    if not top:
+        return box
+    ps = top[0][2]
+    version = data[ps]
     if version == 1:
-        struct.pack_into(">Q", data, 8 + 24, duration)
+        struct.pack_into(">Q", data, ps + 24, duration)
     else:
-        struct.pack_into(">I", data, 8 + 16, duration)
+        struct.pack_into(">I", data, ps + 16, duration)
     return bytes(data)
 
 
@@ -389,9 +394,27 @@ def _resolve_edts(
     media_timescale: int,
     in_movie_timescale: int,
     out_movie_timescale: int,
+    *,
+    initial_tfdt: int = 0,
 ) -> tuple[bytes | None, int | None]:
     edts_span = find_child(trak, b"edts")
+    start_movie_ticks = (
+        _mul_div_round(initial_tfdt, out_movie_timescale, media_timescale)
+        if initial_tfdt > 0 and media_timescale > 0 and out_movie_timescale > 0
+        else 0
+    )
+    media_movie_dur = (
+        _mul_div_round(media_duration, out_movie_timescale, media_timescale)
+        if media_timescale > 0 and out_movie_timescale > 0
+        else media_duration
+    )
     if edts_span is None:
+        if start_movie_ticks > 0:
+            entries = [
+                (start_movie_ticks, -1, 1, 0),
+                (media_movie_dur, 0, 1, 0),
+            ]
+            return _encode_edts(0, entries), start_movie_ticks + media_movie_dur
         return None, None
     edts = bytes(trak[edts_span[1]:edts_span[3]])
     parsed = _parse_elst(edts)
@@ -399,9 +422,18 @@ def _resolve_edts(
         return edts, None
     flags, entries = parsed
     if not entries:
+        if start_movie_ticks > 0:
+            synth = [
+                (start_movie_ticks, -1, 1, 0),
+                (media_movie_dur, 0, 1, 0),
+            ]
+            return _encode_edts(flags, synth), start_movie_ticks + media_movie_dur
         return edts, None
     resolved: list[tuple[int, int, int, int]] = []
     total_edit = 0
+    if start_movie_ticks > 0 and entries[0][1] != -1:
+        resolved.append((start_movie_ticks, -1, 1, 0))
+        total_edit += start_movie_ticks
     for seg_dur, media_time, rate_int, rate_frac in entries:
         if media_time >= 0 and seg_dur == 0:
             pres_media = max(0, media_duration - media_time)
@@ -414,8 +446,13 @@ def _resolve_edts(
 
 
 def _normalize_alac_entry_header(entry_payload: bytearray, child_start: int) -> None:
-    """Align ALAC AudioSampleEntry sample_size and sample_rate with the alac cookie (AMDL/FFmpeg)."""
+    """Align ALAC v0/v1 AudioSampleEntry sample_size and sample_rate with the alac cookie."""
     if len(entry_payload) < 28 or child_start >= len(entry_payload):
+        return
+    # QuickTime SoundDescription v2 mandates legacy sampleSize=16 and sampleRate=1.0
+    # in the fixed v0 prefix; modifying them violates the v2 format specification.
+    version = _read_uint(entry_payload, 8, 2)
+    if version == 2:
         return
     cookie: bytes | None = None
     try:
@@ -448,31 +485,31 @@ def _normalize_alac_entry_header(entry_payload: bytearray, child_start: int) -> 
 
 
 def _clean_sample_entry(entry_bytes: bytes) -> bytes:
-    """Strip stray sinf/free/pssh children from a sample entry and normalize ALAC headers."""
+    """Strip stray sinf/free/pssh child boxes from a sample entry and normalize ALAC v0/v1 headers."""
     top = list(_iter_raw_boxes(entry_bytes, 0, len(entry_bytes)))
     if not top:
         return entry_bytes
     bt, _start, payload_start, end = top[0]
     entry_type = bt.decode("latin-1")
     child_start = _sample_entry_child_start(entry_bytes, entry_type, payload_start, end)
+    # Only rewrite child boxes when the tail parses as an exact run of complete boxes;
+    # otherwise leave non-AV sample entries (e.g. mett NUL-terminated MIME) verbatim.
+    if child_start >= end or not _boxes_fill_exactly(entry_bytes, child_start, end):
+        return entry_bytes
     fixed = bytearray(entry_bytes[payload_start:child_start])
     children = bytearray()
-    if child_start < end:
-        try:
-            for cbt, cs, cps, ce in _iter_raw_boxes(entry_bytes, child_start, end):
-                if cbt in _SAMPLE_ENTRY_DROP_CHILDREN:
+    for cbt, cs, cps, ce in _iter_raw_boxes(entry_bytes, child_start, end):
+        if cbt in _SAMPLE_ENTRY_DROP_CHILDREN:
+            continue
+        if cbt == b"wave" and _boxes_fill_exactly(entry_bytes, cps, ce):
+            wave_kids = bytearray()
+            for wbt, ws, _wps, we in _iter_raw_boxes(entry_bytes, cps, ce):
+                if wbt in _SAMPLE_ENTRY_DROP_CHILDREN:
                     continue
-                if cbt == b"wave":
-                    wave_kids = bytearray()
-                    for wbt, ws, _wps, we in _iter_raw_boxes(entry_bytes, cps, ce):
-                        if wbt in _SAMPLE_ENTRY_DROP_CHILDREN:
-                            continue
-                        wave_kids += entry_bytes[ws:we]
-                    children += _pack_box(b"wave", bytes(wave_kids))
-                else:
-                    children += entry_bytes[cs:ce]
-        except MediaError:
-            children = bytearray(entry_bytes[child_start:end])
+                wave_kids += entry_bytes[ws:we]
+            children += _pack_box(b"wave", bytes(wave_kids))
+        else:
+            children += entry_bytes[cs:ce]
     rebuilt_payload = bytearray(fixed) + children
     if bt == b"alac":
         _normalize_alac_entry_header(rebuilt_payload, len(fixed))
@@ -480,7 +517,7 @@ def _clean_sample_entry(entry_bytes: bytes) -> bytes:
 
 
 def _clean_and_collapse_stsd(stsd: bytes) -> tuple[bytes, bool]:
-    """Clean sample entries and collapse Apple CMAF duplicate entries down to one."""
+    """Clean sample entries and collapse identical entries down to one."""
     top = list(_iter_raw_boxes(stsd, 0, len(stsd)))
     if not top:
         return stsd, False
@@ -493,13 +530,9 @@ def _clean_and_collapse_stsd(stsd: bytes) -> tuple[bytes, bool]:
         return stsd, False
     cleaned = [_clean_sample_entry(entry) for entry in raw_entries]
     collapsed = len(cleaned) == 1
-    if len(cleaned) > 1:
-        first_type = cleaned[0][4:8]
-        if all(entry == cleaned[0] for entry in cleaned) or (
-            first_type in _AUDIO_SAMPLE_ENTRY_TYPES and all(entry[4:8] == first_type for entry in cleaned)
-        ):
-            cleaned = [cleaned[0]]
-            collapsed = True
+    if len(cleaned) > 1 and all(entry == cleaned[0] for entry in cleaned):
+        cleaned = [cleaned[0]]
+        collapsed = True
     payload = version_flags + _u32(len(cleaned)) + b"".join(cleaned)
     return _pack_box(b"stsd", payload), collapsed
 
@@ -554,11 +587,12 @@ def _make_ctts(offsets: list[int]) -> bytes:
     return _full_box(b"ctts", version, 0, payload)
 
 
-def _make_stsc(chunks: list[dict[str, int]], desc_index: int = 1) -> bytes:
+def _make_stsc(chunks: list[dict[str, int]], force_desc_index: int | None = None) -> bytes:
     entries: list[tuple[int, int, int]] = []
     for index, chunk in enumerate(chunks, start=1):
-        if not entries or entries[-1][1] != chunk["count"]:
-            entries.append((index, chunk["count"], desc_index))
+        desc = force_desc_index if force_desc_index is not None else chunk.get("desc_index", 1)
+        if not entries or entries[-1][1] != chunk["count"] or entries[-1][2] != desc:
+            entries.append((index, chunk["count"], desc))
     payload = _u32(len(entries))
     for first, count, desc in entries:
         payload += _u32(first) + _u32(count) + _u32(desc)
@@ -586,14 +620,144 @@ class _Track:
         self.timescale = timescale
         self.fallback_duration = fallback_duration
         self.handler = handler
-        # Each sample: (offset, size, duration, cto, sync, frag_index)
-        self.samples: list[tuple[int, int, int, int, bool, int]] = []
+        # Each sample: (offset, size, duration, cto, sync, frag_index, desc_index)
+        self.samples: list[tuple[int, int, int, int, bool, int, int]] = []
         self.rels: list[int] = []
         self.media_duration = 0
         self.movie_duration = 0
         self.edts_box: bytes | None = None
-        self.desc_index = 1
+        self.initial_moov_samples = 0
+        self.initial_tfdt: int | None = None
         self.sync = True
+
+
+def _collect_initial_moov_samples(buf: Any, track: _Track, next_frag_index: int) -> int:
+    """Collect any samples already stored in a hybrid MP4's initial moov/stbl."""
+    mdia_span = find_child(track.trak, b"mdia")
+    if mdia_span is None:
+        return next_frag_index
+    mdia = bytes(track.trak[mdia_span[1]:mdia_span[3]])
+    minf_span = find_child(mdia, b"minf")
+    if minf_span is None:
+        return next_frag_index
+    minf = bytes(mdia[minf_span[1]:minf_span[3]])
+    stbl_span = find_child(minf, b"stbl")
+    if stbl_span is None:
+        return next_frag_index
+    stbl = bytes(minf[stbl_span[1]:stbl_span[3]])
+
+    stsz_span = find_child(stbl, b"stsz")
+    stsc_span = find_child(stbl, b"stsc")
+    stco_span = find_child(stbl, b"stco")
+    co64_span = find_child(stbl, b"co64")
+    if not (stsz_span and stsc_span and (stco_span or co64_span)):
+        return next_frag_index
+
+    stsz_pl = stbl[stsz_span[2]:stsz_span[3]]
+    if len(stsz_pl) < 12:
+        return next_frag_index
+    uniform_size, sample_count = struct.unpack_from(">II", stsz_pl, 4)
+    if sample_count == 0:
+        return next_frag_index
+    if uniform_size:
+        sizes = [uniform_size] * sample_count
+    else:
+        if 12 + sample_count * 4 > len(stsz_pl):
+            raise MediaError("truncated initial stsz table", count=sample_count)
+        sizes = list(struct.unpack_from(f">{sample_count}I", stsz_pl, 12))
+
+    # stts durations
+    durations: list[int] = []
+    stts_span = find_child(stbl, b"stts")
+    if stts_span is not None:
+        stts_pl = stbl[stts_span[2]:stts_span[3]]
+        if len(stts_pl) >= 8:
+            run_count = _read_uint(stts_pl, 4, 4)
+            pos = 8
+            for _ in range(run_count):
+                if pos + 8 > len(stts_pl):
+                    break
+                rc, rd = struct.unpack_from(">II", stts_pl, pos)
+                pos += 8
+                durations.extend([rd] * rc)
+    while len(durations) < sample_count:
+        durations.append(track.fallback_duration)
+
+    # optional ctts
+    ctos = [0] * sample_count
+    ctts_span = find_child(stbl, b"ctts")
+    if ctts_span is not None:
+        ctts_pl = stbl[ctts_span[2]:ctts_span[3]]
+        if len(ctts_pl) >= 8:
+            cver = ctts_pl[0]
+            ccount = _read_uint(ctts_pl, 4, 4)
+            pos = 8
+            idx = 0
+            for _ in range(ccount):
+                if pos + 8 > len(ctts_pl):
+                    break
+                rc = _read_uint(ctts_pl, pos, 4)
+                off_val = int.from_bytes(ctts_pl[pos + 4:pos + 8], "big", signed=(cver == 1))
+                pos += 8
+                for _ in range(rc):
+                    if idx >= sample_count:
+                        break
+                    ctos[idx] = off_val
+                    idx += 1
+
+    # optional stss
+    sync_set: set[int] | None = None
+    stss_span = find_child(stbl, b"stss")
+    if stss_span is not None:
+        stss_pl = stbl[stss_span[2]:stss_span[3]]
+        if len(stss_pl) >= 8:
+            scount = _read_uint(stss_pl, 4, 4)
+            if 8 + scount * 4 <= len(stss_pl):
+                sync_set = set(struct.unpack_from(f">{scount}I", stss_pl, 8))
+
+    # stco / co64 chunk offsets
+    if stco_span is not None:
+        co_pl = stbl[stco_span[2]:stco_span[3]]
+        chunk_count = _read_uint(co_pl, 4, 4)
+        chunk_offsets = list(struct.unpack_from(f">{chunk_count}I", co_pl, 8))
+    else:
+        assert co64_span is not None
+        co_pl = stbl[co64_span[2]:co64_span[3]]
+        chunk_count = _read_uint(co_pl, 4, 4)
+        chunk_offsets = list(struct.unpack_from(f">{chunk_count}Q", co_pl, 8))
+
+    stsc_pl = stbl[stsc_span[2]:stsc_span[3]]
+    stsc_count = _read_uint(stsc_pl, 4, 4)
+    if stsc_count <= 0:
+        return next_frag_index
+    stsc_entries = [struct.unpack_from(">III", stsc_pl, 8 + 12 * i) for i in range(stsc_count)]
+
+    buf_len = len(buf)
+    sample_idx = 0
+    ent_idx = 0
+    for chunk_idx, chunk_off in enumerate(chunk_offsets):
+        chunk_num = chunk_idx + 1
+        while ent_idx + 1 < len(stsc_entries) and chunk_num >= stsc_entries[ent_idx + 1][0]:
+            ent_idx += 1
+        spc = stsc_entries[ent_idx][1]
+        desc_index = stsc_entries[ent_idx][2] or 1
+        off = chunk_off
+        chunk_frag = next_frag_index
+        next_frag_index += 1
+        for _ in range(spc):
+            if sample_idx >= sample_count:
+                break
+            sz = sizes[sample_idx]
+            if sz <= 0 or off < 0 or off + sz > buf_len:
+                raise MediaError("initial moov sample out of container bounds", offset=off, size=sz)
+            sync = True if sync_set is None else ((sample_idx + 1) in sync_set)
+            if not sync:
+                track.sync = False
+            track.samples.append((off, sz, durations[sample_idx], ctos[sample_idx], sync, chunk_frag, desc_index))
+            off += sz
+            sample_idx += 1
+    track.initial_moov_samples = len(track.samples)
+    return next_frag_index
 
 
 def _parse_tfhd(payload: bytes) -> dict[str, Any]:
@@ -601,7 +765,7 @@ def _parse_tfhd(payload: bytes) -> dict[str, Any]:
     result: dict[str, Any] = {
         "track_id": _read_uint(payload, 4, 4),
         "base_data_offset": None,
-        "sample_desc_index": 1,
+        "sample_desc_index": None,
         "default_sample_duration": 0,
         "default_sample_size": 0,
         "default_sample_flags": 0,
@@ -626,6 +790,17 @@ def _parse_tfhd(payload: bytes) -> dict[str, Any]:
     return result
 
 
+def _parse_tfdt(payload: bytes) -> int | None:
+    if len(payload) < 8:
+        return None
+    version = payload[0]
+    if version == 1:
+        if len(payload) < 12:
+            return None
+        return _read_uint(payload, 4, 8)
+    return _read_uint(payload, 4, 4)
+
+
 def _trun_header(payload: bytes) -> tuple[int, int, int, int | None, int | None, int]:
     version = payload[0]
     flags = _read_uint(payload, 1, 3)
@@ -643,7 +818,8 @@ def _trun_header(payload: bytes) -> tuple[int, int, int, int | None, int | None,
 
 
 def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
-    top = list(_iter_raw_boxes(buf, 0, len(buf)))
+    buf_len = len(buf)
+    top = list(_iter_raw_boxes(buf, 0, buf_len))
     ftyp = b""
     moov = b""
     for box_type, start, _payload_start, end in top:
@@ -659,6 +835,7 @@ def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
     trex = parse_trex_defaults(moov)
     tracks: list[_Track] = []
     by_id: dict[int, _Track] = {}
+    frag_counter = 0
     for child in iter_children(moov):
         if child[0] != b"trak":
             continue
@@ -671,9 +848,10 @@ def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
             trak_sample_fallback(trak),
             trak_handler_type(trak),
         )
+        frag_counter = _collect_initial_moov_samples(buf, track, frag_counter)
         tracks.append(track)
         by_id[track_id] = track
-    frag_counter = 0
+
     for box_type, start, _payload_start, end in top:
         if box_type != b"moof":
             continue
@@ -681,6 +859,7 @@ def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
         frag_counter += 1
         moof = bytes(buf[start:end])
         moof_size = end - start
+        prev_traf_end: int | None = None
         for traf_span in iter_children(moof):
             if traf_span[0] != b"traf":
                 continue
@@ -692,18 +871,26 @@ def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
             fragment_track = by_id.get(tfhd["track_id"])
             if fragment_track is None:
                 continue
-            default_duration = tfhd["default_sample_duration"]
-            default_size = tfhd["default_sample_size"]
-            default_flags = tfhd["default_sample_flags"]
-            trex_dur, trex_size, trex_flags = trex.get(tfhd["track_id"], (0, 0, 0))
-            if not default_duration:
-                default_duration = trex_dur or fragment_track.fallback_duration
-            if not default_size:
-                default_size = trex_size
-            if not default_flags:
-                default_flags = trex_flags
-            base = tfhd["base_data_offset"] if tfhd["base_data_offset"] is not None else start
-            fragment_track.desc_index = tfhd["sample_desc_index"] or 1
+            if fragment_track.initial_moov_samples == 0 and fragment_track.initial_tfdt is None:
+                tfdt_span = find_child(traf, b"tfdt")
+                if tfdt_span is not None:
+                    fragment_track.initial_tfdt = _parse_tfdt(traf[tfdt_span[2]:tfdt_span[3]])
+            trex_desc, trex_dur, trex_size, trex_flags = trex.get(tfhd["track_id"], (1, 0, 0, 0))
+            default_duration = tfhd["default_sample_duration"] or trex_dur or fragment_track.fallback_duration
+            default_size = tfhd["default_sample_size"] or trex_size
+            default_flags = tfhd["default_sample_flags"] or trex_flags
+            desc_index = tfhd["sample_desc_index"] or trex_desc or 1
+
+            # ISO/IEC 14496-12 §8.8.7: base_data_offset resolution.
+            if tfhd["base_data_offset"] is not None:
+                base = tfhd["base_data_offset"]
+            elif tfhd["flags"] & 0x020000:
+                base = start
+            elif prev_traf_end is not None:
+                base = prev_traf_end
+            else:
+                base = start
+
             cursor: int | None = None
             truns = [child for child in iter_children(traf) if child[0] == b"trun"]
             for trun_span in truns:
@@ -712,7 +899,7 @@ def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
                 if data_offset is not None:
                     cursor = base + data_offset
                 elif cursor is None:
-                    cursor = start + moof_size
+                    cursor = base if (tfhd["base_data_offset"] is not None or prev_traf_end is not None) else (start + moof_size)
                 offset = cursor
                 for sample_index in range(count):
                     duration = default_duration
@@ -736,12 +923,17 @@ def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
                         pos += 4
                     if size <= 0:
                         raise MediaError("fragment sample has non-positive size")
+                    if offset < 0 or offset + size > buf_len:
+                        raise MediaError("fragment sample out of container bounds", offset=offset, size=size)
                     sync = (sample_flags & 0x00010000) == 0
-                    fragment_track.samples.append((offset, size, duration, cto, sync, frag_index))
+                    fragment_track.samples.append((offset, size, duration, cto, sync, frag_index, desc_index))
                     if not sync:
                         fragment_track.sync = False
                     offset += size
                 cursor = offset
+            if cursor is not None:
+                prev_traf_end = cursor
+
     if not any(track.samples for track in tracks):
         raise MediaError("no samples found in fragmented MP4")
 
@@ -756,12 +948,14 @@ def _collect(buf: Any) -> tuple[bytes, bytes, list[_Track], int]:
 
     for track in tracks:
         track.media_duration = sum(sample[2] for sample in track.samples)
+        init_tfdt = track.initial_tfdt or 0
         resolved_edts, edit_movie_dur = _resolve_edts(
             track.trak,
             track.media_duration,
             track.timescale,
             in_mvhd_timescale,
             out_mvhd_timescale,
+            initial_tfdt=init_tfdt,
         )
         track.edts_box = resolved_edts
         if edit_movie_dur is not None:
@@ -799,33 +993,41 @@ def _layout(tracks: list[_Track], payload_limit: int) -> tuple[list[dict[str, An
         index = 0
         while index < len(samples):
             track_index, first_sample_idx = samples[index]
-            frag_index = tracks[track_index].samples[first_sample_idx][5]
+            first_sample = tracks[track_index].samples[first_sample_idx]
+            frag_index = first_sample[5]
+            desc_index = first_sample[6]
             first_offset = offset
             count = 0
             while (
                 index < len(samples)
                 and samples[index][0] == track_index
                 and tracks[track_index].samples[samples[index][1]][5] == frag_index
+                and tracks[track_index].samples[samples[index][1]][6] == desc_index
             ):
                 _ti, sample_index = samples[index]
                 tracks[track_index].rels[sample_index] = offset
                 offset += tracks[track_index].samples[sample_index][1]
                 count += 1
                 index += 1
-            chunks[tracks[track_index].id].append({"offset": first_offset, "count": count})
+            chunks[tracks[track_index].id].append({"offset": first_offset, "count": count, "desc_index": desc_index})
         mdat["payload_len"] = offset - payload_start
         relative = offset
     return mdats, chunks
 
 
-def _track_table_boxes(track: _Track, chunks: list[dict[str, int]], co64: bool, desc_index: int) -> list[bytes]:
+def _track_table_boxes(
+    track: _Track,
+    chunks: list[dict[str, int]],
+    co64: bool,
+    force_desc_index: int | None,
+) -> list[bytes]:
     sizes = [sample[1] for sample in track.samples]
     durations = [sample[2] for sample in track.samples]
     offsets = [sample[3] for sample in track.samples]
     boxes: list[bytes] = [_make_stts(_runs(durations))]
     if any(value != 0 for value in offsets):
         boxes.append(_make_ctts(offsets))
-    boxes.append(_make_stsc(chunks, desc_index))
+    boxes.append(_make_stsc(chunks, force_desc_index=force_desc_index))
     boxes.append(_make_stsz(sizes))
     boxes.append(_make_chunk_offsets(chunks, co64))
     if not track.sync:
@@ -838,7 +1040,7 @@ def _patch_stbl(stbl: bytes, track: _Track, chunks: list[dict[str, int]], co64: 
     drop = {b"stts", b"stsc", b"stsz", b"stco", b"co64", b"ctts", b"stss", b"sdtp"}
     stsd_box = b""
     preserved_extra: list[bytes] = []
-    desc_index = track.desc_index
+    force_desc_index: int | None = None
     for span in iter_children(stbl):
         box_type = span[0]
         if box_type in drop or _is_encryption_sample_group(stbl, span):
@@ -846,13 +1048,13 @@ def _patch_stbl(stbl: bytes, track: _Track, chunks: list[dict[str, int]], co64: 
         if box_type == b"stsd":
             stsd_box, collapsed = _clean_and_collapse_stsd(bytes(stbl[span[1]:span[3]]))
             if collapsed:
-                desc_index = 1
+                force_desc_index = 1
         else:
             preserved_extra.append(bytes(stbl[span[1]:span[3]]))
     body = bytearray()
     if stsd_box:
         body += stsd_box
-    for box in _track_table_boxes(track, chunks, co64, desc_index):
+    for box in _track_table_boxes(track, chunks, co64, force_desc_index):
         body += box
     for box in preserved_extra:
         body += box
@@ -885,15 +1087,23 @@ def _patch_trak(track: _Track, chunks: list[dict[str, int]], co64: bool) -> byte
     trak = track.trak
     body = bytearray()
     is_audio = track.handler == b"soun"
+    had_edts = False
+    edts_inserted = False
     for span in iter_children(trak):
         if span[0] == b"tkhd":
             body += _patch_tkhd(bytes(trak[span[1]:span[3]]), track.movie_duration, is_audio=is_audio)
+            if track.edts_box is not None and find_child(trak, b"edts") is None:
+                body += track.edts_box
+                edts_inserted = True
         elif span[0] == b"edts":
+            had_edts = True
             body += track.edts_box if track.edts_box is not None else trak[span[1]:span[3]]
         elif span[0] == b"mdia":
             body += _patch_mdia(bytes(trak[span[1]:span[3]]), track, chunks, co64)
         else:
             body += trak[span[1]:span[3]]
+    if track.edts_box is not None and not had_edts and not edts_inserted:
+        body = bytearray(track.edts_box) + body
     return _pack_box(b"trak", bytes(body))
 
 
@@ -949,7 +1159,10 @@ def _assemble(
     free_box_len: int = 0,
 ) -> bytes:
     empty_chunks = {
-        track_id: [{"offset": 0, "count": chunk["count"]} for chunk in track_chunks]
+        track_id: [
+            {"offset": 0, "count": chunk["count"], "desc_index": chunk.get("desc_index", 1)}
+            for chunk in track_chunks
+        ]
         for track_id, track_chunks in chunks.items()
     }
     probe = _build_moov(moov, tracks, empty_chunks, False, mvhd_timescale, metadata=metadata)
@@ -965,7 +1178,8 @@ def _assemble(
     resolved: dict[int, list[dict[str, int]]] = {}
     for track_id, track_chunks in chunks.items():
         resolved[track_id] = [
-            {"offset": base + chunk["offset"], "count": chunk["count"]} for chunk in track_chunks
+            {"offset": base + chunk["offset"], "count": chunk["count"], "desc_index": chunk.get("desc_index", 1)}
+            for chunk in track_chunks
         ]
     return _build_moov(moov, tracks, resolved, need_co64, mvhd_timescale, metadata=metadata)
 
@@ -980,7 +1194,10 @@ def _emit_mdats(buf: Any, write: Callable[[bytes], Any], mdats: list[dict[str, A
             write(struct.pack(">I", 1) + b"mdat" + _u64(16 + payload_len))
         for track_index, sample_index in mdat["samples"]:
             source_offset, size = tracks[track_index].samples[sample_index][0], tracks[track_index].samples[sample_index][1]
-            write(bytes(buf[source_offset:source_offset + size]))
+            chunk = bytes(buf[source_offset:source_offset + size])
+            if len(chunk) != size:
+                raise MediaError("fragment sample truncated during emit", offset=source_offset, expected=size, actual=len(chunk))
+            write(chunk)
 
 
 def _emit(
