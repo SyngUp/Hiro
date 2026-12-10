@@ -343,3 +343,126 @@ class LoginTests(unittest.TestCase):
                 make_client(CodeRejectStore()).login('user@example.com', 'hunter2')
             self.assertIn(code, str(ctx_hint.exception))
             self.assertIn(expected, str(ctx_hint.exception))
+
+    def test_login_retries_once_on_cross_storefront_set_user_and_reset(self) -> None:
+        class CrossStorefrontStore(FakeStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.native_calls = 0
+
+            def __call__(self, url, body, headers, method):
+                if 'bag.xml' in url:
+                    return super().__call__(url, body, headers, method)
+                self.requests.append((url, body, dict(headers), method))
+                self.native_calls += 1
+                if self.native_calls == 1:
+                    return FakeResponse(
+                        200,
+                        plistlib.dumps({
+                            'action': {'kind': 'SetUserAndReset'},
+                            'm-allowed': False,
+                        }),
+                        [
+                            ('x-set-apple-store-front', '143480-2,31'),
+                            ('set-cookie', 'itspod=6; Path=/'),
+                        ],
+                    )
+                return FakeResponse(
+                    200,
+                    plistlib.dumps({
+                        'action': {'kind': 'SetUserAndReset'},
+                        'm-allowed': True,
+                        'dsPersonId': '17741610157',
+                        'passwordToken': 'tr-token',
+                    }),
+                    [('x-set-apple-store-front', '143480-2,31')],
+                )
+
+        server = CrossStorefrontStore()
+        session = make_client(server).login('user@example.com', 'hunter2')
+        self.assertEqual(server.native_calls, 2)
+        self.assertEqual(server.requests[1][2]['X-Apple-Store-Front'], '143462-1,31 t:amp31')
+        self.assertEqual(server.requests[2][2]['X-Apple-Store-Front'], '143480-2,31')
+        self.assertEqual(server.requests[2][2]['Accept-Language'], 'tr-TR')
+        self.assertIn('itspod=6', server.requests[2][2].get('Cookie', ''))
+        self.assertEqual(session.storefront, '143480-2,31')
+        self.assertEqual(session.password_token, 'tr-token')
+
+    def test_login_set_user_and_reset_rejection_surfaces_missing_fields(self) -> None:
+        class StuckResetStore(FakeStore):
+            def __call__(self, url, body, headers, method):
+                if 'bag.xml' in url:
+                    return super().__call__(url, body, headers, method)
+                self.requests.append((url, body, dict(headers), method))
+                return FakeResponse(
+                    200,
+                    plistlib.dumps({'action': {'kind': 'SetUserAndReset'}, 'm-allowed': False}),
+                    [('x-set-apple-store-front', '143480-2,31')],
+                )
+
+        server = StuckResetStore()
+        with self.assertRaises(StoreError) as ctx:
+            make_client(server).login('user@example.com', 'hunter2')
+        # Switches storefront once, then fails cleanly instead of looping.
+        self.assertEqual(len(server.requests), 3)  # bag + 2 native calls
+        self.assertIn('action SetUserAndReset', str(ctx.exception))
+        self.assertIn('m-allowed false', str(ctx.exception))
+
+    def test_login_post_2fa_cross_storefront_reset_clears_consumed_code(self) -> None:
+        class Post2FAResetStore(FakeStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.native_calls = 0
+
+            def __call__(self, url, body, headers, method):
+                if 'bag.xml' in url:
+                    return super().__call__(url, body, headers, method)
+                self.requests.append((url, body, dict(headers), method))
+                self.native_calls += 1
+                if self.native_calls == 1:
+                    return FakeResponse(
+                        200,
+                        plistlib.dumps({'failureType': '-5000', 'errorCode': '-22947', 'm-allowed': False}),
+                    )
+                if self.native_calls == 2:
+                    return FakeResponse(
+                        200,
+                        plistlib.dumps({'action': {'kind': 'SetUserAndReset'}, 'm-allowed': False}),
+                        [('x-set-apple-store-front', '143480-2,31')],
+                    )
+                return FakeResponse(
+                    200,
+                    plistlib.dumps({
+                        'action': {'kind': 'SetUserAndReset'},
+                        'm-allowed': True,
+                        'dsPersonId': '17741610157',
+                        'passwordToken': 'tr-post-2fa',
+                    }),
+                    [('x-set-apple-store-front', '143480-2,31')],
+                )
+
+        server = Post2FAResetStore()
+        session = make_client(server).login('user@example.com', 'hunter2', two_factor=lambda: '654321')
+        self.assertEqual(server.native_calls, 3)
+        p2 = plistlib.loads(server.requests[2][1])
+        p3 = plistlib.loads(server.requests[3][1])
+        self.assertEqual(p2['password'], 'hunter2654321')
+        self.assertEqual(p3['password'], 'hunter2')
+        self.assertEqual(server.requests[3][2]['X-Apple-Store-Front'], '143480-2,31')
+        self.assertEqual(session.password_token, 'tr-post-2fa')
+
+    def test_store_session_from_dict_normalizes_legacy_dt_ua(self) -> None:
+        from hiro.auth.store import StoreSession
+
+        session = StoreSession.from_dict({
+            'guid': 'GUID123',
+            'user_agent': 'Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65) ',
+            'machine_id': 'MID',
+            'storefront': '143480-2,31',
+            'cookies': [],
+            'account': {'dsPersonId': '1', 'passwordToken': 'tok'},
+        })
+        self.assertEqual(
+            session.user_agent,
+            'Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)',
+        )

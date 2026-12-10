@@ -358,5 +358,32 @@ class RestoreBackupCliTests(unittest.TestCase):
             self.assertEqual(payload['from'], 'device.json.bak-20260101-000000')
 
 
+class TurkeyStorefrontAndUaHealingTests(unittest.TestCase):
+    def test_turkey_storefront_region_and_language(self) -> None:
+        from hiro.auth.profile import storefront_country, storefront_region
+        from hiro.live import resolve_storefront_language, storefront_country_code
+
+        self.assertEqual(storefront_country('143480-2,31'), 'tr')
+        self.assertEqual(storefront_region('143480-2,31'), ('tr_TR', 'Europe/Istanbul'))
+        self.assertEqual(storefront_country_code('143480-2,31'), 'tr')
+        lang, warn = resolve_storefront_language('143480-2,31')
+        self.assertEqual(lang, 'tr-TR')
+        self.assertIsNone(warn)
+
+    def test_reconcile_heals_legacy_dt_user_agent_in_device_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            prof = _profile('143480-2,31')
+            prof.agent = 'Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65)'
+            (state / 'device.json').write_text(json.dumps(prof.to_dict()), encoding='utf-8')
+            rt = Runtime.create(state, http=lambda *a, **k: None, clock=lambda: 1700000000.0)
+            self.assertTrue(rt._reconcile_device_storefront(state, '143480-2,31'))
+            saved = json.loads((state / 'device.json').read_text(encoding='utf-8'))
+            self.assertEqual(
+                saved['user_agent'],
+                'Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)',
+            )
+
+
 if __name__ == '__main__':
     unittest.main()

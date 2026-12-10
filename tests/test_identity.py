@@ -1,15 +1,18 @@
 import unittest
 
 from hiro.identity import (
+    ANDROID_DEVICE_MODELS,
     ZERO_SEGMENT,
     android_client_info,
     android_device_model,
     android_id_from_username,
+    android_user_agent,
     build_identity,
     device_info,
     f2_from_android_id,
     f4_from_android_id,
     identity_from_username,
+    normalize_android_user_agent,
     store_guid_from_android_id,
 )
 from hiro.errors import IdentityError
@@ -83,6 +86,43 @@ class StoreGuidTests(unittest.TestCase):
         explicit_zero = identity_from_username('someone@example.com', f2=ZERO_SEGMENT)
         self.assertEqual(explicit_zero.guid.split('.')[0], parts[0])
         self.assertEqual(explicit_zero.guid.split('.')[1], ZERO_SEGMENT)
+
+    def test_android_device_models_all_use_dt_66_and_normalize_legacy_ua(self) -> None:
+        from hiro.auth.adi_state import PROFILE_STORE, StateBody
+        from hiro.auth.profile import DeviceProfile
+
+        for model, os_ver, build, dt in ANDROID_DEVICE_MODELS:
+            self.assertEqual(dt, '66', f'{model} must use dt:66')
+        self.assertTrue(android_user_agent(KNOWN_ANDROID_ID).endswith('(dt:66)'))
+        self.assertEqual(
+            normalize_android_user_agent('Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:65)'),
+            'Music/6.0 Android/13 model/Pixel 7 build/TQ3A.230805.001 (dt:66)',
+        )
+        self.assertEqual(
+            normalize_android_user_agent('Music/6.0 Android/14 model/SM-S918B build/UP1A.231005.007 (dt:67) '),
+            'Music/6.0 Android/14 model/SM-S918B build/UP1A.231005.007 (dt:66)',
+        )
+        # Non-Android custom user agents stay untouched.
+        self.assertEqual(normalize_android_user_agent('CustomAgent/1.0 (dt:65)'), 'CustomAgent/1.0 (dt:65)')
+        state = StateBody(
+            profile=PROFILE_STORE,
+            profile_data=bytes(60),
+            secondary=bytes(272),
+            encrypted_seed=bytes(32),
+            extra_data=bytes(8),
+        )
+        for platform_name in ('store', 'android', ''):
+            prof = DeviceProfile(
+                android_id=KNOWN_ANDROID_ID,
+                guid=KNOWN_GUID,
+                state=state,
+                platform_name=platform_name,
+                agent='Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:64)',
+            )
+            self.assertEqual(
+                prof.user_agent(),
+                'Music/6.0 Android/13 model/CPH2451 build/TP1A.220905.001 (dt:66)',
+            )
 
     def test_android_client_info_matches_device_model(self) -> None:
         model, os_ver, build, _dt = android_device_model(KNOWN_ANDROID_ID)

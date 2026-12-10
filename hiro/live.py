@@ -76,8 +76,30 @@ STOREFRONT_COUNTRY_CODES: dict[str, str] = {
     '143466': 'kr',
     '143467': 'in',
     '143468': 'mx',
+    '143469': 'ru',
     '143470': 'tw',
+    '143471': 'vn',
+    '143472': 'za',
+    '143473': 'my',
+    '143474': 'ph',
+    '143475': 'th',
+    '143476': 'id',
+    '143478': 'pl',
+    '143479': 'sa',
+    '143480': 'tr',
+    '143481': 'ae',
+    '143482': 'hu',
+    '143483': 'cl',
+    '143489': 'cz',
+    '143491': 'il',
+    '143492': 'ua',
+    '143501': 'co',
     '143503': 'br',
+    '143505': 'ar',
+    '143507': 'pe',
+    '143515': 'mo',
+    '143516': 'eg',
+    '143561': 'ng',
 }
 
 
@@ -887,7 +909,11 @@ _STOREFRONT_PRIMARY_LANGUAGE: dict[str, str] = {
     'fr': 'fr-FR', 'de': 'de-DE', 'at': 'de-AT', 'ch': 'de-CH', 'it': 'it-IT', 'es': 'es-ES',
     'pt': 'pt-PT', 'br': 'pt-BR', 'nl': 'nl-NL', 'be': 'nl-BE', 'lu': 'fr-LU', 'fi': 'fi-FI',
     'se': 'sv-SE', 'no': 'nb-NO', 'dk': 'da-DK', 'gr': 'el-GR', 'jp': 'ja-JP', 'hk': 'zh-HK',
-    'tw': 'zh-TW', 'cn': 'zh-CN', 'kr': 'ko-KR', 'sg': 'en-SG', 'in': 'en-IN', 'mx': 'es-MX',
+    'mo': 'zh-MO', 'tw': 'zh-TW', 'cn': 'zh-CN', 'kr': 'ko-KR', 'sg': 'en-SG', 'in': 'en-IN',
+    'mx': 'es-MX', 'tr': 'tr-TR', 'ru': 'ru-RU', 'vn': 'vi-VN', 'za': 'en-ZA', 'my': 'ms-MY',
+    'ph': 'en-PH', 'th': 'th-TH', 'id': 'id-ID', 'pl': 'pl-PL', 'sa': 'ar-SA', 'ae': 'ar-AE',
+    'hu': 'hu-HU', 'cl': 'es-CL', 'cz': 'cs-CZ', 'il': 'he-IL', 'ua': 'uk-UA', 'co': 'es-CO',
+    'ar': 'es-AR', 'pe': 'es-PE', 'eg': 'ar-EG', 'ng': 'en-NG',
 }
 
 

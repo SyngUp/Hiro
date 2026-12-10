@@ -305,6 +305,41 @@ class SubscriptionPrecheckTests(unittest.TestCase):
         self.assertFalse(res4.get("session_expired"))
         self.assertEqual(res4["source"], ACCOUNT_FLAGS_ENDPOINT)
 
+    def test_precheck_family_member_with_past_expiry_and_cached_recheck(self) -> None:
+        now, past = 1796900000.0, str(int((1796900000.0 - 86400) * 1000))
+
+        class _Client:
+            def __init__(self, responses):
+                self.responses = responses
+
+            def request(self, session, endpoint, body=b"", method="GET", headers=None):
+                return self.responses[endpoint]
+
+        def _json_resp(payload: dict) -> FakeResponse:
+            return FakeResponse(200, json.dumps(payload).encode())
+
+        # Live Family Sharing member succeeds and caches family flags for 0-request reuse.
+        sess = self._session({})
+        client = _Client({ACCOUNT_FLAGS_ENDPOINT: _json_resp({
+            "music": {"status": "Enabled", "reason": "Member", "isFamilySubscription": True, "isPurchaser": False, "expirationDate": past},
+        })})
+        first = precheck_subscription(client, sess, now=now)
+        second = precheck_subscription(client, sess, now=now)
+        self.assertEqual((first["ok"], first["is_family"], second["ok"], second["requests"]), (True, True, True, 0))
+
+        # Stale cached expiry re-verifies online; falls back to expired offline or when account-flags carries no subscription block.
+        stale = {"subscriptionStatus": {"music": {"status": "Enabled", "expirationDate": past}}}
+        renewed = _Client({ACCOUNT_FLAGS_ENDPOINT: _json_resp({"music": {"status": "Enabled", "expirationDate": past}})})
+        self.assertTrue(precheck_subscription(renewed, self._session(stale), now=now)["ok"])
+
+        fallback = _Client({
+            ACCOUNT_FLAGS_ENDPOINT: _json_resp({"accountFlags": {"isDisabledAccount": False}}),
+        })
+        res_fb = precheck_subscription(fallback, self._session(stale), now=now)
+        self.assertEqual((res_fb["ok"], res_fb["state"], res_fb["requests"]), (False, "expired", 1))
+        res_off = precheck_subscription(fallback, self._session(stale), now=now, allow_online=False)
+        self.assertEqual((res_off["ok"], res_off["state"], res_off["requests"]), (False, "expired", 0))
+
     @with_fixed_spc(SPCK, SEED)
     def test_runtime_run_blocks_inactive_subscription_before_dispatch_and_allows_skip_precheck(self) -> None:
         cert_der = _make_cert_der()

@@ -27,6 +27,7 @@ from .backends.port import (
 )
 from .auth_types import SessionProfile
 from .errors import ConfigError, FpsError, LinkError, MediaError, PlaylistError, service_error_hint
+from .identity import normalize_android_user_agent
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media import TrackMetadata
 from .alac_repair import repair_alac_file, scan_alac_file
@@ -376,9 +377,7 @@ class Runtime:
         return str(storefront) if storefront else None
 
     def _reconcile_device_storefront(self, store_dir: Path, storefront: str | None) -> bool:
-        """Rewrite device.json storefront to the account value when they disagree."""
-        if not storefront:
-            return False
+        """Rewrite device.json storefront (and legacy dt!=66 Android UA) when they disagree."""
         target = Path(store_dir).expanduser() / 'device.json'
         try:
             data = json.loads(target.read_text(encoding='utf-8'))
@@ -386,11 +385,22 @@ class Runtime:
             return False
         if not isinstance(data, dict):
             return False
-        if data.get('storefront') == storefront:
+        changed = False
+        if storefront and data.get('storefront') != storefront:
+            data['storefront'] = storefront
+            changed = True
+            _log.info('login: aligned device.json storefront with account (storefront={})', storefront)
+        raw_ua = data.get('user_agent')
+        platform_name = data.get('platform_name', 'store')
+        if isinstance(raw_ua, str) and raw_ua and platform_name in ('', 'store', 'android'):
+            fixed_ua = normalize_android_user_agent(raw_ua)
+            if fixed_ua != raw_ua:
+                data['user_agent'] = fixed_ua
+                changed = True
+                _log.info('login: normalized legacy device.json Android User-Agent to dt:66')
+        if not changed:
             return False
-        data['storefront'] = storefront
         target.write_text(json.dumps(data, indent=2), encoding='utf-8')
-        _log.info('login: aligned device.json storefront with account (storefront={})', storefront)
         return True
 
     # ---- persistence ----

@@ -21,6 +21,7 @@ from ..identity import (
     android_client_info,
     android_user_agent,
     device_id_from_android_id,
+    normalize_android_user_agent,
     store_guid_from_android_id,
 )
 from .provisioning_session import (
@@ -71,7 +72,12 @@ STOREFRONT_COUNTRY_CODES: dict[str, str] = {
     '143451': 'lu', '143452': 'nl', '143453': 'pt', '143454': 'es', '143455': 'ca',
     '143456': 'se', '143457': 'no', '143458': 'dk', '143459': 'ch', '143460': 'au',
     '143461': 'nz', '143462': 'jp', '143463': 'hk', '143464': 'sg', '143465': 'cn',
-    '143466': 'kr', '143467': 'in', '143468': 'mx', '143470': 'tw', '143503': 'br',
+    '143466': 'kr', '143467': 'in', '143468': 'mx', '143469': 'ru', '143470': 'tw',
+    '143471': 'vn', '143472': 'za', '143473': 'my', '143474': 'ph', '143475': 'th',
+    '143476': 'id', '143478': 'pl', '143479': 'sa', '143480': 'tr', '143481': 'ae',
+    '143482': 'hu', '143483': 'cl', '143489': 'cz', '143491': 'il', '143492': 'ua',
+    '143501': 'co', '143503': 'br', '143505': 'ar', '143507': 'pe', '143515': 'mo',
+    '143516': 'eg', '143561': 'ng',
 }
 
 STOREFRONT_REGION: dict[str, tuple[str, str]] = {
@@ -80,6 +86,7 @@ STOREFRONT_REGION: dict[str, tuple[str, str]] = {
     'cn': ('zh_CN', 'Asia/Shanghai'),
     'jp': ('ja_JP', 'Asia/Tokyo'),
     'hk': ('zh_HK', 'Asia/Hong_Kong'),
+    'mo': ('zh_MO', 'Asia/Macau'),
     'tw': ('zh_TW', 'Asia/Taipei'),
     'kr': ('ko_KR', 'Asia/Seoul'),
     'de': ('de_DE', 'Europe/Berlin'),
@@ -105,6 +112,27 @@ STOREFRONT_REGION: dict[str, tuple[str, str]] = {
     'pt': ('pt_PT', 'Europe/Lisbon'),
     'gr': ('el_GR', 'Europe/Athens'),
     'lu': ('fr_LU', 'Europe/Luxembourg'),
+    'tr': ('tr_TR', 'Europe/Istanbul'),
+    'ru': ('ru_RU', 'Europe/Moscow'),
+    'vn': ('vi_VN', 'Asia/Ho_Chi_Minh'),
+    'za': ('en_ZA', 'Africa/Johannesburg'),
+    'my': ('ms_MY', 'Asia/Kuala_Lumpur'),
+    'ph': ('en_PH', 'Asia/Manila'),
+    'th': ('th_TH', 'Asia/Bangkok'),
+    'id': ('id_ID', 'Asia/Jakarta'),
+    'pl': ('pl_PL', 'Europe/Warsaw'),
+    'sa': ('ar_SA', 'Asia/Riyadh'),
+    'ae': ('ar_AE', 'Asia/Dubai'),
+    'hu': ('hu_HU', 'Europe/Budapest'),
+    'cl': ('es_CL', 'America/Santiago'),
+    'cz': ('cs_CZ', 'Europe/Prague'),
+    'il': ('he_IL', 'Asia/Jerusalem'),
+    'ua': ('uk_UA', 'Europe/Kyiv'),
+    'co': ('es_CO', 'America/Bogota'),
+    'ar': ('es_AR', 'America/Argentina/Buenos_Aires'),
+    'pe': ('es_PE', 'America/Lima'),
+    'eg': ('ar_EG', 'Africa/Cairo'),
+    'ng': ('en_NG', 'Africa/Lagos'),
 }
 
 
@@ -166,8 +194,10 @@ class DeviceProfile:
     def user_agent(self) -> str:
         """Return this profile's User-Agent, deriving a per-device Android agent when unset."""
         if self.agent:
+            if (self.platform_name or '').lower() in ('', 'store', 'android'):
+                return normalize_android_user_agent(self.agent)
             return self.agent
-        if self.platform_name in ('store', 'android'):
+        if (self.platform_name or '').lower() in ('store', 'android'):
             return android_user_agent(self.android_id)
         return self.client_environment()[0]
 

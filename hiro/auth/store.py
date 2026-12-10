@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from ..crypto import b64encode
 from ..errors import service_error_hint
+from ..identity import normalize_android_user_agent
 from .adi_state import PROFILE_GRANDSLAM, PROFILE_STORE
 from .profile import storefront_region
 
@@ -174,7 +175,7 @@ class StoreSession:
         """Deserialize a ``StoreSession`` from a persisted session dictionary."""
         return cls(
             guid=data['guid'],
-            user_agent=data.get('user_agent', DEFAULT_AGENT),
+            user_agent=normalize_android_user_agent(str(data.get('user_agent', DEFAULT_AGENT) or DEFAULT_AGENT)),
             machine_id=data.get('machine_id', ''),
             storefront=data.get('storefront', DEFAULT_STOREFRONT),
             cookies=CookieJar.from_list(data.get('cookies')),
@@ -356,6 +357,7 @@ class StoreClient:
         jar = CookieJar()
         code = ''
         retried = False
+        storefront_switched = False
         redirects = 0
         # A client that already carries a valid ADI must never bootstrap via SP:
         # re-provisioning would overwrite a working device.json and can mint an
@@ -452,6 +454,26 @@ class StoreClient:
                     account=result,
                 )
             failure = str(result.get('failureType') if result.get('failureType') is not None else '')
+            error_code = str(result.get('errorCode') if result.get('errorCode') is not None else '')
+            next_storefront = _header(response_headers, 'x-set-apple-store-front').strip()
+            # Cross-storefront first login (e.g. default US 143441 -> account TR 143480-2,31)
+            # may return SetUserAndReset + x-set-apple-store-front + cookies without
+            # m-allowed=true or passwordToken; switch storefront and retry once.
+            if (
+                not storefront_switched
+                and action.get('kind') == 'SetUserAndReset'
+                and not failure
+                and not error_code
+                and next_storefront
+                and next_storefront != self.storefront
+            ):
+                self.storefront = next_storefront
+                storefront_switched = True
+                # Avoid re-submitting an already-consumed 2FA code on the
+                # storefront-switched retry; if Apple still needs 2FA it will
+                # issue a fresh challenge instead of rejecting a stale code.
+                code = ''
+                continue
             if _is_native_2fa_challenge(result):
                 if code:
                     hint = service_error_hint('-22947')
@@ -552,6 +574,15 @@ def _format_store_rejection(result: dict, *, prefix: str = 'store authentication
         parts.append(f'errorCode {error_code}')
     parts.append(f"customer {result.get('customerMessage') or '-'}")
     parts.append(f"action {action.get('kind') or '-'}")
+    if result.get('m-allowed') is False:
+        parts.append('m-allowed false')
+    elif action.get('kind') == 'SetUserAndReset':
+        missing = [
+            key for key in ('m-allowed', 'dsPersonId', 'passwordToken')
+            if not result.get(key)
+        ]
+        if missing:
+            parts.append('missing ' + '/'.join(missing))
     if status is not None and str(status) not in ('', '0'):
         parts.append(f'status {status}')
     # A 200 reply may carry a dialog-style soft rejection (terms, account

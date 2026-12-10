@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from .errors import IdentityError
@@ -152,25 +153,36 @@ def hardware_hash_from_android_id(android_id: str) -> bytes:
         raise IdentityError('android_id must not be empty')
     return hashlib.sha1(('hiro:hardware:v1:' + android_id).encode('utf-8')).digest()
 
-# A rotating table of real Android handsets.  Each entry carries the Android
-# release, an authentic build id and the AMS `dt` token for that model family.
-# A profile's User-Agent is picked from this table by a stable hash of its
-# android_id, so distinct devices look distinct while any one device keeps the
-# same agent across machines (it is the same device identity).
+# A rotating table of real Android handsets. Each entry carries the Android
+# release, an authentic build id, and Apple's AMS Android Music device type
+# token (`dt:66`, matching 0x42 in sbsync TLV #2 and SAP device_type=66).
+# Apple binds session cookies and subPlaybackDispatch/subtool validation to
+# `dt:66`; non-66 tokens trigger HTTP 401 or 5113 (MZFairplay.subtoolRefreshBagError_message).
 ANDROID_DEVICE_MODELS: tuple[tuple[str, str, str, str], ...] = (
-    ('Pixel 7', '13', 'TQ3A.230805.001', '65'),
+    ('Pixel 7', '13', 'TQ3A.230805.001', '66'),
     ('Pixel 8', '14', 'UQ1A.240205.004', '66'),
-    ('Pixel 8 Pro', '14', 'UQ1A.240205.004', '67'),
-    ('SM-S918B', '14', 'UP1A.231005.007', '67'),
+    ('Pixel 8 Pro', '14', 'UQ1A.240205.004', '66'),
+    ('SM-S918B', '14', 'UP1A.231005.007', '66'),
     ('SM-G991B', '13', 'TP1A.220624.014', '66'),
-    ('22081212C', '13', 'TP1A.220624.014', '65'),
-    ('V2134A', '13', 'TP1A.220624.014', '64'),
+    ('22081212C', '13', 'TP1A.220624.014', '66'),
+    ('V2134A', '13', 'TP1A.220624.014', '66'),
     ('SM-A536B', '14', 'UP1A.231005.007', '66'),
-    ('moto g84 5G', '14', 'U1SMS34.102-13-6', '65'),
-    ('CPH2451', '13', 'TP1A.220905.001', '64'),
+    ('moto g84 5G', '14', 'U1SMS34.102-13-6', '66'),
+    ('CPH2451', '13', 'TP1A.220905.001', '66'),
 )
 
 ANDROID_UA_SALT = 'hiro:ua-model:v1:'
+_ANDROID_UA_DT_RE = re.compile(r'^(Music/\S+\s+Android/.*)\(dt:(?!66\))\d+\)$')
+
+
+def normalize_android_user_agent(user_agent: str) -> str:
+    """Rewrite legacy persisted Android Music UAs carrying dt!=66 back to dt:66."""
+    if not user_agent:
+        return user_agent
+    stripped = user_agent.strip()
+    if not stripped:
+        return user_agent
+    return _ANDROID_UA_DT_RE.sub(r'\1(dt:66)', stripped)
 
 
 def android_device_model(android_id: str) -> tuple[str, str, str, str]:
