@@ -37,6 +37,7 @@ __all__ = [
     "derive_asset_keys",
     "extract_classic_assets",
     "select_classic_asset",
+    "order_classic_assets",
     "verify_classic_chunks",
     "describe_classic_asset",
 ]
@@ -1457,6 +1458,25 @@ def select_classic_asset(
         if want in by_flavor:
             return by_flavor[want]
     return max(assets, key=lambda a: a.file_size or 0)
+
+
+def order_classic_assets(
+    assets: Sequence[ClassicAsset],
+    *,
+    video_quality: str = "best",
+    prefer_video: bool = True,
+) -> list[ClassicAsset]:
+    """Return Classic assets in key-derivation fallback order (primary choice first, then the rest).
+
+    The primary asset is the one :func:`select_classic_asset` would pick; the remaining
+    assets follow by descending file size so a broken variant cannot fail the whole track.
+    """
+    ordered = list(assets)
+    if not ordered:
+        return []
+    primary = select_classic_asset(ordered, video_quality=video_quality, prefer_video=prefer_video)
+    rest = [a for a in sorted(ordered, key=lambda a: a.file_size or 0, reverse=True) if a is not primary]
+    return [primary] + rest
 
 
 def verify_classic_chunks(

@@ -1221,6 +1221,75 @@ class Runtime:
         _log.info('lyrics: acquired Media-User-Token via apiToken -> createAmpToken')
         return tokens.api_token, tokens.media_user_token, None
 
+    def _try_execute_classic_assets(
+        self,
+        ctx: dict,
+        *,
+        link: StoreLink,
+        adam_id: str,
+        doc: dict,
+        classic_assets: list,
+        hls_url: str | None,
+        quality: str,
+        video_quality: str,
+        target: Path,
+        cdn_headers: dict,
+        overwrite: bool = False,
+        track_meta: CatalogTrack | None = None,
+        embed_metadata: bool = True,
+        embed_artwork: bool = True,
+        artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        fetch_lyrics: bool = True,
+        faststart: bool = True,
+        concurrency: int = DEFAULT_CONCURRENCY,
+    ) -> dict | None:
+        """Try each Classic asset in fallback order; return None to let the caller use HLS."""
+        from .classic import order_classic_assets
+
+        prefer_video = any(a.is_video for a in classic_assets) or str(getattr(link, 'kind', '')).endswith('video')
+        ordered = order_classic_assets(classic_assets, video_quality=video_quality, prefer_video=prefer_video)
+        last_error: MediaError | None = None
+        for index, asset in enumerate(ordered):
+            try:
+                return self._execute_classic_track(
+                    ctx,
+                    link=link,
+                    adam_id=adam_id,
+                    doc=doc,
+                    classic_assets=classic_assets,
+                    asset=asset,
+                    quality=quality,
+                    video_quality=video_quality,
+                    target=target,
+                    cdn_headers=cdn_headers,
+                    overwrite=overwrite,
+                    track_meta=track_meta,
+                    embed_metadata=embed_metadata,
+                    embed_artwork=embed_artwork,
+                    artwork_size=artwork_size,
+                    fetch_lyrics=fetch_lyrics,
+                    faststart=faststart,
+                    concurrency=concurrency,
+                )
+            except MediaError as exc:
+                last_error = exc
+                if index + 1 < len(ordered):
+                    _log.warning(
+                        'classic: asset {} key derivation failed ({}); trying next asset',
+                        asset.flavor or 'classic',
+                        exc,
+                    )
+                    continue
+        if last_error is None:
+            return None
+        if hls_url:
+            _log.warning(
+                'classic: all {} asset(s) failed key derivation; falling back to HLS',
+                len(ordered),
+            )
+            return None
+        raise last_error
+
     def _execute_classic_track(
         self,
         ctx: dict,
@@ -1241,11 +1310,13 @@ class Runtime:
         fetch_lyrics: bool = True,
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
+        asset: Any = None,
     ) -> dict:
         from .classic import derive_asset_keys, describe_classic_asset, select_classic_asset
         traced_http = ctx['traced_http']
         prefer_video = link.kind in ('music-video', 'music-videos') or any(a.is_video for a in classic_assets)
-        asset = select_classic_asset(classic_assets, video_quality=video_quality, prefer_video=prefer_video)
+        if asset is None:
+            asset = select_classic_asset(classic_assets, video_quality=video_quality, prefer_video=prefer_video)
         asset_desc = describe_classic_asset(asset)
         track_title = _extract_track_title(doc) or str(asset.metadata.get('itemName') or '')
         _log.info(
@@ -1399,12 +1470,13 @@ class Runtime:
                 hls_url = dispatch_hls_playlist_url(doc)
                 classic_assets = dispatch_classic_assets(doc)
                 if classic_assets and (link.kind in ('music-video', 'music-videos') or not hls_url):
-                    return self._execute_classic_track(
+                    classic_result = self._try_execute_classic_assets(
                         ctx,
                         link=link,
                         adam_id=adam_id,
                         doc=doc,
                         classic_assets=classic_assets,
+                        hls_url=hls_url,
                         quality=quality,
                         video_quality=video_quality,
                         target=target,
@@ -1418,6 +1490,8 @@ class Runtime:
                         faststart=faststart,
                         concurrency=concurrency,
                     )
+                    if classic_result is not None:
+                        return classic_result
                 certificate, cert_info = self._ensure_run_certificate(ctx)
                 try:
                     master_url = dispatch_playlist_url(doc)
