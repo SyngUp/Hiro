@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from .. import session as session_mod
@@ -20,7 +22,13 @@ from ..auth.store import (  # noqa: F401 - re-exported for the app layer
 )
 from ..auth_types import DeviceState, StoreSessionInfo
 from ..errors import ConfigError
-from ..identity import android_user_agent, build_identity, identity_from_username
+from ..identity import android_id_from_username, android_user_agent, build_identity, identity_from_username
+
+
+def _guid_f2(guid: object) -> str | None:
+    if isinstance(guid, str) and len(guid) == 111 and guid.count('.') == 5:
+        return guid.split('.')[1]
+    return None
 
 
 def _read_json(path: Path) -> dict | None:
@@ -31,7 +39,18 @@ def _read_json(path: Path) -> dict | None:
 
 def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding='utf-8')
+    text = json.dumps(data, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class PortBackend:
@@ -100,12 +119,21 @@ class PortBackend:
         target = Path(state_dir).expanduser()
         target.mkdir(parents=True, exist_ok=True)
         stored = _read_json(target / 'identity.json')
-        if username:
-            identity = identity_from_username(username)
-        elif stored:
-            identity = identity_from_username(stored['username'])
-        else:
+        stored_device = _read_json(target / 'device.json')
+        effective_username = username or (stored or {}).get('username', '')
+        if not effective_username:
             raise ConfigError('provision needs a username when identity.json is absent')
+        expected_aid = android_id_from_username(effective_username)
+        f2: str | None = None
+        for candidate in (stored, stored_device):
+            if not isinstance(candidate, dict):
+                continue
+            cand_aid = str(candidate.get('android_id') or '')
+            cand_f2 = _guid_f2(candidate.get('guid'))
+            if cand_aid == expected_aid and cand_f2 is not None:
+                f2 = cand_f2
+                break
+        identity = identity_from_username(effective_username, f2=f2)
         profile = provision_store(self._require_http(), identity, now=self._now(),
                                   storefront=self.storefront, start_url=start_url,
                                   start_headers=start_headers)
@@ -153,7 +181,9 @@ class PortBackend:
                                      clock=self._now, user_agent=self.user_agent)
             android_id = getattr(profile, 'android_id', '')
             if android_id:
-                self._attach_login_provisioner(client, build_identity(android_id), base)
+                f2 = _guid_f2(getattr(profile, 'guid', ''))
+                ident = build_identity(android_id, f2=f2) if f2 is not None else build_identity(android_id)
+                self._attach_login_provisioner(client, ident, base)
             login_guid = getattr(profile, 'guid', '') or profile.store_id
         if self.sap_opener is not None:
             client.sap = self.sap_opener(client, 'android')
@@ -193,7 +223,8 @@ class PortBackend:
         """Resolve a device identity for first-boot provisioning from disk or email."""
         stored = _read_json(Path(base) / 'identity.json')
         if stored and stored.get('android_id'):
-            return build_identity(str(stored['android_id']))
+            f2 = _guid_f2(stored.get('guid'))
+            return build_identity(str(stored['android_id']), f2=f2) if f2 is not None else build_identity(str(stored['android_id']))
         if stored and isinstance(stored.get('version'), int) and stored.get('device_id'):
             from ..auth.state_import import parse_store_identity
             return parse_store_identity(stored)

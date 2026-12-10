@@ -11,10 +11,11 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 import httpx
 
-from .certs import load_extra_trust_anchors
+from .certs import is_apple_gsa_host, load_extra_trust_anchors
 from .errors import NetError, ssl_error_hint
 from .log import get_logger, sanitize_url
 
@@ -156,7 +157,12 @@ def _new_raw_ssl_context(protocol: int) -> ssl.SSLContext:
     return context
 
 
-def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLContext, bool]:
+def _build_ssl_context(
+    cafile: str | None,
+    insecure: bool,
+    *,
+    include_apple_roots: bool = False,
+) -> tuple[ssl.SSLContext, bool]:
     """Construct the SSLContext and report whether truststore is active for it."""
     if insecure:
         context = _new_raw_ssl_context(ssl.PROTOCOL_TLS_CLIENT)
@@ -169,18 +175,17 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
         _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
         context.check_hostname = True
         context.load_verify_locations(cafile=cafile)
-        load_extra_trust_anchors(context)
+        if include_apple_roots:
+            load_extra_trust_anchors(context)
         return context, False
 
-    if _try_inject_truststore():
+    # Bundled Apple private roots are loaded onto a raw OpenSSL context rather
+    # than truststore.SSLContext because OS verifiers (e.g. Windows Schannel)
+    # do not consult OpenSSL cadata loaded on the wrapper.
+    if not include_apple_roots and _try_inject_truststore():
         try:
             import truststore
-            context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            try:
-                load_extra_trust_anchors(context)
-            except Exception:  # noqa: BLE001 - truststore may reject extra anchors
-                pass
-            return context, True
+            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT), True
         except Exception:  # noqa: BLE001 - fall back to stdlib SSL cleanly
             pass
 
@@ -188,8 +193,25 @@ def _build_ssl_context(cafile: str | None, insecure: bool) -> tuple[ssl.SSLConte
     _set_raw_verify_mode(context, ssl.CERT_REQUIRED)
     context.check_hostname = True
     context.load_default_certs(ssl.Purpose.SERVER_AUTH)
-    load_extra_trust_anchors(context)
+    if include_apple_roots:
+        load_extra_trust_anchors(context)
     return context, False
+
+
+def _guard_gsa_redirect(response: httpx.Response) -> None:
+    """Refuse redirects from Apple GSA hosts to non-HTTPS or non-GSA targets."""
+    if not response.is_redirect:
+        return
+    location = response.headers.get('location')
+    if not location:
+        return
+    target = response.url.join(location)
+    if target.scheme.lower() != 'https' or not is_apple_gsa_host(target.host or ''):
+        raise NetError(
+            'refusing GSA redirect to non-GSA target',
+            url=str(response.url),
+            reason=f'redirect target {target.scheme}://{target.host or ""}',
+        )
 
 
 def _http2_available() -> bool:
@@ -322,10 +344,15 @@ class HttpClient:
         self.user_agent = user_agent
         self.retries = int(retries)
         self.backoff_base = float(backoff_base)
+        self._cafile = cafile
+        self._insecure = insecure
         self.context, self.truststore_active = _build_ssl_context(cafile, insecure)
         self.proxy = proxy
         self.http2 = _http2_available()
         normalized_proxy = _normalize_proxy(proxy)
+        self._normalized_proxy = normalized_proxy
+        self._gsa_lock = threading.Lock()
+        self._gsa_client: httpx.Client | None = None
         self._client = httpx.Client(
             verify=self.context,
             timeout=self.timeout,
@@ -335,9 +362,44 @@ class HttpClient:
             proxy=normalized_proxy,
         )
 
+    def _gsa_http_client(self) -> httpx.Client:
+        """Lazily build the dedicated httpx.Client scoped to Apple GSA hosts."""
+        with self._gsa_lock:
+            if self._gsa_client is None:
+                gsa_context, _ = _build_ssl_context(
+                    self._cafile,
+                    self._insecure,
+                    include_apple_roots=True,
+                )
+                self._gsa_client = httpx.Client(
+                    verify=gsa_context,
+                    timeout=self.timeout,
+                    http2=self.http2,
+                    trust_env=True,
+                    limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+                    proxy=self._normalized_proxy,
+                    event_hooks={'response': [_guard_gsa_redirect]},
+                )
+            return self._gsa_client
+
+    def _client_for_url(self, url: str) -> httpx.Client:
+        """Select the GSA-scoped client for HTTPS Apple GSA URLs, else the default client."""
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme.lower() == 'https'
+            and is_apple_gsa_host(parsed.hostname or '')
+            and not isinstance(getattr(self._client, '_transport', None), httpx.MockTransport)
+        ):
+            return self._gsa_http_client()
+        return self._client
+
     def close(self) -> None:
-        """Close the underlying ``httpx.Client`` connection pool."""
+        """Close the underlying ``httpx.Client`` connection pool(s)."""
         self._client.close()
+        with self._gsa_lock:
+            if self._gsa_client is not None:
+                self._gsa_client.close()
+                self._gsa_client = None
 
     def __enter__(self) -> HttpClient:
         return self
@@ -357,10 +419,11 @@ class HttpClient:
             raise ValueError('retries must be >= 0')
         max_retries = configured_retries if method_upper in _RETRYABLE_METHODS else 0
 
+        client = self._client_for_url(url)
         attempt = 0
         while True:
             try:
-                reply = self._client.request(
+                reply = client.request(
                     method_upper,
                     url,
                     headers=merged,

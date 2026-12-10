@@ -33,6 +33,13 @@ def android_id_from_username(username: str) -> str:
     return format(h, '016x')
 
 
+def f2_from_android_id(android_id: str) -> str:
+    """Derive a deterministic per-device 14-character lowercase hex ``f2`` segment from ``android_id``."""
+    if not android_id:
+        raise IdentityError('android_id must not be empty')
+    return hashlib.sha1(('hiro:guid-f2:v1:' + android_id).encode('utf-8')).hexdigest()[:SEGMENT_LEN]
+
+
 def f4_from_android_id(android_id: str) -> str:
     """Derive the 14-character ``f4`` GUID segment from ``android_id``."""
     return hashlib.sha1(android_id.encode('utf-8')).hexdigest()[-SEGMENT_LEN:]
@@ -110,9 +117,11 @@ def build_identity(android_id: str, f2: str = ZERO_SEGMENT, origin: str = 'deriv
     return DeviceIdentity(android_id=android_id, guid=guid, device_id=device_id, origin=origin)
 
 
-def identity_from_username(username: str, f2: str = ZERO_SEGMENT) -> DeviceIdentity:
+def identity_from_username(username: str, f2: str | None = None) -> DeviceIdentity:
     """Derive a complete ``DeviceIdentity`` from an account ``username``."""
-    return build_identity(android_id_from_username(username), f2=f2, origin='username')
+    android_id = android_id_from_username(username)
+    resolved_f2 = f2_from_android_id(android_id) if f2 is None else f2
+    return build_identity(android_id, f2=resolved_f2, origin='username')
 
 
 STORE_GUID_LEN = 12
@@ -175,6 +184,15 @@ def android_user_agent(android_id: str) -> str:
     model, os_version, build, dt = android_device_model(android_id)
     return ('Music/6.0 Android/' + os_version + ' model/' + model
             + ' build/' + build + ' (dt:' + dt + ')')
+
+
+def android_client_info(android_id: str) -> str:
+    """Build the per-device AuthKit ``X-MMe-Client-Info`` string for ``android_id``."""
+    model, os_version, build, _dt = android_device_model(android_id)
+    return (
+        '<' + model + '> <Android;' + os_version + ';' + build + '> '
+        '<com.apple.AuthKit/1 (com.apple.android.music/6.0)>'
+    )
 
 
 

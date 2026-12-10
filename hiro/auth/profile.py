@@ -18,6 +18,7 @@ from .adi_windows import decode_windows_device_key, generate_windows_otp, window
 from ..identity import (
     DeviceIdentity,
     STORE_GUID_LEN,
+    android_client_info,
     android_user_agent,
     device_id_from_android_id,
     store_guid_from_android_id,
@@ -319,26 +320,31 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
         entropy = BodyEntropy(os.urandom(32), os.urandom(20), os.urandom(20), os.urandom(12))
     store_guid = store_guid_from_android_id(identity.android_id)
     device_id = identity.device_id or device_id_from_android_id(identity.android_id)
+    store_agent = android_user_agent(identity.android_id)
+    locale, tz_name = storefront_region(storefront)
+    local_user_hash = hashlib.sha256(device_id.encode('utf-8')).hexdigest()
     adi_headers = {
-        'User-Agent': 'Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)',
+        'User-Agent': store_agent,
         'Content-Type': 'application/x-apple-plist',
-        'Accept-Language': 'en-US',
+        'Accept-Language': locale.replace('_', '-'),
     }
     control = {
-        'User-Agent': CONTROL_AGENT,
+        'User-Agent': 'AppleMusic/6.0',
         'Content-Type': 'application/x-www-form-urlencoded',
         'X-Mme-Device-Id': device_id,
-        'X-Apple-I-MD-LU': base64.b64encode(device_id.encode()).decode('ascii'),
-        'X-Apple-Client-App-Name': 'akd',
+        'X-Apple-I-MD-LU': local_user_hash,
+        'X-Apple-Client-App-Name': 'Music',
         'X-Apple-I-Client-Time': _utc(now),
-        'X-Apple-I-TimeZone': 'UTC',
-        'X-Apple-Locale': 'en_US',
-        'X-MMe-Client-Info': CLIENT_INFO,
+        'X-Apple-I-TimeZone': tz_name,
+        'X-Apple-Locale': locale,
+        'X-MMe-Client-Info': android_client_info(identity.android_id),
     }
     bag_response = http(STORE_BAG_URL, b'', adi_headers, 'GET')
     if bag_response.status != 200:
         raise ValueError('bag request failed (HTTP %d)' % bag_response.status)
     bag = _decode(bag_response.body)
+    if isinstance(bag, dict) and isinstance(bag.get('urlBag'), dict):
+        bag = bag['urlBag']
     # The start endpoint normally comes from the GrandSlam URL bag. It can be
     # supplied explicitly because some networks do not serve that lookup.
     if start_url is None:
@@ -350,6 +356,10 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
     if start_headers:
         control = dict(control)
         control.update(start_headers)
+    effective_lu = local_user_hash
+    for key, value in control.items():
+        if key.lower() == 'x-apple-i-md-lu' and isinstance(value, str):
+            effective_lu = value
     finish_url = bag.get('amd-finish-provisioning')
     if not start_url or not finish_url:
         raise ValueError('provisioning endpoints are missing')
@@ -366,12 +376,14 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
     return _finish_store_session(
         http, session, finish_url=finish_url, adi_headers=adi_headers,
         store_guid=store_guid, identity=identity, storefront=storefront, device_id=device_id,
+        local_user_hash=effective_lu, agent=store_agent,
     )
 
 
 def _finish_store_session(http, session, *, finish_url: str, adi_headers: dict,
                           store_guid: str, identity, storefront: str,
-                          device_id: str) -> DeviceProfile:
+                          device_id: str, local_user_hash: str = '',
+                          agent: str = '') -> DeviceProfile:
     """POST a store provisioning packet to ``finish_url`` and build the profile.
 
     Shared by the GSA-start ``provision_store`` flow and the login-triggered
@@ -398,6 +410,8 @@ def _finish_store_session(http, session, *, finish_url: str, adi_headers: dict,
         storefront=storefront,
         store_guid=store_guid,
         device_id=device_id,
+        local_user_hash=local_user_hash,
+        agent=agent,
     )
 
 
@@ -475,6 +489,7 @@ def provision_store_from_challenge(http, identity, spim, *, now: float,
     return _finish_store_session(
         http, session, finish_url=finish_url, adi_headers=adi_headers,
         store_guid=store_guid, identity=identity, storefront=storefront, device_id=device_id,
+        agent=agent,
     )
 
 def provision_windows_device(
