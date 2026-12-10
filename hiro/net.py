@@ -408,7 +408,8 @@ class HttpClient:
         self.close()
 
     def request(self, method: str, url: str, *, headers: dict | None = None,
-                body: bytes | None = None, retries: int | None = None) -> Response:
+                body: bytes | None = None, retries: int | None = None,
+                timeout: float | None = None) -> Response:
         """Execute an HTTP request with retry handling for idempotent methods and clock sync."""
         method_upper = method.upper()
         merged = _merge_headers(self.user_agent, headers)
@@ -417,6 +418,9 @@ class HttpClient:
         configured_retries = self.retries if retries is None else int(retries)
         if configured_retries < 0:
             raise ValueError('retries must be >= 0')
+        effective_timeout = self.timeout if timeout is None else float(timeout)
+        if effective_timeout <= 0:
+            raise ValueError('timeout must be > 0')
         max_retries = configured_retries if method_upper in _RETRYABLE_METHODS else 0
 
         client = self._client_for_url(url)
@@ -428,7 +432,7 @@ class HttpClient:
                     url,
                     headers=merged,
                     content=content,
-                    timeout=self.timeout,
+                    timeout=effective_timeout,
                     follow_redirects=follow_redirects,
                 )
                 break

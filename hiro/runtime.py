@@ -247,11 +247,12 @@ class _LoggingHttpProxy:
     def __init__(self, inner) -> None:
         self._inner = inner
 
-    def request(self, method: str, url: str, *, headers: dict | None = None, body: bytes | None = None):
+    def request(self, method: str, url: str, *, headers: dict | None = None,
+                body: bytes | None = None, **kwargs):
         method_upper = str(method).upper()
         t0 = time.monotonic()
         try:
-            response = self._inner.request(method, url, headers=headers, body=body)
+            response = self._inner.request(method, url, headers=headers, body=body, **kwargs)
         except Exception as exc:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             _http_log.debug(
@@ -517,8 +518,8 @@ class Runtime:
     # ---- sap + store ----
     def _http_callable(self):
         proxy = _LoggingHttpProxy(self.http)
-        def call(url, body, headers, method='POST'):
-            return proxy.request(method, url, headers=headers, body=body or None)
+        def call(url, body, headers, method='POST', **kwargs):
+            return proxy.request(method, url, headers=headers, body=body or None, **kwargs)
         return call
 
     def store_client(self, profile: DeviceProfile, sap):
