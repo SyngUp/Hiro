@@ -69,21 +69,60 @@ def find_path(data: bytes, path: list) -> list:
     return current
 
 
+def _boxes_fill_exactly(data: bytes, start: int, end: int) -> bool:
+    """Return True when ``data[start:end]`` is a non-empty run of complete boxes.
+
+    A zero box size (``size == 0``) means "extends to the end of the enclosing
+    box" and would let fixed-field bytes masquerade as one giant child box, so it
+    is rejected here: sample-entry child boxes always carry explicit sizes.
+    """
+    if start + 8 > end:
+        return False
+    offset = start
+    count = 0
+    while offset + 8 <= end:
+        size = int.from_bytes(data[offset:offset + 4], 'big')
+        header = 8
+        if size == 1:
+            if offset + 16 > end:
+                return False
+            size = int.from_bytes(data[offset + 8:offset + 16], 'big')
+            header = 16
+        elif size == 0:
+            return False
+        if size < header or offset + size > end:
+            return False
+        box_type = data[offset + 4:offset + 8]
+        if not all(0x20 <= byte <= 0x7E for byte in box_type):
+            return False
+        count += 1
+        offset += size
+    return offset == end and count > 0
+
+
 def _sample_entry_child_start(data: bytes, box_type: str, payload: int, end: int) -> int:
-    # ISO/IEC 14496-12 puts 28 fixed bytes on AudioSampleEntry and 78 on
-    # VisualSampleEntry; synthetic unit-test fixtures use 8 fixed bytes.
-    preferred = 78 if box_type in ('encv', 'avc1') else 28
-    for skip in (preferred, 8):
+    # AudioSampleEntry has a 28-byte fixed header for version 0, 44 bytes for
+    # version 1 (4 x u32 packet/frame fields) and 64 bytes for version 2;
+    # VisualSampleEntry has 78. Synthetic unit-test fixtures use an 8-byte
+    # header. Pick the first candidate whose child boxes tile exactly to ``end``.
+    candidates: tuple[int, ...]
+    if box_type in ('encv', 'avc1'):
+        candidates = (78, 8)
+    else:
+        candidates = (28, 44, 64, 8)
+    for skip in candidates:
         pos = payload + skip
         if pos + 8 > end:
             continue
-        try:
-            boxes = list(iter_boxes(data, pos, end))
-        except MediaError:
-            continue
-        if boxes and boxes[-1].end == end:
+        if _boxes_fill_exactly(data, pos, end):
             return pos
-    return payload + preferred
+    # Robust fallback: scan forward from the shortest plausible header for the
+    # first offset whose remainder parses as a complete box run. This covers
+    # non-standard headers such as QuickTime SoundDescription variations.
+    for pos in range(payload + 8, end - 7):
+        if _boxes_fill_exactly(data, pos, end):
+            return pos
+    return payload + (78 if box_type in ('encv', 'avc1') else 28)
 
 
 def _decode_tenc_payload(payload: bytes) -> dict:
