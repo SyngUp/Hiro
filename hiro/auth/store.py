@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import plistlib
 import threading
@@ -16,6 +17,8 @@ from .profile import storefront_region
 
 STORE_BAG_URL = 'https://init.itunes.apple.com/bag.xml?ix=6'
 DEFAULT_STOREFRONT = '143441'
+AMD_DATA_HEADER = 'X-Apple-AMD-Data'
+AMD_ACTION_HEADER = 'X-Apple-AMD-Action'
 DEFAULT_AGENT = 'Music/6.0 Android/14 model/Pixel 8 build/1447 (dt:66)'
 
 
@@ -230,7 +233,7 @@ class StoreClient:
     def __init__(self, http, *, guid: str | None = None, machine_id_header: str | None = None,
                  otp_header=None, sap=None, clock=None,
                  user_agent: str = DEFAULT_AGENT, protocol: str = 'android_amp',
-                 bag_url: str = STORE_BAG_URL, profile=None) -> None:
+                 bag_url: str = STORE_BAG_URL, profile=None, provisioner=None) -> None:
         if profile is not None:
             validate_store_profile(profile)
             if guid is None:
@@ -249,6 +252,10 @@ class StoreClient:
             )
         self.http = http
         self.profile = profile
+        # Optional login-time AMD provisioner called with (spim_bytes, result,
+        # response) when native reports an AMD-Action::SP challenge; it returns a
+        # ready DeviceProfile this client adopts before retrying native.
+        self.provisioner = provisioner
         self.guid = guid
         self.machine_id_header = machine_id_header
         self.otp_header = otp_header
@@ -301,14 +308,40 @@ class StoreClient:
             locale = 'en_US'
         else:
             locale, _tz_name = storefront_region(self.storefront)
-        return {
+        headers = {
             'User-Agent': self.user_agent,
             'Content-Type': 'application/x-apple-plist',
             'Accept-Language': locale.replace('_', '-'),
             'X-Apple-Store-Front': self.storefront,
-            'X-Apple-AMD-M': self.machine_id_header,
-            'X-Apple-AMD': self.otp_header(),
         }
+        # A first-boot client has no ADI yet: send native without AMD proofs so
+        # the server returns the SP provisioning challenge. Provisioned clients
+        # still carry both headers exactly as before.
+        if self.machine_id_header:
+            headers['X-Apple-AMD-M'] = self.machine_id_header
+        amd = self.otp_header() if callable(self.otp_header) else self.otp_header
+        if amd:
+            headers['X-Apple-AMD'] = amd
+        return headers
+
+    def _adopt_profile(self, profile) -> None:
+        """Rebind AMD proofs and identity from a freshly provisioned profile."""
+        self.profile = profile
+        guid = getattr(profile, 'guid', '')
+        if guid:
+            self.guid = guid
+        self.machine_id_header = profile.machine_id_header()
+        clock = self.clock
+
+        def _otp() -> str:
+            seconds = clock() if callable(clock) else None
+            return profile.otp_header(seconds)
+
+        self.otp_header = _otp
+        resolver = getattr(profile, 'user_agent', None)
+        agent = resolver() if callable(resolver) else ''
+        if agent:
+            self.user_agent = agent
 
     def login(self, email: str, password: str, two_factor=None, *,
               guid: str | None = None, platform: str | None = None) -> StoreSession:
@@ -320,18 +353,19 @@ class StoreClient:
         if not isinstance(url, str) or not url.startswith('https://'):
             raise StoreError('bag has no usable authenticateAccount URL')
         is_android = (platform == 'android') or (platform is None and self.protocol == 'android_amp')
-        profile_guid = getattr(self.profile, 'guid', '')
-        if guid is not None:
-            effective_guid = guid
-        elif is_android and profile_guid:
-            effective_guid = profile_guid
-        else:
-            effective_guid = self.guid
         jar = CookieJar()
         code = ''
         retried = False
         redirects = 0
+        provisioned = False
         while True:
+            profile_guid = getattr(self.profile, 'guid', '')
+            if guid is not None:
+                effective_guid = guid
+            elif is_android and profile_guid:
+                effective_guid = profile_guid
+            else:
+                effective_guid = self.guid
             attempt = '1' if not code and not retried else '2'
             payload = {
                 'attempt': attempt,
@@ -366,6 +400,18 @@ class StoreClient:
             _dump_store_reply(response.body, attempt)
             if not isinstance(result, dict):
                 raise StoreError('store authentication response is not a dictionary')
+            response_headers = _response_headers(response)
+            if not provisioned and self.provisioner is not None and _is_sp_challenge(result, response_headers):
+                blob = _header(response_headers, AMD_DATA_HEADER).strip()
+                if not blob:
+                    raise StoreError('AMD provisioning challenge carried no amd-data header')
+                spim_bytes = base64.b64decode(blob + '=' * (-len(blob) % 4))
+                new_profile = self.provisioner(spim_bytes, result, response)
+                self._adopt_profile(new_profile)
+                if getattr(new_profile, 'guid', ''):
+                    guid = new_profile.guid
+                provisioned = True
+                continue
             action = result.get('action') or {}
             # The native endpoint may confirm a session directly (m-allowed
             # plus dsPersonId/passwordToken) without a SetUserAndReset action.
@@ -470,6 +516,14 @@ def _header(headers, name: str) -> str:
             return value
     return ''
 
+
+def _is_sp_challenge(result: dict, headers) -> bool:
+    """Return True when a native reply is an AMD store-provisioning (SP) challenge."""
+    message = result.get('customerMessage')
+    if isinstance(message, str) and message.startswith('AMD-Action::SP'):
+        return True
+    action = _header(headers, AMD_ACTION_HEADER)
+    return action.strip().upper() == 'SP'
 
 def _is_native_2fa_challenge(result: dict) -> bool:
     error_code = str(result.get('errorCode') if result.get('errorCode') is not None else '')

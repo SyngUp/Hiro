@@ -363,6 +363,21 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
     session = StoreProvisioningSession(
         spim, os.urandom(64), hardware, entropy, os.urandom(16), int(now),
     )
+    return _finish_store_session(
+        http, session, finish_url=finish_url, adi_headers=adi_headers,
+        store_guid=store_guid, identity=identity, storefront=storefront, device_id=device_id,
+    )
+
+
+def _finish_store_session(http, session, *, finish_url: str, adi_headers: dict,
+                          store_guid: str, identity, storefront: str,
+                          device_id: str) -> DeviceProfile:
+    """POST a store provisioning packet to ``finish_url`` and build the profile.
+
+    Shared by the GSA-start ``provision_store`` flow and the login-triggered
+    ``provision_store_from_challenge`` flow: both submit the same 260-byte
+    ``clientData`` and extract the same 272-byte store secondary block.
+    """
     finish_body = plistlib.dumps({
         'clientData': base64.b64encode(session.request()).decode('ascii'),
         'guid': store_guid,
@@ -377,11 +392,90 @@ def provision_store(http, identity: DeviceIdentity, *, now: float, hardware: byt
         raise ValueError('transport key must be 16 bytes')
     state = session.finish(setting_info, trust_key)
     return DeviceProfile(
-        android_id=identity.android_id, guid=identity.guid, state=state, storefront=storefront,
+        android_id=getattr(identity, 'android_id', '') or '',
+        guid=identity.guid,
+        state=state,
+        storefront=storefront,
         store_guid=store_guid,
         device_id=device_id,
     )
 
+
+def _store_provision_identity_values(identity) -> tuple[bytes, str, str]:
+    """Return ``(hardware_hash, store_guid, device_id)`` for a store identity."""
+    android_id = getattr(identity, 'android_id', '') or ''
+    hardware = getattr(identity, 'hardware_hash', None)
+    if not isinstance(hardware, (bytes, bytearray)) or len(hardware) != 20:
+        hardware = hardware_hash(android_id)
+    if android_id:
+        store_guid = store_guid_from_android_id(android_id)
+    else:
+        guid = getattr(identity, 'guid', '') or ''
+        seed = getattr(identity, 'device_id', '') or guid
+        if len(guid) == STORE_GUID_LEN:
+            store_guid = guid.upper()
+        else:
+            store_guid = hashlib.sha1(
+                ('hiro:store-guid:v1:' + seed).encode('utf-8')
+            ).hexdigest()[:STORE_GUID_LEN].upper()
+    device_id = getattr(identity, 'device_id', '') or (
+        device_id_from_android_id(android_id) if android_id else '')
+    if not device_id:
+        raise ValueError('store provisioning needs a device id or android id')
+    return bytes(hardware), store_guid, device_id
+
+
+def provision_store_from_challenge(http, identity, spim, *, now: float,
+                                   storefront: str = '143441-1,29',
+                                   finish_url: str | None = None,
+                                   hardware: bytes | None = None,
+                                   entropy=None,
+                                   user_agent: str | None = None,
+                                   locale: str | None = None) -> DeviceProfile:
+    """Provision a fresh store profile from an AMD SP challenge captured at login.
+
+    ``spim`` is the decoded ``x-...-amd-data`` header (about 347 bytes) from the
+    native ``AMD-Action::SP`` reply. The finish step posts the 260-byte
+    ``clientData`` with Android adi headers only — real Android UA and the
+    storefront locale, never the macOS control-agent header set — then reuses the
+    same 272-byte store-secondary extraction as ``provision_store``.
+    """
+    if isinstance(spim, (bytes, bytearray)):
+        challenge = bytes(spim)
+    else:
+        raw = str(spim)
+        challenge = base64.b64decode(raw + '=' * (-len(raw) % 4))
+    resolved_hardware, store_guid, device_id = _store_provision_identity_values(identity)
+    if hardware is not None:
+        if len(hardware) != 20:
+            raise ValueError('hardware hash must be 20 bytes')
+        resolved_hardware = bytes(hardware)
+    if entropy is None:
+        entropy = BodyEntropy(os.urandom(32), os.urandom(20), os.urandom(20), os.urandom(12))
+    android_id = getattr(identity, 'android_id', '') or ''
+    agent = (user_agent or (android_user_agent(android_id) if android_id else None)
+             or CLIENT_ENVIRONMENTS['android'][0])
+    language = locale or storefront_region(storefront)[0].replace('_', '-')
+    adi_headers = {
+        'User-Agent': agent,
+        'Content-Type': 'application/x-apple-plist',
+        'Accept-Language': language,
+    }
+    if finish_url is None:
+        bag_response = http(STORE_BAG_URL, b'', adi_headers, 'GET')
+        if bag_response.status != 200:
+            raise ValueError('bag request failed (HTTP %d)' % bag_response.status)
+        bag = _decode(bag_response.body)
+        finish_url = bag.get('amd-finish-provisioning')
+    if not isinstance(finish_url, str) or not finish_url:
+        raise ValueError('store provisioning endpoint is missing')
+    session = StoreProvisioningSession(
+        challenge, os.urandom(64), resolved_hardware, entropy, os.urandom(16), int(now),
+    )
+    return _finish_store_session(
+        http, session, finish_url=finish_url, adi_headers=adi_headers,
+        store_guid=store_guid, identity=identity, storefront=storefront, device_id=device_id,
+    )
 
 def provision_windows_device(
     http,

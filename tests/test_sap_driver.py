@@ -56,8 +56,12 @@ class SapDriverTests(unittest.TestCase):
                         **kwargs,
                     )
                 self.assertTrue(session.ready())
-                self.assertEqual(len(seen), 2)
-                post_method, post_url, post_headers, _ = seen[1]
+                # Android sends an empty xp/register probe before the SAP cert fetch.
+                self.assertEqual(len(seen), 3)
+                get_method, get_url, _, _ = seen[0]
+                self.assertEqual(get_method, 'GET')
+                self.assertEqual(get_url, 'https://xp.mzstatic.com/register')
+                post_method, post_url, post_headers, _ = seen[2]
                 self.assertEqual(post_method, 'POST')
                 self.assertEqual(post_url, bag['sign-sap-setup'])
                 self.assertEqual(post_headers['Content-Type'], SAP_CONTENT_TYPES['android'])

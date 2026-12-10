@@ -449,6 +449,15 @@ class Runtime:
             return True
         return bool(getattr(backend, 'store_profile_required', True))
 
+    def _firstboot_login_allowed(self, store_state=None) -> bool:
+        """Return True when login may bootstrap a store ADI in an empty store dir."""
+        if self.backend_name != 'port':
+            return False
+        directory = Path(store_state).expanduser() if store_state is not None else self.store_state_dir
+        if directory is None:
+            return False
+        return not (Path(directory) / 'device.json').exists()
+
     def _session_profile(self) -> SessionProfile:
         session = self.store_session()
         if not session.guid and not session.machine_id:
@@ -478,10 +487,11 @@ class Runtime:
               store_state=None,
               session_out: Path | str | None = None) -> dict:
         """Sign in directly to the store, persist the run session, and return a summary dict."""
-        # Fail fast on a missing or wrong store profile: no network traffic may
-        # happen before the store leg is known to be usable.
+        # Fail fast on a wrong store profile, but let a genuinely fresh store
+        # directory (no device.json yet) bootstrap its ADI during this login.
         if self._backend_requires_store_profile(store_state):
-            self._require_store_profile(store_state=store_state)
+            if not self._firstboot_login_allowed(store_state):
+                self._require_store_profile(store_state=store_state)
         backend = self.backend_for(store_state)
         _log.info(
             'login: starting direct sign-in (backend={})',

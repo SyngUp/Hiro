@@ -7,6 +7,10 @@ import plistlib
 
 from .sap import SapEntropy, SapSession
 
+# Real Android clients send an empty registration probe before the SAP certificate
+# fetch; the 2-byte reply is not used, so failures here are ignored.
+XP_REGISTER_URL = 'https://xp.mzstatic.com/register'
+
 
 def _bytes_field(document: dict, key: str) -> bytes:
     value = document.get(key)
@@ -45,6 +49,11 @@ def open_sap_session(http, bag: dict, common_headers: dict, device_type: int = 6
     setup_url = bag.get('sign-sap-setup')
     if not certificate_url or not setup_url:
         raise ValueError('bag is missing the SAP endpoints')
+    if platform == 'android':
+        try:
+            http(XP_REGISTER_URL, b'', {'User-Agent': common_headers.get('User-Agent', '')}, 'GET')
+        except Exception:  # noqa: BLE001 - registration probe is best-effort
+            pass
     certificate_response = http(certificate_url, b'', dict(common_headers), 'GET')
     if certificate_response.status != 200:
         raise ValueError('SAP certificate HTTP %d' % certificate_response.status)
