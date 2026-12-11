@@ -48,6 +48,7 @@ from .runtime import (
     _is_directory_output,
     _merge_catalog_tracks,
     _track_filename,
+    _track_output_dir,
     _summarize_station_prechecks,
     _unique_batch_target,
 )
@@ -352,15 +353,18 @@ def _plan_single_output_path(
     *,
     track: CatalogTrack | None = None,
     name_template: str | None = None,
+    default_dir_layout: bool | None = None,
 ) -> Path:
     """Compute single-track output path without creating directories on disk."""
+    is_default = (out is None) if default_dir_layout is None else bool(default_dir_layout)
     if out is None:
         base = Path('downloads/music-videos') if kind in ('music-video', 'music-videos') else Path('downloads')
         return base / _track_filename(adam_id, kind, track=track, name_template=name_template)
     raw = str(out)
     path = Path(raw).expanduser()
     if _is_directory_output(out):
-        return path / _track_filename(adam_id, kind, track=track, name_template=name_template)
+        target_dir = path / 'music-videos' if (is_default and kind in ('music-video', 'music-videos')) else path
+        return target_dir / _track_filename(adam_id, kind, track=track, name_template=name_template)
     return path
 
 
@@ -464,6 +468,14 @@ def _run_inspect(
     name_template = kwargs.get('name_template')
     if name_template is not None:
         validate_name_template(name_template)
+    playlist_name_template = kwargs.get('playlist_name_template')
+    if playlist_name_template is not None:
+        validate_name_template(playlist_name_template)
+    dir_template = kwargs.get('dir_template')
+    if dir_template is not None:
+        validate_dir_template(dir_template)
+    default_dir_layout = kwargs.get('default_dir_layout')
+    is_default_layout = (args.out is None) if default_dir_layout is None else bool(default_dir_layout)
     effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
 
     url_list = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
@@ -500,6 +512,9 @@ def _run_inspect(
     failed: list[dict] = []
     collections: list[dict] = []
     queue: list[tuple[StoreLink, str, CatalogTrack | None, str]] = []
+    queue_kinds: list[str] = []
+    queue_playlists: list[str] = []
+    queue_playlist_indices: list[int | None] = []
     station_links: list[StoreLink] = []
     is_collection_or_batch = batch_mode
 
@@ -523,7 +538,7 @@ def _run_inspect(
             collection = runtime._resolve_catalog(ctx, link)
             selected = select_tracks(collection.tracks, tracks_spec)
             collections.append({**collection.to_dict(), 'selected_tracks': len(selected)})
-            for track in selected:
+            for col_pos, track in enumerate(selected, 1):
                 track_link = StoreLink(
                     kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
                     resource_id=track.adam_id,
@@ -532,12 +547,19 @@ def _run_inspect(
                     track_id=track.adam_id,
                 )
                 queue.append((track_link, track.adam_id, track, track.kind))
+                queue_kinds.append(collection.kind)
+                queue_playlists.append(collection.title if collection.kind == 'playlist' else '')
+                queue_playlist_indices.append(col_pos if collection.kind == 'playlist' else None)
         else:
             adam_id = link.track_id or link.resource_id
+            single_kind = 'music-video' if link.kind in ('music-video', 'music-videos') else 'song'
             if tracks_spec is not None:
                 select_tracks([adam_id], tracks_spec)
             single_meta = runtime._resolve_song_meta(ctx, link, adam_id)
             queue.append((link, adam_id, single_meta, link.kind))
+            queue_kinds.append(single_kind)
+            queue_playlists.append('')
+            queue_playlist_indices.append(None)
     else:
         parsed_batch_links: list[StoreLink] = []
         for raw_url in url_list:
@@ -594,7 +616,7 @@ def _run_inspect(
                     })
                     continue
                 collections.append({**collection.to_dict(), 'selected_tracks': len(selected)})
-                for track in selected:
+                for col_pos, track in enumerate(selected, 1):
                     track_link = StoreLink(
                         kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
                         resource_id=track.adam_id,
@@ -603,10 +625,17 @@ def _run_inspect(
                         track_id=track.adam_id,
                     )
                     queue.append((track_link, track.adam_id, track, track.kind))
+                    queue_kinds.append(collection.kind)
+                    queue_playlists.append(collection.title if collection.kind == 'playlist' else '')
+                    queue_playlist_indices.append(col_pos if collection.kind == 'playlist' else None)
             else:
                 adam_id = link.track_id or link.resource_id
+                single_kind = 'music-video' if link.kind in ('music-video', 'music-videos') else 'song'
                 single_meta = runtime._resolve_song_meta(ctx, link, adam_id)
                 queue.append((link, adam_id, single_meta, link.kind))
+                queue_kinds.append(single_kind)
+                queue_playlists.append('')
+                queue_playlist_indices.append(None)
 
     out_dir: Path | None = None
     if not list_variants and is_collection_or_batch:
@@ -619,6 +648,7 @@ def _run_inspect(
 
     entries: list[dict] = []
     used_names: set[str] = set()
+    planned_dirs: list[Path] = []
     for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
         try:
             master_url, master, dispatch_meta = _resolve_master_for_track(runtime, ctx, adam_id)
@@ -664,12 +694,32 @@ def _run_inspect(
                     if is_collection_or_batch:
                         naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
                         assert out_dir is not None
-                        target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
+                        item_kind = queue_kinds[pos - 1]
+                        item_playlist = item_kind == 'playlist'
+                        item_playlist_name = (queue_playlists[pos - 1] or None) if item_playlist else None
+                        item_template = (
+                            (playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE)
+                            if (item_playlist and name_template is None)
+                            else effective_template
+                        )
+                        item_dir = _track_output_dir(
+                            out_dir, naming_track, item_kind,
+                            is_default=is_default_layout, dir_template=dir_template,
+                            playlist_name=item_playlist_name,
+                        )
+                        planned_dirs.append(item_dir)
+                        target = _unique_batch_target(
+                            item_dir, naming_track, item_template, used_names,
+                            playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
+                            playlist_name=item_playlist_name,
+                        )
                     else:
                         out_is_dir = _is_directory_output(args.out)
+                        use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
                         target = _plan_single_output_path(
                             args.out, adam_id, track_link.kind, track=merged,
-                            name_template=effective_template if (out_is_dir or name_template is not None) else None,
+                            name_template=effective_template if use_name_template else None,
+                            default_dir_layout=default_dir_layout,
                         )
                     chosen_desc = describe_classic_asset(chosen_asset)
                     _log.info(
@@ -733,15 +783,35 @@ def _run_inspect(
                 if is_collection_or_batch:
                     naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
                     assert out_dir is not None
-                    target = _unique_batch_target(out_dir, naming_track, effective_template, used_names)
+                    item_kind = queue_kinds[pos - 1]
+                    item_playlist = item_kind == 'playlist'
+                    item_playlist_name = (queue_playlists[pos - 1] or None) if item_playlist else None
+                    item_template = (
+                        (playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE)
+                        if (item_playlist and name_template is None)
+                        else effective_template
+                    )
+                    item_dir = _track_output_dir(
+                        out_dir, naming_track, item_kind,
+                        is_default=is_default_layout, dir_template=dir_template,
+                        playlist_name=item_playlist_name,
+                    )
+                    planned_dirs.append(item_dir)
+                    target = _unique_batch_target(
+                        item_dir, naming_track, item_template, used_names,
+                        playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
+                        playlist_name=item_playlist_name,
+                    )
                 else:
                     out_is_dir = _is_directory_output(args.out)
+                    use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
                     target = _plan_single_output_path(
                         args.out,
                         adam_id,
                         track_link.kind,
                         track=merged,
-                        name_template=effective_template if (out_is_dir or name_template is not None) else None,
+                        name_template=effective_template if use_name_template else None,
+                        default_dir_layout=default_dir_layout,
                     )
                 _log.info(
                     'dry-run: {}/{} id={}{} quality={} ({}, {} kbps) -> {}',
@@ -842,6 +912,11 @@ def _run_inspect(
             'media_request_count': ctx['stats']['media_request_count'],
         }
     else:
+        summary_out_dir = out_dir
+        if out_dir is not None and not batch_mode and planned_dirs:
+            unique_planned_dirs = list(dict.fromkeys(planned_dirs))
+            if len(unique_planned_dirs) == 1:
+                summary_out_dir = unique_planned_dirs[0]
         summary = {
             'mode': 'dry-run',
             'dry_run': True,
@@ -850,7 +925,7 @@ def _run_inspect(
             'collections': collections,
             'quality': quality,
             'name_template': effective_template,
-            'output_dir': str(out_dir) if out_dir is not None else None,
+            'output_dir': str(summary_out_dir) if summary_out_dir is not None else None,
             'total': len(entries) + len(failed),
             'planned_count': len(entries),
             'failed_count': len(failed),
@@ -896,6 +971,8 @@ def _run(args) -> int:
         kwargs['playlist_name_template'] = validate_name_template(args.playlist_name_template)
     if getattr(args, 'dir_template', None):
         kwargs['dir_template'] = args.dir_template
+    if getattr(args, '_out_from_config', False) and args.out is not None:
+        kwargs['default_dir_layout'] = True
     if getattr(args, 'no_metadata', False):
         kwargs['embed_metadata'] = False
     if getattr(args, 'no_artwork', False):
@@ -1041,6 +1118,8 @@ def _radio(args) -> int:
         kwargs['playlist_name_template'] = validate_name_template(args.playlist_name_template)
     if getattr(args, 'dir_template', None):
         kwargs['dir_template'] = args.dir_template
+    if getattr(args, '_out_from_config', False) and args.out is not None:
+        kwargs['default_dir_layout'] = True
     if getattr(args, 'fetch_lyrics', True) is False:
         kwargs['fetch_lyrics'] = False
     if getattr(args, 'relogin', False):
@@ -1629,6 +1708,17 @@ def _classic_decrypt(args) -> int:
     )
     return 0
 
+def _cli_has_out_flag(argv: list[str]) -> bool:
+    for token in argv:
+        if token == '--':
+            break
+        if token in ('-o', '--out') or token.startswith('--out='):
+            return True
+        if token.startswith('-o') and not token.startswith('--') and len(token) > 2:
+            return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments, dispatch the selected subcommand, and return a process exit code."""
     try:
@@ -1640,6 +1730,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     parser = build_parser(config=config)
     args = parser.parse_args(argv)
+    out_from_config = False
     if not config.is_empty:
         cmd_path: tuple[str, ...] = (args.command,)
         sub_cmd = getattr(args, f"{args.command}_command", None)
@@ -1651,6 +1742,9 @@ def main(argv: list[str] | None = None) -> int:
             args.verbose = bool(cmd_values["verbose"])
         if "-q" not in raw_tokens and "--quiet" not in raw_tokens and "quiet" in cmd_values:
             args.quiet = bool(cmd_values["quiet"])
+        if "out" in cmd_values and not _cli_has_out_flag(raw_tokens):
+            out_from_config = True
+    args._out_from_config = out_from_config
     setup_logging(
         verbose=bool(getattr(args, 'verbose', False)),
         quiet=bool(getattr(args, 'quiet', False)),
