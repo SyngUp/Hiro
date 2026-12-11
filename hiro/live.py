@@ -2492,15 +2492,24 @@ def inspect_mp4_artifact(path: Path | str) -> dict:
                                         sr_int = sr_fixed >> 16
                                         if sr_int >= 8000:
                                             stsd_sample_rate = sr_int
-                                        # Parse ALACSpecificConfig inside nested alac box (supports >65535 Hz)
+                                        # Parse ALACSpecificConfig inside nested alac box (or QuickTime wave/alac; supports >65535 Hz)
                                         try:
-                                            for sub in iter_boxes(ep, 28, len(ep)):
+                                            from .media import _sample_entry_child_start
+                                            child_off = _sample_entry_child_start(stsd_p, entry.type, entry.payload_start, entry.end) - entry.payload_start
+                                            alac_subs = []
+                                            for sub in iter_boxes(ep, child_off, len(ep)):
                                                 if sub.type == 'alac':
-                                                    ap = ep[sub.payload_start:sub.end]
-                                                    if len(ap) >= 28:
-                                                        sr32 = struct.unpack_from('>I', ap, 24)[0]
-                                                        if 8000 <= sr32 <= 768000:
-                                                            alac_sample_rate = sr32
+                                                    alac_subs.append(sub)
+                                                elif sub.type == 'wave':
+                                                    alac_subs.extend(
+                                                        w for w in iter_boxes(ep, sub.payload_start, sub.end) if w.type == 'alac'
+                                                    )
+                                            for sub in alac_subs:
+                                                ap = ep[sub.payload_start:sub.end]
+                                                if len(ap) >= 28:
+                                                    sr32 = struct.unpack_from('>I', ap, 24)[0]
+                                                    if 8000 <= sr32 <= 768000:
+                                                        alac_sample_rate = sr32
                                         except Exception:
                                             pass
                                     break

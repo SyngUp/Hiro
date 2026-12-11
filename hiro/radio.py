@@ -40,6 +40,7 @@ from .media_pipeline import (
     _cleanup_part,
     _commit_part,
     _fetch_range_with_retry,
+    _shift_segment_base_offsets,
     decrypt_segment,
     finalize_m4a_file,
     iter_segments_concurrent,
@@ -1805,6 +1806,7 @@ def record_radio_stream(    http,
     base_decode_time: int | None = None
     media_timescale: int | None = None
     init_written = False
+    init_delta = 0
     is_vod = False
     target_duration_req: float | None = duration_cap
     log_prefix = f"radio[{track_label}]" if track_label else "radio"
@@ -1874,10 +1876,11 @@ def record_radio_stream(    http,
         )
 
     def _write_segment(handle, seg: RadioMediaSegment, raw_seg: bytes, raw_init: bytes, tencs: dict[int, dict[str, Any]]) -> None:
-        nonlocal init_written, written_bytes, segments_recorded, recorded_duration, base_decode_time, media_timescale
+        nonlocal init_written, init_delta, written_bytes, segments_recorded, recorded_duration, base_decode_time, media_timescale
         if not init_written:
             media_timescale = _extract_init_timescale(raw_init)
             plain_init = strip_protection(raw_init) if tencs else raw_init
+            init_delta = len(plain_init) - len(raw_init)
             handle.write(plain_init)
             handle.flush()
             written_bytes += len(plain_init)
@@ -1891,6 +1894,9 @@ def record_radio_stream(    http,
             plain_seg = decrypt_segment(raw_seg, key_mat.key, tencs, seg_iv)
         else:
             plain_seg = raw_seg
+
+        if init_delta != 0:
+            plain_seg = _shift_segment_base_offsets(plain_seg, init_delta)
 
         if rebase_timestamps:
             plain_seg, base_decode_time = rebase_fragment_timestamps(plain_seg, base_decode_time)

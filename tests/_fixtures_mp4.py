@@ -315,23 +315,31 @@ def build_tenc(crypt_blocks: int = 0, skip_blocks: int = 0, iv_size: int = 16) -
 
 def build_init(video: bool = False) -> bytes:
     """Build a minimal protected fMP4 initialization segment for tests."""
-    # ftyp + moov/trak/mdia/minf/stbl/stsd/<entry>/sinf/schi/tenc
+    # ftyp + moov/(mvhd + trak/(tkhd + mdia/(mdhd + hdlr + minf/stbl/stsd/<entry>/sinf/schi/tenc)) + mvex/trex)
     entry_type = 'encv' if video else 'enca'
+    handler = b'vide' if video else b'soun'
+    timescale = 90000 if video else 44100
     sinf = build_box('sinf', build_box('schi', build_tenc()))
     sample_entry = build_box(entry_type, bytes(8) + sinf)
     stsd = build_box('stsd', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + sample_entry)
     stbl = build_box('stbl', stsd)
     minf = build_box('minf', stbl)
-    mdia = build_box('mdia', minf)
-    trak = build_box('trak', mdia)
-    moov = build_box('moov', trak)
+    mdhd = build_box('mdhd', struct.pack('>IIIII', 0, 0, 0, timescale, 0) + bytes(4))
+    hdlr = build_box('hdlr', bytes(8) + handler + bytes(12))
+    mdia = build_box('mdia', mdhd + hdlr + minf)
+    tkhd = build_box('tkhd', struct.pack('>IIIIII', 0x00000001, 0, 0, 1, 0, 0) + bytes(60))
+    trak = build_box('trak', tkhd + mdia)
+    mvhd = build_box('mvhd', struct.pack('>IIIII', 0, 0, 0, timescale, 0) + bytes(80))
+    trex = build_box('trex', struct.pack('>IIIIII', 0, 1, 1, 1024, 0, 0))
+    mvex = build_box('mvex', trex)
+    moov = build_box('moov', mvhd + trak + mvex)
     ftyp = build_box('ftyp', b'iso6' + (0).to_bytes(4, 'big') + b'iso6mp41')
     return ftyp + moov
 
 
 def build_segment(samples, key: bytes, iv: bytes = bytes(16)) -> bytes:
     """Build a minimal encrypted fMP4 media segment (``moof`` + ``mdat``) for tests."""
-    # One trun with per-sample sizes plus a senc with per-sample IVs.
+    # One tfhd + trun with per-sample sizes plus a senc with per-sample IVs.
     encrypted = bytearray()
     sizes = []
     for sample in samples:
@@ -339,6 +347,7 @@ def build_segment(samples, key: bytes, iv: bytes = bytes(16)) -> bytes:
         cipher = (cbc_encrypt(key, iv, sample[:aligned]) if aligned else b'') + sample[aligned:]
         encrypted += cipher
         sizes.append(len(cipher))
+    tfhd = build_box('tfhd', struct.pack('>II', 0x020000, 1))
     trun_payload = bytearray()
     trun_payload += bytes([0, 0x00, 0x02, 0x01])  # version 0, flags: data-offset + sample-size
     trun_payload += len(sizes).to_bytes(4, 'big')
@@ -351,13 +360,13 @@ def build_segment(samples, key: bytes, iv: bytes = bytes(16)) -> bytes:
     senc_payload += len(sizes).to_bytes(4, 'big')
     for _ in sizes:
         senc_payload += iv
-    traf = build_box('traf', build_box('trun', bytes(trun_payload)) + build_box('senc', bytes(senc_payload)))
+    traf = build_box('traf', tfhd + build_box('trun', bytes(trun_payload)) + build_box('senc', bytes(senc_payload)))
     moof = build_box('moof', traf)
     # data offset is relative to the start of the moof
     data_offset = len(moof) + 8
     patched = bytearray(trun_payload)
     patched[8:12] = data_offset.to_bytes(4, 'big', signed=True)
-    traf = build_box('traf', build_box('trun', bytes(patched)) + build_box('senc', bytes(senc_payload)))
+    traf = build_box('traf', tfhd + build_box('trun', bytes(patched)) + build_box('senc', bytes(senc_payload)))
     moof = build_box('moof', traf)
     mdat = build_box('mdat', bytes(encrypted))
     return moof + mdat

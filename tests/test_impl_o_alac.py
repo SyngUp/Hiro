@@ -134,8 +134,8 @@ class StripProtectionMatrixTests(unittest.TestCase):
                         self.assertEqual(entry.type, "alac")
                         child = _sample_entry_child_start(out, entry.type, entry.payload_start, entry.end)
                         types = [b.type for b in iter_boxes(out, child, entry.end)]
-                        self.assertIn("alac", types)
-                        self.assertIn("free", types)
+                        self.assertEqual(types, ["alac"])
+                        self.assertNotIn("free", types)
                         self.assertNotIn("sinf", types)
                         self.assertNotIn("enca", types)
                         self.assertNotIn("encs", types)
@@ -149,8 +149,8 @@ class StripProtectionMatrixTests(unittest.TestCase):
                 self.assertEqual(entry.type, "avc1")
                 child = _sample_entry_child_start(out, entry.type, entry.payload_start, entry.end)
                 types = [b.type for b in iter_boxes(out, child, entry.end)]
-                self.assertIn("avcC", types)
-                self.assertIn("free", types)
+                self.assertEqual(types, ["avcC"])
+                self.assertNotIn("free", types)
                 self.assertNotIn("sinf", types)
 
     def test_version1_parse_tenc_entries(self) -> None:

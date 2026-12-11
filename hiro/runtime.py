@@ -676,7 +676,7 @@ class Runtime:
             'quality_priority': (),
             'save_playlist': False,
             'muxer': 'none',
-            'progressive': False,
+            'progressive': True,
             'resume': True,
             'fsync': True,
             'media_user_token': None,
@@ -1868,7 +1868,7 @@ class Runtime:
             quality_priority: tuple[str, ...] | None = None,
             save_playlist: bool = False,
             muxer: str = 'none',
-            progressive: bool = False,
+            progressive: bool = True,
             resume: bool = True,
             subtitles: str = 'sidecar',
             fsync: bool = True) -> dict:
@@ -1905,6 +1905,8 @@ class Runtime:
                 source=source,
                 lease=lease,
                 muxer=muxer,
+                progressive=progressive,
+                resume=resume,
                 subtitles=subtitles,
             )
         quality = validate_quality(quality)
@@ -2165,6 +2167,8 @@ class Runtime:
         lease: bool = False,
         used_names: set[str] | None = None,
         muxer: str = 'none',
+        progressive: bool = True,
+        resume: bool = True,
         subtitles: str = 'sidecar',
     ) -> dict:
         """Resolve any Apple Music ``ra.`` station (tracks queue, VOD episode, or live stream)."""
@@ -2195,6 +2199,8 @@ class Runtime:
             skip_precheck=skip_precheck,
             lease=lease,
         )
+        ctx['progressive'] = bool(progressive)
+        ctx['resume'] = bool(resume)
         if media_user_token:
             ctx['media_user_token'] = media_user_token
             ctx['media_user_token_source'] = 'explicit'
@@ -2756,7 +2762,7 @@ class Runtime:
                   quality_priority: tuple[str, ...] | None = None,
                   save_playlist: bool = False,
                   muxer: str = 'none',
-                  progressive: bool = False,
+                  progressive: bool = True,
                   resume: bool = True,
                   song_concurrency: int = 4,
                   subtitles: str = 'sidecar',
@@ -3031,6 +3037,8 @@ class Runtime:
                     lease=lease,
                     used_names=used_names,
                     muxer=muxer,
+                    progressive=progressive,
+                    resume=resume,
                     subtitles=subtitles_mode,
                 )
                 raw_ctrl = station_res.get('control_requests')

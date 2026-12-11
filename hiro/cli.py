@@ -949,10 +949,10 @@ def _run(args) -> int:
         kwargs['muxer'] = args.muxer
     if getattr(args, 'subtitles', None):
         kwargs['subtitles'] = validate_subtitles_mode(args.subtitles)
-    if getattr(args, 'progressive', False):
-        kwargs['progressive'] = True
-    if getattr(args, 'resume', False):
-        kwargs['resume'] = True
+    if not getattr(args, 'progressive', True):
+        kwargs['progressive'] = False
+    if not getattr(args, 'resume', True):
+        kwargs['resume'] = False
     if getattr(args, 'duration', None) is not None:
         kwargs['duration'] = validate_radio_duration(args.duration)
     if getattr(args, 'limit', None) is not None:
@@ -1310,7 +1310,10 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
     run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
     run.add_argument("--muxer", choices=("none", "auto"), default="none", help="Audio/video muxer backend for dual-track output: \"none\" uses the pure-Python muxer (default, no ffmpeg needed); \"auto\" prefers the pure-Python muxer and falls back to ffmpeg when it fails.")
-    run.add_argument("--progressive", action="store_true", help="After download, defragment fragmented MP4 output into a seekable progressive MP4 (moves samples out of moof/mdat, no ffmpeg needed).")
+    progressive_group = run.add_mutually_exclusive_group()
+    progressive_group.add_argument("--progressive", dest="progressive", action="store_true", help="Defragment fragmented MP4 output into a seekable progressive M4A/MP4 (default, no ffmpeg needed).")
+    progressive_group.add_argument("--no-progressive", dest="progressive", action="store_false", help="Keep raw fragmented MP4 (moof/mdat) output without defragmentation.")
+    run.set_defaults(progressive=True)
     resume_group = run.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", dest="resume", action="store_true", help="Resume large single-file/Classic downloads from the last complete MP4 box in the existing .part file (default).")
     resume_group.add_argument("--no-resume", dest="resume", action="store_false", help="Always restart large downloads from scratch.")

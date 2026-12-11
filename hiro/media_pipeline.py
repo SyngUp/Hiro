@@ -22,6 +22,7 @@ from .log import format_bytes, get_logger, sanitize_url
 from .media import (
     FASTSTART_HEAD_TYPES,
     TrackMetadata,
+    _iter_raw_boxes,
     _patch_moov_chunk_offsets,
     decrypt_classic_mp4,
     decrypt_fragment,
@@ -211,20 +212,39 @@ _TAG_COPY_CHUNK = 8 * 1024
 _MAX_MOOV_BYTES = 64 * 1024 * 1024
 
 
-def _defragment_in_place(target: Path) -> None:
-    """Convert a fragmented MP4 file to progressive MP4 in place when it has moof boxes."""
-    from .defrag import defragment_file
+def _defragment_in_place(
+    target: Path,
+    *,
+    metadata: TrackMetadata | None = None,
+    faststart: bool = True,
+    fsync: bool = True,
+) -> bool:
+    """Convert a fragmented MP4 file to progressive M4A/MP4 in place when it has moof boxes.
+
+    Returns ``True`` when defragmentation ran (including metadata/faststart/free-padding
+    in a single pass), or ``False`` when the file was not fragmented.
+    """
+    from .defrag import FASTSTART_FREE_PADDING_BYTES, defragment_file
 
     top_boxes = list_top_level_boxes(target)
     if not any(entry[0] == 'moof' for entry in top_boxes):
-        return
+        return False
     temporary = target.with_name(target.name + '.defrag.part')
     try:
-        defragment_file(target, temporary, overwrite=True)
+        defragment_file(
+            target,
+            temporary,
+            overwrite=True,
+            metadata=metadata,
+            faststart=faststart,
+            free_padding=FASTSTART_FREE_PADDING_BYTES if faststart else 0,
+            fsync=fsync,
+        )
         os.replace(temporary, target)
     except BaseException:
         _cleanup_part(temporary)
         raise
+    return True
 
 
 def finalize_m4a_file(
@@ -237,8 +257,14 @@ def finalize_m4a_file(
 ) -> Path:
     """Stream-remux an MP4/M4A file in place with faststart, metadata, and/or progressive defrag."""
     target = Path(path)
-    if progressive:
-        _defragment_in_place(target)
+    has_meta = metadata is not None and not metadata.is_empty()
+    if progressive and _defragment_in_place(
+        target,
+        metadata=metadata if has_meta else None,
+        faststart=faststart,
+        fsync=fsync,
+    ):
+        return target
     top = list_top_level_boxes(target)
     if not top:
         return target
@@ -252,7 +278,6 @@ def finalize_m4a_file(
             size=_moov_size,
             limit=_MAX_MOOV_BYTES,
         )
-    has_meta = metadata is not None and not metadata.is_empty()
     already_faststart = is_faststart_boxes([entry[0].encode('latin-1') for entry in top])
     if not has_meta and (not faststart or already_faststart):
         return target
@@ -325,6 +350,36 @@ def finalize_m4a_file(
     return target
 
 
+def _shift_segment_base_offsets(segment: bytes, delta: int) -> bytes:
+    """Shift explicit ``tfhd.base_data_offset`` values in a segment by ``delta`` bytes."""
+    if delta == 0 or not segment:
+        return segment
+    data: bytearray | None = None
+    for b_type, _b_start, b_payload, b_end in _iter_raw_boxes(segment, 0, len(segment)):
+        if b_type != b'moof':
+            continue
+        for c_type, _c_start, c_payload, c_end in _iter_raw_boxes(segment, b_payload, b_end):
+            if c_type != b'traf':
+                continue
+            for t_type, _t_start, t_payload, t_end in _iter_raw_boxes(segment, c_payload, c_end):
+                if t_type != b'tfhd' or t_end - t_payload < 16:
+                    continue
+                flags = int.from_bytes(segment[t_payload + 1:t_payload + 4], 'big')
+                if flags & 0x000001:
+                    old_off = int.from_bytes(segment[t_payload + 8:t_payload + 16], 'big')
+                    new_off = old_off + delta
+                    if new_off < 0:
+                        raise MediaError(
+                            'shifted tfhd base_data_offset is negative',
+                            old_offset=old_off,
+                            delta=delta,
+                        )
+                    if data is None:
+                        data = bytearray(segment)
+                    data[t_payload + 8:t_payload + 16] = new_off.to_bytes(8, 'big')
+    return bytes(data) if data is not None else segment
+
+
 def write_plaintext_stream(
     path,
     init: bytes,
@@ -360,6 +415,7 @@ def write_plaintext_stream(
             total = None
     step = max(1, (total + 3) // 4) if (total is not None and total > 0) else 5
     init_out = strip_protection(init) if strip else init
+    init_delta = len(init_out) - len(init)
     written_bytes = len(init_out)
     count = 0
     last_logged = 0
@@ -374,6 +430,8 @@ def write_plaintext_stream(
                 else:
                     seg_key, seg_iv = key, iv
                 plain = decrypt_segment(segment, seg_key, tencs, seg_iv)
+                if init_delta != 0:
+                    plain = _shift_segment_base_offsets(plain, init_delta)
                 handle.write(plain)
                 handle.flush()
                 written_bytes += len(plain)
