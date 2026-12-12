@@ -1457,7 +1457,7 @@ class Runtime:
             target,
             headers=cdn_headers,
             overwrite=overwrite,
-            metadata=media_meta,
+            metadata=_enrich_track_metadata(media_meta, merged_track, adam_id),
             faststart=faststart,
             progressive=bool(ctx.get('progressive')),
             resume=bool(ctx.get('resume')),
@@ -3158,24 +3158,54 @@ def _enrich_track_metadata(
     track: CatalogTrack | None,
     adam_id: str,
 ) -> TrackMetadata | None:
-    """Fill the extended tag fields that catalog and dispatch data can supply."""
+    """Fill the extended AMDL-aligned tag fields that catalog and dispatch data can supply."""
     if meta is None:
         return None
     updates: dict[str, Any] = {}
-    if track is not None and track.isrc and not meta.isrc:
-        updates['isrc'] = track.isrc
-    if not meta.track_title and meta.title:
-        updates['track_title'] = meta.title
+    if track is not None:
+        if track.isrc and not meta.isrc:
+            updates['isrc'] = track.isrc
+        if track.copyright and not meta.copyright:
+            updates['copyright'] = track.copyright
+        if track.record_label and not meta.publisher:
+            updates['publisher'] = track.record_label
+        if track.upc and not meta.upc:
+            updates['upc'] = track.upc
+        if track.artists and not meta.artists:
+            updates['artists'] = track.artists
+        if track.album_artists and not meta.album_artists:
+            updates['album_artists'] = track.album_artists
+        if track.is_compilation and not meta.compilation:
+            updates['compilation'] = True
+        if track.content_rating and not meta.rating:
+            rating_val = 1 if track.content_rating.lower() in ('explicit', '1') else (
+                2 if track.content_rating.lower() in ('clean', 'cleaned', '2') else 0
+            )
+            if rating_val:
+                updates['rating'] = rating_val
+        for meta_field, raw_id in (
+            ('playlist_id', track.album_id),
+            ('artist_id', track.artist_id),
+            ('composer_id', track.composer_id),
+            ('genre_id', track.genre_id),
+            ('storefront_id', track.storefront_id),
+        ):
+            if not getattr(meta, meta_field) and raw_id and str(raw_id).isdigit() and int(raw_id) > 0:
+                updates[meta_field] = int(raw_id)
+        if track.release_date and not meta.release_time:
+            updates['release_time'] = track.release_date
     for name, value in (
         ('sort_title', meta.title),
         ('sort_artist', meta.artist),
         ('sort_album', meta.album),
         ('sort_album_artist', meta.album_artist or meta.artist),
         ('sort_composer', meta.composer),
+        ('performer', meta.artist),
+        ('release_time', meta.release_date),
     ):
-        if value and not getattr(meta, name):
+        if value and name not in updates and not getattr(meta, name):
             updates[name] = value
-    if not meta.catalog_id and adam_id.isdigit():
+    if not meta.catalog_id and adam_id.isdigit() and int(adam_id) > 0:
         updates['catalog_id'] = int(adam_id)
     if not updates:
         return meta
@@ -3405,6 +3435,7 @@ def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack |
         return fallback
     if fallback is None:
         return primary
+    is_compilation = primary.is_compilation or fallback.is_compilation
     return CatalogTrack(
         adam_id=primary.adam_id or fallback.adam_id,
         title=primary.title or fallback.title,
@@ -3427,6 +3458,20 @@ def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack |
         duration_ms=primary.duration_ms if primary.duration_ms is not None else fallback.duration_ms,
         sample_rate=primary.sample_rate if primary.sample_rate is not None else fallback.sample_rate,
         bit_rate=primary.bit_rate if primary.bit_rate is not None else fallback.bit_rate,
+        playlist_index=primary.playlist_index if primary.playlist_index is not None else fallback.playlist_index,
+        copyright=primary.copyright or fallback.copyright,
+        record_label=primary.record_label or fallback.record_label,
+        upc=primary.upc or fallback.upc,
+        content_rating=primary.content_rating or fallback.content_rating,
+        album_id=primary.album_id or fallback.album_id,
+        artist_id=primary.artist_id or fallback.artist_id,
+        composer_id=primary.composer_id or fallback.composer_id,
+        genre_id=primary.genre_id or fallback.genre_id,
+        storefront_id=primary.storefront_id or fallback.storefront_id,
+        album_release_date=primary.album_release_date or fallback.album_release_date,
+        artists=primary.artists or fallback.artists,
+        album_artists=() if is_compilation else (primary.album_artists or fallback.album_artists),
+        is_compilation=is_compilation,
     )
 
 
