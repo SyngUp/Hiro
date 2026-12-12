@@ -459,7 +459,7 @@ def format_disc_dir_name(track, *, template: str = DEFAULT_DISC_DIR_TEMPLATE) ->
             pieces.append(literal)
         if field_name is None:
             continue
-        val = values[field_name]
+        val: int | str = values[field_name]
         if conv == 's':
             val = str(val)
         elif conv == 'r':

@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import ckc as ckc_mod
@@ -1057,7 +1057,7 @@ def _extract_amp_artist_names(items: list[Any]) -> tuple[str, ...]:
     return tuple(names)
 
 
-def _ensure_query_csv_tokens(url: str, tokens_by_key: dict[str, tuple[str, ...]]) -> str:
+def _ensure_query_csv_tokens(url: str, tokens_by_key: Mapping[str, Sequence[str]]) -> str:
     """Merge comma-separated query tokens (e.g. ``include=albums,artists``) into ``url``."""
     parts = urlsplit(url)
     query_pairs = parse_qsl(parts.query, keep_blank_values=True)
