@@ -496,8 +496,13 @@ class TrackMetadata:
     purchase_date: str = ''
     track_title: str = ''
     comment: str = ''
+    performer: str = ''
+    release_time: str = ''
     upc: str = ''
     isrc: str = ''
+    artists: tuple[str, ...] = ()
+    album_artists: tuple[str, ...] = ()
+    compilation: bool = False
     rating: int = 0
     catalog_id: int = 0
     playlist_id: int = 0
@@ -531,8 +536,13 @@ class TrackMetadata:
             self.purchase_date,
             self.track_title,
             self.comment,
+            self.performer,
+            self.release_time,
             self.upc,
             self.isrc,
+            self.artists,
+            self.album_artists,
+            self.compilation,
             self.rating,
             self.catalog_id,
             self.playlist_id,
@@ -603,10 +613,15 @@ _MP4_INT64_MAX = 0x7FFFFFFFFFFFFFFF
 
 def _build_freeform_atom(name: str, value: str) -> bytes:
     """Build a ``----`` freeform atom (mean/name/data) carrying a text value."""
+    return _build_freeform_multi_atom(name, (value,))
+
+
+def _build_freeform_multi_atom(name: str, values: tuple[str, ...] | list[str]) -> bytes:
+    """Build a ``----`` freeform atom (mean/name/data...) carrying one or more UTF-8 values."""
     mean = _pack_box(b'mean', b'\x00\x00\x00\x00' + FREE_FORM_MEAN.encode('utf-8'))
     label = _pack_box(b'name', b'\x00\x00\x00\x00' + name.encode('utf-8'))
-    data = _build_data_atom(DATA_TYPE_UTF8, value.encode('utf-8'))
-    return _pack_box(b'----', mean + label + data)
+    data_boxes = b''.join(_build_data_atom(DATA_TYPE_UTF8, v.encode('utf-8')) for v in values)
+    return _pack_box(b'----', mean + label + data_boxes)
 
 
 def _build_integer_atom(value: int, minimum_bytes: int = 4) -> bytes:
@@ -692,10 +707,27 @@ def build_ilst_box(metadata: TrackMetadata) -> bytes:
     if metadata.rating:
         items.append(_pack_box(b'rtng', _build_byte_atom(int(metadata.rating))))
 
-    for freeform_name, freeform_value in (('BARCODE', metadata.upc), ('ISRC', metadata.isrc)):
+    if metadata.compilation:
+        items.append(_pack_box(b'cpil', _build_byte_atom(1)))
+
+    for freeform_name, freeform_value in (
+        ('PERFORMER', metadata.performer),
+        ('RELEASETIME', metadata.release_time),
+        ('ISRC', metadata.isrc),
+        ('LABEL', metadata.publisher),
+        ('UPC', metadata.upc),
+    ):
         freeform_text = (freeform_value or '').strip()
         if freeform_text:
             items.append(_build_freeform_atom(freeform_name, freeform_text))
+
+    for multi_name, raw_values in (
+        ('ARTISTS', metadata.artists),
+        ('ALBUMARTISTS', metadata.album_artists),
+    ):
+        clean_values = [str(v).strip() for v in (raw_values or ()) if str(v).strip()]
+        if len(clean_values) > 1:
+            items.append(_build_freeform_multi_atom(multi_name, clean_values))
 
     return _pack_box(b'ilst', b''.join(items))
 

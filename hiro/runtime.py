@@ -125,12 +125,14 @@ from .urls import (
     DEFAULT_PLAYLIST_NAME_TEMPLATE,
     StoreLink,
     format_dir_name,
+    format_disc_dir_name,
     format_track_filename,
     parse_link,
     parse_track_selection,
     sanitize_filename,
     select_tracks,
     validate_dir_template,
+    validate_disc_dir_template,
     validate_name_template,
     validate_quality,
     validate_quality_priority,
@@ -1457,7 +1459,7 @@ class Runtime:
             target,
             headers=cdn_headers,
             overwrite=overwrite,
-            metadata=media_meta,
+            metadata=_enrich_track_metadata(media_meta, merged_track, adam_id),
             faststart=faststart,
             progressive=bool(ctx.get('progressive')),
             resume=bool(ctx.get('resume')),
@@ -1850,6 +1852,8 @@ class Runtime:
             name_template: str | None = None,
             playlist_name_template: str | None = None,
             dir_template: str | None = None,
+            playlist_dir_template: str | None = None,
+            disc_dir_template: str | None = None,
             default_dir_layout: bool | None = None,
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
@@ -1903,6 +1907,8 @@ class Runtime:
                 name_template=name_template,
                 playlist_name_template=playlist_name_template,
                 dir_template=dir_template,
+                playlist_dir_template=playlist_dir_template,
+                disc_dir_template=disc_dir_template,
                 default_dir_layout=default_dir_layout,
                 fetch_lyrics=fetch_lyrics,
                 source=source,
@@ -1921,6 +1927,10 @@ class Runtime:
             validate_name_template(playlist_name_template)
         if dir_template is not None:
             validate_dir_template(dir_template)
+        if playlist_dir_template is not None:
+            validate_dir_template(playlist_dir_template)
+        if disc_dir_template is not None:
+            disc_dir_template = validate_disc_dir_template(disc_dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state, source=source,
@@ -1968,6 +1978,8 @@ class Runtime:
                 _track_output_dir(
                     out_dir, track, collection.kind,
                     is_default=is_default_layout, dir_template=dir_template,
+                    playlist_dir_template=playlist_dir_template,
+                    disc_dir_template=disc_dir_template,
                     playlist_name=collection.title if is_playlist_collection else None,
                 )
                 for track in selected
@@ -2109,14 +2121,18 @@ class Runtime:
             ctx['normalized_source'],
         )
         single_meta: CatalogTrack | None = None
-        out_is_dir = _is_directory_output(out)
+        out_is_dir = _is_directory_output(out) or (
+            bool(default_dir_layout) and out is not None and not Path(str(out)).expanduser().suffix
+        )
         use_name_template = (out is None) or out_is_dir or (name_template is not None)
-        if use_name_template:
+        if use_name_template or (dir_template is not None):
             single_meta = self._resolve_song_meta(ctx, link, adam_id)
         target = _resolve_single_output(
             out, adam_id, link.kind,
             track=single_meta,
             name_template=effective_template if use_name_template else None,
+            dir_template=dir_template,
+            disc_dir_template=disc_dir_template,
             default_dir_layout=default_dir_layout,
         )
         lease_summary = None
@@ -2171,6 +2187,8 @@ class Runtime:
         name_template: str | None = None,
         playlist_name_template: str | None = None,
         dir_template: str | None = None,
+        playlist_dir_template: str | None = None,
+        disc_dir_template: str | None = None,
         default_dir_layout: bool | None = None,
         fetch_lyrics: bool = True,
         source: str = 'subplayback',
@@ -2195,6 +2213,10 @@ class Runtime:
             validate_name_template(playlist_name_template)
         if dir_template is not None:
             validate_dir_template(dir_template)
+        if playlist_dir_template is not None:
+            validate_dir_template(playlist_dir_template)
+        if disc_dir_template is not None:
+            disc_dir_template = validate_disc_dir_template(disc_dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state,
@@ -2345,6 +2367,8 @@ class Runtime:
                         _track_output_dir(
                             out_dir, track, 'playlist',
                             is_default=is_default_layout, dir_template=dir_template,
+                            playlist_dir_template=playlist_dir_template,
+                            disc_dir_template=disc_dir_template,
                             playlist_name=station_info.name if station_playlist_naming else None,
                         ),
                         track, station_template, local_used_names,
@@ -2755,6 +2779,8 @@ class Runtime:
                   overwrite: bool = False, name_template: str | None = None,
                   playlist_name_template: str | None = None,
                   dir_template: str | None = None,
+                  playlist_dir_template: str | None = None,
+                  disc_dir_template: str | None = None,
                   default_dir_layout: bool | None = None,
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
@@ -2793,6 +2819,10 @@ class Runtime:
             validate_name_template(playlist_name_template)
         if dir_template is not None:
             validate_dir_template(dir_template)
+        if playlist_dir_template is not None:
+            validate_dir_template(playlist_dir_template)
+        if disc_dir_template is not None:
+            disc_dir_template = validate_disc_dir_template(disc_dir_template)
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         url_list = [u.strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
         if not url_list:
@@ -2904,6 +2934,8 @@ class Runtime:
                         _track_output_dir(
                             out_dir, track, collection.kind,
                             is_default=is_default_layout, dir_template=dir_template,
+                            playlist_dir_template=playlist_dir_template,
+                            disc_dir_template=disc_dir_template,
                             playlist_name=collection.title if collection.kind == 'playlist' else None,
                         )
                     )
@@ -2912,6 +2944,8 @@ class Runtime:
                         _track_output_dir(
                             out_dir, selected[0], collection.kind,
                             is_default=is_default_layout, dir_template=dir_template,
+                            playlist_dir_template=playlist_dir_template,
+                            disc_dir_template=disc_dir_template,
                             playlist_name=collection.title,
                         ),
                         collection, ctx, artwork_size=artwork_size,
@@ -2931,6 +2965,8 @@ class Runtime:
                         single_kind,
                         is_default=is_default_layout,
                         dir_template=dir_template,
+                        playlist_dir_template=playlist_dir_template,
+                        disc_dir_template=disc_dir_template,
                     )
                 )
 
@@ -3058,6 +3094,8 @@ class Runtime:
                     name_template=name_template,
                     playlist_name_template=playlist_name_template,
                     dir_template=dir_template,
+                    playlist_dir_template=playlist_dir_template,
+                    disc_dir_template=disc_dir_template,
                     default_dir_layout=is_default_layout,
                     fetch_lyrics=fetch_lyrics,
                     source=source,
@@ -3158,24 +3196,54 @@ def _enrich_track_metadata(
     track: CatalogTrack | None,
     adam_id: str,
 ) -> TrackMetadata | None:
-    """Fill the extended tag fields that catalog and dispatch data can supply."""
+    """Fill the extended AMDL-aligned tag fields that catalog and dispatch data can supply."""
     if meta is None:
         return None
     updates: dict[str, Any] = {}
-    if track is not None and track.isrc and not meta.isrc:
-        updates['isrc'] = track.isrc
-    if not meta.track_title and meta.title:
-        updates['track_title'] = meta.title
+    if track is not None:
+        if track.isrc and not meta.isrc:
+            updates['isrc'] = track.isrc
+        if track.copyright and not meta.copyright:
+            updates['copyright'] = track.copyright
+        if track.record_label and not meta.publisher:
+            updates['publisher'] = track.record_label
+        if track.upc and not meta.upc:
+            updates['upc'] = track.upc
+        if track.artists and not meta.artists:
+            updates['artists'] = track.artists
+        if track.album_artists and not meta.album_artists:
+            updates['album_artists'] = track.album_artists
+        if track.is_compilation and not meta.compilation:
+            updates['compilation'] = True
+        if track.content_rating and not meta.rating:
+            rating_val = 1 if track.content_rating.lower() in ('explicit', '1') else (
+                2 if track.content_rating.lower() in ('clean', 'cleaned', '2') else 0
+            )
+            if rating_val:
+                updates['rating'] = rating_val
+        for meta_field, raw_id in (
+            ('playlist_id', track.album_id),
+            ('artist_id', track.artist_id),
+            ('composer_id', track.composer_id),
+            ('genre_id', track.genre_id),
+            ('storefront_id', track.storefront_id),
+        ):
+            if not getattr(meta, meta_field) and raw_id and str(raw_id).isdigit() and int(raw_id) > 0:
+                updates[meta_field] = int(raw_id)
+        if track.release_date and not meta.release_time:
+            updates['release_time'] = track.release_date
     for name, value in (
         ('sort_title', meta.title),
         ('sort_artist', meta.artist),
         ('sort_album', meta.album),
         ('sort_album_artist', meta.album_artist or meta.artist),
         ('sort_composer', meta.composer),
+        ('performer', meta.artist),
+        ('release_time', meta.release_date),
     ):
-        if value and not getattr(meta, name):
+        if value and name not in updates and not getattr(meta, name):
             updates[name] = value
-    if not meta.catalog_id and adam_id.isdigit():
+    if not meta.catalog_id and adam_id.isdigit() and int(adam_id) > 0:
         updates['catalog_id'] = int(adam_id)
     if not updates:
         return meta
@@ -3405,6 +3473,7 @@ def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack |
         return fallback
     if fallback is None:
         return primary
+    is_compilation = primary.is_compilation or fallback.is_compilation
     return CatalogTrack(
         adam_id=primary.adam_id or fallback.adam_id,
         title=primary.title or fallback.title,
@@ -3427,6 +3496,20 @@ def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack |
         duration_ms=primary.duration_ms if primary.duration_ms is not None else fallback.duration_ms,
         sample_rate=primary.sample_rate if primary.sample_rate is not None else fallback.sample_rate,
         bit_rate=primary.bit_rate if primary.bit_rate is not None else fallback.bit_rate,
+        playlist_index=primary.playlist_index if primary.playlist_index is not None else fallback.playlist_index,
+        copyright=primary.copyright or fallback.copyright,
+        record_label=primary.record_label or fallback.record_label,
+        upc=primary.upc or fallback.upc,
+        content_rating=primary.content_rating or fallback.content_rating,
+        album_id=primary.album_id or fallback.album_id,
+        artist_id=primary.artist_id or fallback.artist_id,
+        composer_id=primary.composer_id or fallback.composer_id,
+        genre_id=primary.genre_id or fallback.genre_id,
+        storefront_id=primary.storefront_id or fallback.storefront_id,
+        album_release_date=primary.album_release_date or fallback.album_release_date,
+        artists=primary.artists or fallback.artists,
+        album_artists=() if is_compilation else (primary.album_artists or fallback.album_artists),
+        is_compilation=is_compilation,
     )
 
 
@@ -3535,16 +3618,33 @@ def _resolve_single_output(
     *,
     track: CatalogTrack | None = None,
     name_template: str | None = None,
+    dir_template: str | None = None,
+    disc_dir_template: str | None = None,
     default_dir_layout: bool | None = None,
 ) -> Path:
     is_default = (out is None) if default_dir_layout is None else bool(default_dir_layout)
+
+    def _apply_single_subdir(base: Path) -> Path:
+        if kind in ('music-video', 'music-videos'):
+            return base / 'music-videos' if is_default else base
+        if dir_template is not None and track is not None:
+            sub = format_dir_name(track, template=dir_template)
+            target_dir = base / sub if sub else base
+            if disc_dir_template:
+                disc_sub = format_disc_dir_name(track, template=disc_dir_template)
+                if disc_sub:
+                    target_dir = target_dir / disc_sub
+            return target_dir
+        return base
+
     if out is None:
-        base = Path('downloads/music-videos') if kind in ('music-video', 'music-videos') else Path('downloads')
+        base = _apply_single_subdir(Path('downloads'))
         return base / _track_filename(adam_id, kind, track=track, name_template=name_template)
     raw = str(out)
     path = Path(raw).expanduser()
-    if raw.endswith(('/', '\\')) or path.is_dir():
-        target_dir = path / 'music-videos' if (is_default and kind in ('music-video', 'music-videos')) else path
+    as_dir = raw.endswith(('/', '\\')) or path.is_dir() or (bool(default_dir_layout) and not path.suffix)
+    if as_dir:
+        target_dir = _apply_single_subdir(path)
         target_dir.mkdir(parents=True, exist_ok=True)
         return target_dir / _track_filename(adam_id, kind, track=track, name_template=name_template)
     return path
@@ -3561,6 +3661,13 @@ def _resolve_batch_output_dir(out: str | None) -> Path:
     return target
 
 
+def _append_disc_subdir(base: Path, track: CatalogTrack, disc_dir_template: str | None) -> Path:
+    if not disc_dir_template:
+        return base
+    disc_sub = format_disc_dir_name(track, template=disc_dir_template)
+    return base / disc_sub if disc_sub else base
+
+
 def _track_output_dir(
     base: Path,
     track: CatalogTrack,
@@ -3568,24 +3675,40 @@ def _track_output_dir(
     *,
     is_default: bool,
     dir_template: str | None = None,
+    playlist_dir_template: str | None = None,
+    disc_dir_template: str | None = None,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
 ) -> Path:
-    """Resolve a collection track's directory using default layout or an explicit --dir-template."""
-    if not is_default and dir_template is None:
+    """Resolve a collection track's directory using default layout or explicit templates."""
+    if not is_default and dir_template is None and playlist_dir_template is None:
+        if collection_kind in ('album', 'artist') and disc_dir_template:
+            return _append_disc_subdir(base, track, disc_dir_template)
         return base
     if is_default and collection_kind in ('music-video', 'music-videos'):
         return base / 'music-videos'
-    if collection_kind == 'playlist' and (playlist_name or dir_template is not None):
-        template = DEFAULT_PLAYLIST_DIR_TEMPLATE if dir_template is None else dir_template
+    if collection_kind == 'playlist':
+        if playlist_dir_template is not None:
+            template = playlist_dir_template
+        elif dir_template is not None and ('{playlist' in dir_template or not is_default):
+            template = dir_template
+        elif playlist_name:
+            template = DEFAULT_PLAYLIST_DIR_TEMPLATE
+        else:
+            return base
         name = format_dir_name(track, template=template, playlist_name=playlist_name, playlist_artist=playlist_artist)
         if name:
             return base / name
+        return base
     if collection_kind in ('album', 'artist'):
         template = DEFAULT_DIR_TEMPLATE if dir_template is None else dir_template
         name = format_dir_name(track, template=template)
-        if name:
-            return base / name
+        target = base / name if name else base
+        return _append_disc_subdir(target, track, disc_dir_template)
+    if collection_kind in ('song', 'songs', 'isrc') and dir_template is not None:
+        name = format_dir_name(track, template=dir_template)
+        target = base / name if name else base
+        return _append_disc_subdir(target, track, disc_dir_template)
     return base
 
 

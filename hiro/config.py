@@ -12,7 +12,15 @@ from typing import Any, Sequence
 from .errors import ConfigError
 from .media_pipeline import validate_concurrency
 from .radio import validate_radio_duration, validate_radio_track_limit, validate_subtitles_mode
-from .urls import parse_track_selection, validate_dir_template, validate_name_template, validate_quality, validate_quality_priority, validate_video_quality
+from .urls import (
+    parse_track_selection,
+    validate_dir_template,
+    validate_disc_dir_template,
+    validate_name_template,
+    validate_quality,
+    validate_quality_priority,
+    validate_video_quality,
+)
 
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
@@ -57,11 +65,8 @@ _BOOL_KEYS = frozenset({
     "selftest",
     "no_sap",
     "ffmpeg_verify",
-    "save_sidecars",
     "save_playlist",
-    "progressive",
-    "resume",
-    "fsync",
+    "lease",
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
@@ -76,6 +81,14 @@ _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
     "no_lyrics": ("fetch_lyrics", True),
     "alac_repair": ("no_alac_repair", True),
     "no_alac_repair": ("no_alac_repair", False),
+    "save_sidecars": ("save_sidecars", False),
+    "no_sidecars": ("save_sidecars", True),
+    "progressive": ("progressive", False),
+    "no_progressive": ("progressive", True),
+    "resume": ("resume", False),
+    "no_resume": ("resume", True),
+    "fsync": ("fsync", False),
+    "no_fsync": ("fsync", True),
 }
 
 
@@ -227,8 +240,21 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             continue
 
         if key == "quality_priority":
-            raw_qp = _require_str(value, key=raw_key, path=path, allow_empty=True)
-            parsed["quality_priority"] = validate_quality_priority(raw_qp)
+            if isinstance(value, list):
+                items: list[str] = []
+                for idx, entry in enumerate(value):
+                    if not isinstance(entry, str) or not entry.strip():
+                        raise ConfigError(
+                            f"config key {raw_key!r} array item {idx} must be a non-empty string",
+                            key=raw_key,
+                            value=value,
+                            path=str(path),
+                        )
+                    items.append(entry)
+                parsed["quality_priority"] = validate_quality_priority(items)
+            else:
+                raw_qp = _require_str(value, key=raw_key, path=path, allow_empty=True)
+                parsed["quality_priority"] = validate_quality_priority(raw_qp)
             continue
 
         if key == "muxer":
@@ -314,6 +340,16 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
         if key == "dir_template":
             raw_dir_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
             parsed["dir_template"] = validate_dir_template(raw_dir_tmpl)
+            continue
+
+        if key == "playlist_dir_template":
+            raw_pl_dir_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["playlist_dir_template"] = validate_dir_template(raw_pl_dir_tmpl)
+            continue
+
+        if key == "disc_dir_template":
+            raw_disc_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=True)
+            parsed["disc_dir_template"] = validate_disc_dir_template(raw_disc_tmpl)
             continue
 
         if key == "lyrics_format":

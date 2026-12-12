@@ -1,0 +1,120 @@
+# Hiro configuration reference.
+# Copy this file to `hiro.toml` in your working directory, or pass `--config <path>`.
+# Explicit CLI arguments always override values from this file.
+#
+# Supported sections:
+#   Top-level keys or [defaults] / [global] / [network] apply to all commands.
+#   Per-command overrides: [run], [radio], [login], [doctor], [session.show], [session.check], [device.*].
+#   Key names accept either snake_case or kebab-case (e.g. dir_template or dir-template).
+
+[defaults]
+# Account state directory (device identity + session.json)
+state = "state"
+# Optional separate store profile directory (defaults to `state`)
+# store_state = "state"
+# Optional explicit session.json path
+# session = "state/session.json"
+
+# Output root directory (used for albums, playlists, batches, and single tracks)
+out = "downloads"
+
+[run]
+# Preferred audio quality:
+#   alac | hi-res | atmos | aac | aac-binaural | aac-downmix | aac-legacy | he-aac | auto
+#   or an exact HLS audio GROUP-ID such as "audio-alac-stereo-192000-24"
+quality = "alac"
+
+# Ordered fallback chain when `quality` is unavailable (TOML array or comma-separated string)
+quality_priority = ["alac", "aac"]
+
+# Preferred video quality for music videos / Classic assets:
+#   best | 1080p | 720p | 480p | sd | hdmv | sdmv
+video_quality = "best"
+
+# ---------------------------------------------------------------------------
+# Folder & filename templates
+# ---------------------------------------------------------------------------
+# Available placeholders (numeric fields support Python format specs such as :02d):
+#   {title}           Track title
+#   {artist}          Track artist
+#   {album}           Album name
+#   {album_artist}    Album artist (falls back to {artist})
+#   {track}           Track number on its disc
+#   {track_total}     Total tracks on its disc (or release)
+#   {disc}            Disc number
+#   {disc_total}      Total discs in the release
+#   {year}            4-digit release year (album release preferred)
+#   {release_date}    Full release date (e.g. 2026-07-29)
+#   {genre}           Primary genre
+#   {label}           Record label / publisher (aliases: {record_label}, {publisher})
+#   {copyright}       Copyright notice
+#   {upc}             Album UPC barcode
+#   {isrc}            Track ISRC code
+#   {id} / {adam_id}  Track catalog ID
+#   {album_id}        Album catalog ID
+#   {artist_id}       Artist catalog ID
+#   {playlist}        Playlist title (playlists/stations)
+#   {playlist_artist} Playlist curator (playlists/stations)
+#   {playlist_index}  1-based position in playlist (filename templates only)
+
+# Subdirectory template for albums, artists, and single tracks (relative to `out`):
+# Examples:
+#   "{album_artist}/{album}"
+#   "{album_artist}/{year} - {album}"
+#   "{album_artist}/{year} - {album} [{label}]"
+dir_template = "{album_artist}/{album}"
+
+# Independent subdirectory template for playlist collections (keeps playlists separate from `dir_template`):
+playlist_dir_template = "playlists/{playlist}"
+
+# Optional multi-disc subfolder inserted under the album folder ONLY when disc_total > 1.
+# Allowed placeholders: {disc}, {disc_total}. Leave empty ("") to disable.
+# Examples: "CD{disc}", "Disc {disc}", "CD{disc:02d}"
+disc_dir_template = ""
+
+# Filename template for album / artist / single-track downloads (extension added automatically):
+name_template = "{disc}-{track:02d} {title}"
+
+# Filename template for playlist downloads:
+playlist_name_template = "{playlist_index:02d}. {artist} - {title}"
+
+# ---------------------------------------------------------------------------
+# Metadata, lyrics, artwork, and container output
+# ---------------------------------------------------------------------------
+metadata = true          # Embed AMDL-aligned MP4/iTunes metadata tags (cprt, ©pub, LABEL, UPC, ISRC, etc.)
+artwork = true           # Download and embed cover artwork
+artwork_size = 5000      # Target square artwork dimension in pixels
+lyrics = true            # Fetch and embed TTML lyrics
+lyrics_format = "lrc"    # plain | lrc | karaoke | ttml
+save_sidecars = true     # Save lyrics (.lrc/.txt/.ttml) and cover.jpg next to tracks
+save_playlist = false    # Export playlist.m3u8 for batch/collection runs
+progressive = true       # Defragment fMP4 into seekable progressive M4A/MP4
+faststart = true         # Place moov box before mdat
+alac_repair = true       # Scan and repair damaged ALAC escape frames
+# ffmpeg_verify = false  # Verify decoded audio stream via ffmpeg if installed
+
+# ---------------------------------------------------------------------------
+# Concurrency, reliability, and playback source
+# ---------------------------------------------------------------------------
+concurrency = 4          # Concurrent segment downloads per track (1-8)
+song_concurrency = 4     # Concurrent track downloads in a batch (1-8)
+overwrite = false        # Refuse to overwrite existing files by default
+resume = true            # Resume large Classic/single-file .part downloads
+fsync = true             # Flush finished media and sidecar files to disk
+source = "subplayback"   # subplayback | enhanced-hls
+muxer = "none"           # none (pure-Python) | auto (fallback to ffmpeg)
+subtitles = "sidecar"    # off | embed | sidecar (for video radio streams)
+# lease = false          # Enable subscription playback lease lifecycle
+# skip_precheck = false  # Skip pre-download subscription check
+
+[radio]
+quality = "auto"
+# duration = 30          # Live radio recording cap in seconds (VOD records full episode by default)
+# limit = 10             # Number of tracks fetched from tracks-based stations
+
+[network]
+# proxy = "http://127.0.0.1:7890"
+# cacert = "/path/to/ca-bundle.pem"
+# insecure = false
+# timeout = 30.0
+# retries = 2

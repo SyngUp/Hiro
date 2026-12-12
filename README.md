@@ -189,30 +189,49 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | Option | Description |
 |---|---|
 | `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (default directory: `downloads`) |
+| `--dir-template <tmpl>` | Subdirectory template for album/artist/single-track directory output (default: `{album_artist}/{album}`) |
+| `--playlist-dir-template <tmpl>` | Independent subdirectory template for playlists (default: `playlists/{playlist}`) |
+| `--disc-dir-template <tmpl>` | Optional multi-disc subfolder template when `disc_total > 1` (e.g. `CD{disc}`, `Disc {disc}`) |
+| `--name-template <tmpl>` | Filename template for album/artist/single-track output (default: `{disc}-{track:02d} {title}`) |
+| `--playlist-name-template <tmpl>` | Filename template for playlist tracks (default: `{playlist_index:02d}. {artist} - {title}`) |
 | `--overwrite` | Overwrite existing output files (refused by default) |
 | `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
+| `--song-concurrency <N>` | Concurrent track downloads in a batch, `1`–`8` (default: `4`) |
 | `--no-alac-repair` | Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks |
 | `--ffmpeg-verify` | Decode the finished file once with `ffmpeg` (when installed) to prove it plays |
-| `--lyrics-format <fmt>` | Lyrics tag and sidecar format: `plain` (default), `lrc`, `karaoke`, or `ttml` |
-| `--save-sidecars` | Write a lyrics sidecar (`.txt` / `.lrc` / `.ttml`) next to each downloaded track |
+| `--lyrics-format <fmt>` | Lyrics tag and sidecar format: `lrc` (default), `plain`, `karaoke`, or `ttml` |
+| `--save-sidecars` / `--no-sidecars` | Write lyrics and cover sidecar files next to each downloaded track (default: enabled) |
 | `--relogin` | Re-authenticate once automatically when the session expires (requires `--email` and `--password-file`; the password is not cached) |
 | `--json` | Print the full JSON result to stdout (a human-readable summary is printed by default) |
 | `-v` / `-q` | Verbose debug logging / quiet mode (errors only) |
 
 ## Configuration File
 
-Create a `hiro.toml` in the working directory, or pass `--config <config-file>`, to manage common options:
+Copy [`hiro.toml.example`](hiro.toml.example) to `hiro.toml` in the working directory, or pass `--config <config-file>`, to manage output layout, naming templates, and common options:
 
 ```toml
+[defaults]
 state = "state"
-out = "downloads/"  # trailing slash marks a directory; without it a single track is saved as a file named "downloads"
+out = "downloads"
+
+[run]
 quality = "alac"
+quality_priority = ["alac", "aac"]
+dir_template = "{album_artist}/{year} - {album}"
+playlist_dir_template = "playlists/{playlist}"
+disc_dir_template = "CD{disc}"            # inserted only when disc_total > 1
+name_template = "{disc}-{track:02d} {title}"
+playlist_name_template = "{playlist_index:02d}. {artist} - {title}"
+lyrics_format = "lrc"                     # plain | lrc | karaoke | ttml
+save_sidecars = true
 concurrency = 4
-# alac_repair = true       # scan and repair damaged ALAC escape frames after each download
-# lyrics_format = "plain"  # plain | lrc | karaoke | ttml
-# save_sidecars = false    # also write a lyrics sidecar next to each track
+song_concurrency = 4
+
+[network]
 # proxy = "http://127.0.0.1:7890"
 ```
+
+Supported template placeholders: `{title}`, `{artist}`, `{album}`, `{album_artist}`, `{track}`, `{track_total}`, `{disc}`, `{disc_total}`, `{year}`, `{release_date}`, `{genre}`, `{label}` (aliases `{record_label}`, `{publisher}`), `{copyright}`, `{upc}`, `{isrc}`, `{id}` / `{adam_id}`, `{album_id}`, `{artist_id}`, `{playlist}`, `{playlist_artist}`, and `{playlist_index}` (filename templates only). Numeric placeholders accept Python format specs such as `{track:02d}` or `{disc:02d}`. See [`hiro.toml.example`](hiro.toml.example) for the complete annotated reference.
 
 Precedence: explicitly provided command-line arguments override the corresponding configuration values.
 
