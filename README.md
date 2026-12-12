@@ -166,7 +166,8 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 
 | Option | Description |
 |---|---|
-| `--artwork-size <px>` | Square cover artwork edge length in pixels (default: `600`) |
+| `--artwork-size <px>` | Square cover artwork edge length in pixels (default: `5000`) |
+| `--artwork-format <fmt>` | Cover artwork image format: `jpg` (default, alias `jpeg`) or `png` (affects embedded `covr` and `cover.<ext>` sidecar) |
 | `--no-artwork` | Skip downloading and embedding cover artwork |
 | `--no-metadata` | Skip writing MP4 metadata tags |
 | `--no-lyrics` | Skip fetching and embedding synchronized lyrics (`hiro run` enables `--lyrics` by default) |

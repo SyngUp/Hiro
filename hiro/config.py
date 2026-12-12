@@ -10,6 +10,7 @@ import tomllib
 from typing import Any, Sequence
 
 from .errors import ConfigError
+from .live import validate_artwork_format
 from .media_pipeline import validate_concurrency
 from .radio import validate_radio_duration, validate_radio_track_limit, validate_subtitles_mode
 from .urls import parse_track_selection, validate_dir_template, validate_name_template, validate_quality, validate_quality_priority, validate_video_quality
@@ -337,6 +338,11 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
                     path=str(path),
                 )
             parsed["artwork_size"] = value
+            continue
+
+        if key == "artwork_format":
+            raw_art_fmt = _require_str(value, key=raw_key, path=path, allow_empty=False)
+            parsed["artwork_format"] = validate_artwork_format(raw_art_fmt)
             continue
 
         if key == "timeout":

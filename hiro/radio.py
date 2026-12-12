@@ -25,6 +25,7 @@ from .live import (
     AMP_API_HOST,
     BUNDLE_VERSION,
     CatalogTrack,
+    DEFAULT_ARTWORK_FORMAT,
     DEFAULT_ARTWORK_SIZE,
     KeyMaterial,
     _parse_amp_track_entry,
@@ -487,6 +488,7 @@ def fetch_station_info(
     *,
     user_agent: str = BUNDLE_VERSION,
     artwork_size: int = DEFAULT_ARTWORK_SIZE,
+    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
 ) -> StationInfo:
     """Fetch station metadata, ``playParams``, and optional ``radio-show`` info from AMP catalog."""
     normalized_id, _ = normalize_station_id(station_id)
@@ -522,6 +524,7 @@ def fetch_station_info(
         size=artwork_size,
         max_width=art_w,
         max_height=art_h,
+        artwork_format=artwork_format,
     ) if raw_art_url else ""
     raw_drms = attrs.get("supportedDrms")
     drms = tuple(str(x) for x in raw_drms if isinstance(x, str)) if isinstance(raw_drms, list) else ()

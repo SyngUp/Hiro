@@ -19,7 +19,7 @@ from urllib.parse import urljoin
 from . import ckc as ckc_mod
 from . import m3u8 as playlist_mod
 from . import spc as spc_mod
-from .errors import FpsError, PlaylistError
+from .errors import ConfigError, FpsError, PlaylistError
 from .media import TrackMetadata, detect_image_type, find_path, iter_boxes
 from .tokens import AMP_WEB, scrape_developer_token
 from .media_pipeline import write_plaintext_stream
@@ -39,7 +39,11 @@ AMP_ARTIST_ALBUMS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(res
 AMP_ARTIST_SONGS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/songs'
 AMP_ISRC_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs'
 DEFAULT_ARTWORK_SIZE = 5000
+DEFAULT_ARTWORK_FORMAT = 'jpg'
+ARTWORK_FORMATS: tuple[str, ...] = ('jpg', 'png')
+_ARTWORK_FORMAT_ALIASES: dict[str, str] = {'jpg': 'jpg', 'jpeg': 'jpg', 'png': 'png'}
 _LOOKUP_ARTWORK_DIM_RE = re.compile(r'/\d+x\d+([a-zA-Z0-9._-]+)$')
+_ARTWORK_EXT_RE = re.compile(r'\.(?:jpe?g|png|webp)$', re.IGNORECASE)
 ITUNES_LOOKUP_URL = 'https://itunes.apple.com/lookup?id=%(resource_id)s&entity=song&country=%(storefront)s'
 SF_API_TOKEN_URL = ('https://sf-api-token-service.itunes.apple.com'
                      '/apiToken?clientId=%(client)s&version=%(version)d')
@@ -1578,13 +1582,50 @@ _ARTWORK_THUMB_RE = re.compile(r'^https?://is\d-ssl\.mzstatic\.com/image/thumb')
 _ARTWORK_ORIGINAL_BASE = 'https://a5.mzstatic.com/us/r1000/0'
 
 
-def _max_artwork_url(url: str) -> str:
+def validate_artwork_format(value: str) -> str:
+    """Normalize and validate an artwork image format (``jpg``, ``jpeg``, or ``png``)."""
+    if not isinstance(value, str):
+        raise ConfigError("artwork format must be 'jpg' or 'png'", artwork_format=value)
+    normalized = _ARTWORK_FORMAT_ALIASES.get(value.strip().lower())
+    if normalized is None:
+        raise ConfigError(
+            "artwork format must be 'jpg' or 'png' (alias: 'jpeg')",
+            artwork_format=value,
+        )
+    return normalized
+
+
+def _split_url_suffix(url: str) -> tuple[str, str]:
+    """Split ``url`` into ``(base, suffix)`` where ``suffix`` begins at the first ``?`` or ``#``."""
+    cut = len(url)
+    for sep in ('?', '#'):
+        idx = url.find(sep)
+        if idx != -1 and idx < cut:
+            cut = idx
+    return url[:cut], url[cut:]
+
+
+def _replace_final_image_ext(url: str, ext: str) -> str:
+    """Rewrite the trailing image extension on the final path segment of ``url``."""
+    base, suffix = _split_url_suffix(url)
+    head, sep, tail = base.rpartition('/')
+    if not sep or not tail:
+        return url
+    rewritten = _ARTWORK_EXT_RE.sub('.' + ext, tail, count=1)
+    if rewritten == tail:
+        return url
+    return head + sep + rewritten + suffix
+
+
+def _max_artwork_url(url: str, *, artwork_format: str = DEFAULT_ARTWORK_FORMAT) -> str:
     """Rewrite an artwork URL to request the largest rendition (``10000x0w-999``)."""
+    ext = validate_artwork_format(artwork_format)
     if '{w}x{h}' in url:
-        return re.sub(r'\{w\}x\{h\}[^/?#]*', _MAX_ARTWORK_TOKEN + '.jpg', url, count=1)
-    match = _LOOKUP_ARTWORK_DIM_RE.search(url)
+        return re.sub(r'\{w\}x\{h\}[^/?#]*', f'{_MAX_ARTWORK_TOKEN}.{ext}', url, count=1)
+    base, suffix = _split_url_suffix(url)
+    match = _LOOKUP_ARTWORK_DIM_RE.search(base)
     if match is not None:
-        return url[:match.start()] + '/' + _MAX_ARTWORK_TOKEN + '.jpg'
+        return base[:match.start()] + '/' + _MAX_ARTWORK_TOKEN + '.' + ext + suffix
     return url
 
 
@@ -1604,14 +1645,17 @@ def format_artwork_url(
     max_width: int = 0,
     max_height: int = 0,
     variant: str = '',
+    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
 ) -> str:
     """Expand an artwork URL template ({w}/{h}/{f}) or lookup dimension suffix to concrete dimensions.
 
     ``size='max'`` (or ``variant='max'``) asks for the maximum-resolution
     rendition (``10000x0w-999``) instead of a square resize; ``variant='original'``
     rewrites an ``is*-ssl`` thumbnail URL to the master image and drops the
-    size/file segment.
+    size/file segment. ``artwork_format`` selects ``jpg`` (default, alias ``jpeg``)
+    or ``png`` for resizable artwork URLs.
     """
+    ext = validate_artwork_format(artwork_format)
     if not isinstance(template, str) or not template.strip():
         return ''
     url = template.strip()
@@ -1621,7 +1665,7 @@ def format_artwork_url(
     if mode == 'original':
         return _original_artwork_url(url)
     if mode == 'max':
-        return _max_artwork_url(url)
+        return _max_artwork_url(url, artwork_format=ext)
     try:
         target = max(1, int(size or DEFAULT_ARTWORK_SIZE))
     except (TypeError, ValueError):
@@ -1629,13 +1673,17 @@ def format_artwork_url(
     width = min(target, max_width) if max_width > 0 else target
     height = min(target, max_height) if max_height > 0 else target
     if '{w}' in url or '{h}' in url or '{f}' in url:
-        return (
+        has_fmt_placeholder = '{f}' in url
+        expanded = (
             url.replace('{w}', str(width))
             .replace('{h}', str(height))
-            .replace('{f}', 'jpg')
+            .replace('{f}', ext)
         )
-    if _LOOKUP_ARTWORK_DIM_RE.search(url):
-        return _LOOKUP_ARTWORK_DIM_RE.sub(f'/{width}x{height}\\1', url)
+        return expanded if has_fmt_placeholder else _replace_final_image_ext(expanded, ext)
+    base, suffix = _split_url_suffix(url)
+    if _LOOKUP_ARTWORK_DIM_RE.search(base):
+        resized = _LOOKUP_ARTWORK_DIM_RE.sub(f'/{width}x{height}\\1', base)
+        return _replace_final_image_ext(resized + suffix, ext)
     return url
 
 
@@ -1665,11 +1713,22 @@ def _fetch_concrete_artwork(http, concrete: str) -> tuple[bytes, str] | None:
     return bytes(response.body), normalized_mime
 
 
-def _fallback_artwork_url(artwork_url: str, size, max_width: int, max_height: int) -> str:
+def _fallback_artwork_url(
+    artwork_url: str,
+    size,
+    max_width: int,
+    max_height: int,
+    *,
+    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
+) -> str:
     """Return the square-resize URL used when a ``max``/``original`` request fails."""
     fallback_size = size if isinstance(size, int) else DEFAULT_ARTWORK_SIZE
     return format_artwork_url(
-        artwork_url, size=fallback_size, max_width=max_width, max_height=max_height
+        artwork_url,
+        size=fallback_size,
+        max_width=max_width,
+        max_height=max_height,
+        artwork_format=artwork_format,
     )
 
 
@@ -1681,17 +1740,29 @@ def _fetch_artwork_variant(
     max_width: int,
     max_height: int,
     variant: str,
+    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
 ) -> tuple[bytes, str] | None:
     """Fetch one artwork rendition, falling back to the sized URL on failure."""
     concrete = format_artwork_url(
-        artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+        artwork_url,
+        size=size,
+        max_width=max_width,
+        max_height=max_height,
+        variant=variant,
+        artwork_format=artwork_format,
     )
     if not concrete:
         return None
     fetched = _fetch_concrete_artwork(http, concrete)
     if fetched is not None:
         return fetched
-    fallback = _fallback_artwork_url(artwork_url, size, max_width, max_height)
+    fallback = _fallback_artwork_url(
+        artwork_url,
+        size,
+        max_width,
+        max_height,
+        artwork_format=artwork_format,
+    )
     if fallback and fallback != concrete:
         return _fetch_concrete_artwork(http, fallback)
     return None
@@ -1705,10 +1776,17 @@ def fetch_artwork(
     max_width: int = 0,
     max_height: int = 0,
     variant: str = '',
+    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
 ) -> tuple[bytes, str] | None:
     """Download cover artwork bytes and MIME type; returns None on invalid/failed response."""
     return _fetch_artwork_variant(
-        http, artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+        http,
+        artwork_url,
+        size=size,
+        max_width=max_width,
+        max_height=max_height,
+        variant=variant,
+        artwork_format=artwork_format,
     )
 
 
@@ -1752,13 +1830,21 @@ class CoverCache:
         max_width: int = 0,
         max_height: int = 0,
         variant: str = '',
+        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
     ) -> tuple[bytes, str] | None:
         """Return artwork bytes for ``artwork_url``, fetching at most once."""
-        key = format_artwork_url(
-            artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+        ext = validate_artwork_format(artwork_format)
+        url_key = format_artwork_url(
+            artwork_url,
+            size=size,
+            max_width=max_width,
+            max_height=max_height,
+            variant=variant,
+            artwork_format=ext,
         )
-        if not key:
+        if not url_key:
             return None
+        key = f'{url_key}|{ext}' if (variant or '').strip().lower() == 'original' else url_key
         while True:
             with self._lock:
                 if key in self._entries:
@@ -1784,6 +1870,7 @@ class CoverCache:
                     max_width=max_width,
                     max_height=max_height,
                     variant=variant,
+                    artwork_format=artwork_format,
                 )
             except BaseException as exc:
                 failure = exc
@@ -1817,10 +1904,17 @@ def fetch_artwork_cached(
     max_width: int = 0,
     max_height: int = 0,
     variant: str = '',
+    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
 ) -> tuple[bytes, str] | None:
     """Fetch artwork through a shared ``CoverCache`` (one request per album cover)."""
     return cache.get(
-        http, artwork_url, size=size, max_width=max_width, max_height=max_height, variant=variant
+        http,
+        artwork_url,
+        size=size,
+        max_width=max_width,
+        max_height=max_height,
+        variant=variant,
+        artwork_format=artwork_format,
     )
 
 

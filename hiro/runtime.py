@@ -46,7 +46,9 @@ from .live import (
     CatalogTrack,
     acquire_amp_tokens,
     is_api_token_fresh,
+    DEFAULT_ARTWORK_FORMAT,
     DEFAULT_ARTWORK_SIZE,
+    validate_artwork_format,
     FPS_CERT_URL,
     dispatch_classic_assets,
     dispatch_hls_playlist_url,
@@ -1135,6 +1137,7 @@ class Runtime:
         embed_metadata: bool = True,
         embed_artwork: bool = True,
         artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
         fetch_lyrics: bool = True,
         lyrics_format: str | None = None,
     ) -> tuple[TrackMetadata | None, dict]:
@@ -1155,6 +1158,7 @@ class Runtime:
                     size=artwork_size,
                     max_width=track.artwork_width,
                     max_height=track.artwork_height,
+                    artwork_format=artwork_format,
                 )
             except Exception as exc:  # noqa: BLE001
                 _log.warning('artwork fetch failed (id={}): {}', adam_id, exc)
@@ -1323,6 +1327,7 @@ class Runtime:
         embed_metadata: bool = True,
         embed_artwork: bool = True,
         artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
         fetch_lyrics: bool = True,
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
@@ -1351,6 +1356,7 @@ class Runtime:
                     embed_metadata=embed_metadata,
                     embed_artwork=embed_artwork,
                     artwork_size=artwork_size,
+                    artwork_format=artwork_format,
                     fetch_lyrics=fetch_lyrics,
                     faststart=faststart,
                     concurrency=concurrency,
@@ -1391,6 +1397,7 @@ class Runtime:
         embed_metadata: bool = True,
         embed_artwork: bool = True,
         artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
         fetch_lyrics: bool = True,
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
@@ -1448,6 +1455,7 @@ class Runtime:
             embed_metadata=embed_metadata,
             embed_artwork=embed_artwork,
             artwork_size=artwork_size,
+            artwork_format=artwork_format,
             fetch_lyrics=fetch_lyrics and not asset.is_video,
         )
         path, classic_info = download_and_decrypt_classic(
@@ -1513,6 +1521,7 @@ class Runtime:
         embed_metadata: bool = True,
         embed_artwork: bool = True,
         artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
         fetch_lyrics: bool = True,
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
@@ -1570,6 +1579,7 @@ class Runtime:
                         embed_metadata=embed_metadata,
                         embed_artwork=embed_artwork,
                         artwork_size=artwork_size,
+                        artwork_format=artwork_format,
                         fetch_lyrics=fetch_lyrics,
                         faststart=faststart,
                         concurrency=concurrency,
@@ -1660,6 +1670,7 @@ class Runtime:
                     embed_metadata=embed_metadata,
                     embed_artwork=embed_artwork,
                     artwork_size=artwork_size,
+                    artwork_format=artwork_format,
                     fetch_lyrics=fetch_lyrics,
                 )
                 with segment_progress_context(part_count):
@@ -1784,6 +1795,7 @@ class Runtime:
                 embed_metadata=embed_metadata,
                 embed_artwork=embed_artwork,
                 artwork_size=artwork_size,
+                artwork_format=artwork_format,
                 fetch_lyrics=fetch_lyrics,
             )
             with segment_progress_context(part_count):
@@ -1853,6 +1865,7 @@ class Runtime:
             default_dir_layout: bool | None = None,
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
+            artwork_format: str = DEFAULT_ARTWORK_FORMAT,
             fetch_lyrics: bool = True, media_user_token: str | None = None,
             lyrics_format: str = 'lrc', save_sidecars: bool = True,
             alac_repair: bool = True, ffmpeg_verify: bool = False,
@@ -1889,6 +1902,7 @@ class Runtime:
                 embed_metadata=embed_metadata,
                 embed_artwork=embed_artwork,
                 artwork_size=artwork_size,
+                artwork_format=artwork_format,
                 media_user_token=media_user_token,
                 faststart=faststart,
                 relogin=relogin,
@@ -1915,6 +1929,7 @@ class Runtime:
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
+        artwork_format = validate_artwork_format(artwork_format)
         if name_template is not None:
             validate_name_template(name_template)
         if playlist_name_template is not None:
@@ -1989,6 +2004,7 @@ class Runtime:
             if is_playlist_collection and selected:
                 _write_collection_cover(
                     track_dirs[0], collection, ctx, artwork_size=artwork_size,
+                    artwork_format=artwork_format,
                 )
             if is_playlist_collection and name_template is None:
                 track_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
@@ -2027,7 +2043,8 @@ class Runtime:
                             target=target,
                             overwrite=overwrite, track_meta=track,
                             embed_metadata=embed_metadata, embed_artwork=embed_artwork,
-                            artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                            artwork_size=artwork_size, artwork_format=artwork_format,
+                            fetch_lyrics=fetch_lyrics,
                             faststart=faststart,
                             concurrency=concurrency,
                             video_quality=video_quality,
@@ -2128,7 +2145,8 @@ class Runtime:
                 target=target, overwrite=overwrite,
                 track_meta=single_meta,
                 embed_metadata=embed_metadata, embed_artwork=embed_artwork,
-                artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                artwork_size=artwork_size, artwork_format=artwork_format,
+                fetch_lyrics=fetch_lyrics,
                 faststart=faststart,
                 concurrency=concurrency,
                 video_quality=video_quality,
@@ -2154,6 +2172,7 @@ class Runtime:
         embed_metadata: bool = True,
         embed_artwork: bool = True,
         artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
         media_user_token: str | None = None,
         faststart: bool = True,
         relogin: bool = False,
@@ -2186,6 +2205,7 @@ class Runtime:
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency_val = validate_concurrency(concurrency)
+        artwork_format = validate_artwork_format(artwork_format)
         subtitles_mode = validate_subtitles_mode(subtitles)
         duration_val = validate_radio_duration(duration) if duration is not None else None
         limit_val = validate_radio_track_limit(track_limit)
@@ -2232,7 +2252,8 @@ class Runtime:
 
         try:
             station_info = fetch_station_info(
-                http, station_id, sf, api_token, mut, user_agent=ua, artwork_size=artwork_size
+                http, station_id, sf, api_token, mut, user_agent=ua,
+                artwork_size=artwork_size, artwork_format=artwork_format,
             )
         except PlaylistError as exc:
             if exc.detail.get('status') == 401:
@@ -2243,7 +2264,8 @@ class Runtime:
                         detail=token_err or 'unavailable',
                     ) from exc
                 station_info = fetch_station_info(
-                    http, station_id, sf, api_token, mut, user_agent=ua, artwork_size=artwork_size
+                    http, station_id, sf, api_token, mut, user_agent=ua,
+                    artwork_size=artwork_size, artwork_format=artwork_format,
                 )
             else:
                 raise
@@ -2378,6 +2400,7 @@ class Runtime:
                             embed_metadata=embed_metadata,
                             embed_artwork=embed_artwork,
                             artwork_size=artwork_size,
+                            artwork_format=artwork_format,
                             fetch_lyrics=fetch_lyrics,
                             faststart=faststart,
                             concurrency=concurrency_val,
@@ -2622,7 +2645,12 @@ class Runtime:
             art_mime = ''
             if embed_artwork and station_info.artwork_url:
                 try:
-                    art_res = fetch_artwork(http, station_info.artwork_url)
+                    art_res = fetch_artwork(
+                        http,
+                        station_info.artwork_url,
+                        size=artwork_size,
+                        artwork_format=artwork_format,
+                    )
                     if art_res is not None:
                         art_bytes, art_mime = art_res
                         artwork_embedded = bool(art_bytes)
@@ -2758,6 +2786,7 @@ class Runtime:
                   default_dir_layout: bool | None = None,
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
+                  artwork_format: str = DEFAULT_ARTWORK_FORMAT,
                   fetch_lyrics: bool = True, media_user_token: str | None = None,
                   lyrics_format: str = 'lrc', save_sidecars: bool = True,
                   alac_repair: bool = True, ffmpeg_verify: bool = False,
@@ -2784,6 +2813,7 @@ class Runtime:
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
         song_concurrency = validate_concurrency(song_concurrency)
+        artwork_format = validate_artwork_format(artwork_format)
         duration_val = validate_radio_duration(duration) if duration is not None else None
         limit_val = validate_radio_track_limit(track_limit)
         subtitles_mode = validate_subtitles_mode(subtitles)
@@ -2915,6 +2945,7 @@ class Runtime:
                             playlist_name=collection.title,
                         ),
                         collection, ctx, artwork_size=artwork_size,
+                        artwork_format=artwork_format,
                     )
             else:
                 adam_id = link.track_id or link.resource_id
@@ -2977,7 +3008,8 @@ class Runtime:
                         target=target,
                         overwrite=overwrite, track_meta=track_meta,
                         embed_metadata=embed_metadata, embed_artwork=embed_artwork,
-                        artwork_size=artwork_size, fetch_lyrics=fetch_lyrics,
+                        artwork_size=artwork_size, artwork_format=artwork_format,
+                        fetch_lyrics=fetch_lyrics,
                         faststart=faststart,
                         concurrency=concurrency,
                         video_quality=video_quality,
@@ -3044,6 +3076,7 @@ class Runtime:
                     embed_metadata=embed_metadata,
                     embed_artwork=embed_artwork,
                     artwork_size=artwork_size,
+                    artwork_format=artwork_format,
                     media_user_token=media_user_token,
                     faststart=faststart,
                     relogin=False,
@@ -3306,6 +3339,7 @@ def _write_collection_cover(
     ctx: dict,
     *,
     artwork_size: int = DEFAULT_ARTWORK_SIZE,
+    artwork_format: str = DEFAULT_ARTWORK_FORMAT,
 ) -> str | None:
     """Write a single collection ``cover.<ext>`` sidecar from the collection's own artwork.
 
@@ -3325,6 +3359,7 @@ def _write_collection_cover(
             size=artwork_size,
             max_width=int(getattr(collection, 'artwork_width', 0) or 0),
             max_height=int(getattr(collection, 'artwork_height', 0) or 0),
+            artwork_format=artwork_format,
         )
     except Exception as exc:  # noqa: BLE001
         _log.warning('collection artwork fetch failed: {}', exc)

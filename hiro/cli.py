@@ -26,10 +26,12 @@ from .device_cli import register_device_commands
 from .errors import ConfigError, FpsError, HiroError, LinkError, PlaylistError, service_error_hint
 from .live import (
     CatalogTrack,
+    DEFAULT_ARTWORK_FORMAT,
     extract_dispatch_metadata,
     request_developer_token,
     request_master_playlist,
     request_media_user_token,
+    validate_artwork_format,
 )
 from .log import emit_action_output, format_bytes, get_logger, print_json, redact_text, sanitize_url, setup_logging
 from .media_pipeline import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY, validate_concurrency
@@ -85,6 +87,14 @@ def _quality_arg(value: str) -> str:
     """argparse type adapter for --quality: accept tier aliases and audio-* group ids."""
     try:
         return validate_quality(value)
+    except ConfigError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _artwork_format_arg(value: str) -> str:
+    """argparse type adapter for --artwork-format: accept jpg, jpeg, or png."""
+    try:
+        return validate_artwork_format(value)
     except ConfigError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -505,6 +515,8 @@ def _run_inspect(
                 list_variants=bool(list_variants),
                 dry_run=not list_variants,
                 subtitles=kwargs.get('subtitles', 'sidecar'),
+                artwork_size=kwargs.get('artwork_size', getattr(args, 'artwork_size', 5000)),
+                artwork_format=kwargs.get('artwork_format', DEFAULT_ARTWORK_FORMAT),
             )
             print_json(radio_summary)
             return 0
@@ -876,6 +888,8 @@ def _run_inspect(
                 dry_run=not list_variants,
                 used_names=used_names if is_collection_or_batch else None,
                 subtitles=kwargs.get('subtitles', 'sidecar'),
+                artwork_size=kwargs.get('artwork_size', getattr(args, 'artwork_size', 5000)),
+                artwork_format=kwargs.get('artwork_format', DEFAULT_ARTWORK_FORMAT),
             )
             raw_ctrl = radio_entry.get('control_requests')
             if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
@@ -987,6 +1001,8 @@ def _run(args) -> int:
         kwargs['save_sidecars'] = False
     if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 5000:
         kwargs['artwork_size'] = args.artwork_size
+    if getattr(args, 'artwork_format', None) and args.artwork_format != DEFAULT_ARTWORK_FORMAT:
+        kwargs['artwork_format'] = args.artwork_format
     if getattr(args, 'song_concurrency', None) is not None and args.song_concurrency != 4:
         kwargs['song_concurrency'] = args.song_concurrency
     if not getattr(args, 'fsync', True):
@@ -1108,6 +1124,8 @@ def _radio(args) -> int:
         kwargs['embed_artwork'] = False
     if getattr(args, 'artwork_size', None) is not None and args.artwork_size != 5000:
         kwargs['artwork_size'] = args.artwork_size
+    if getattr(args, 'artwork_format', None) and args.artwork_format != DEFAULT_ARTWORK_FORMAT:
+        kwargs['artwork_format'] = args.artwork_format
     if getattr(args, 'no_faststart', False):
         kwargs['faststart'] = False
     if getattr(args, 'video_quality', None) and args.video_quality != 'best':
@@ -1317,6 +1335,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--playlist-name-template", default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
     run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist collections (default: {DEFAULT_DIR_TEMPLATE}).")
     run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
+    run.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     run.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding cover artwork.")
     run.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
@@ -1428,6 +1447,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for collection output (default: {DEFAULT_DIR_TEMPLATE}).")
     radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
     radio.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
+    radio.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Station cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")
     radio.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     radio.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding station artwork.")
     radio_lyrics_group = radio.add_mutually_exclusive_group()

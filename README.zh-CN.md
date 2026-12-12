@@ -165,7 +165,8 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 
 | 选项 | 说明 |
 |---|---|
-| `--artwork-size <px>` | 方形封面边长像素值（默认：`600`） |
+| `--artwork-size <px>` | 方形封面边长像素值（默认：`5000`） |
+| `--artwork-format <fmt>` | 封面图像格式：`jpg`（默认，兼容别名 `jpeg`）或 `png`（同时作用于内嵌 `covr` 与外挂 `cover.<ext>`） |
 | `--no-artwork` | 跳过下载并嵌入封面图像 |
 | `--no-metadata` | 跳过写入 MP4 元数据标签 |
 | `--no-lyrics` | 跳过获取并嵌入同步歌词（`hiro run` 默认启用 `--lyrics`） |
