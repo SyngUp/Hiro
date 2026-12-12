@@ -18,16 +18,22 @@ DEFAULT_NAME_TEMPLATE = '{disc}-{track:02d} {title}'
 DEFAULT_PLAYLIST_NAME_TEMPLATE = '{playlist_index:02d}. {artist} - {title}'
 DEFAULT_DIR_TEMPLATE = '{album_artist}/{album}'
 DEFAULT_PLAYLIST_DIR_TEMPLATE = 'playlists/{playlist}'
+DEFAULT_DISC_DIR_TEMPLATE = ''
 NAME_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
-    'track', 'disc', 'year', 'id', 'adam_id', 'genre',
+    'track', 'track_total', 'disc', 'disc_total',
+    'year', 'release_date', 'id', 'adam_id', 'album_id', 'artist_id',
+    'genre', 'label', 'record_label', 'publisher', 'copyright', 'upc', 'isrc',
     'playlist_index', 'playlist', 'playlist_artist',
 })
 DIR_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
-    'track', 'disc', 'year', 'id', 'adam_id', 'genre',
+    'track', 'track_total', 'disc', 'disc_total',
+    'year', 'release_date', 'id', 'adam_id', 'album_id', 'artist_id',
+    'genre', 'label', 'record_label', 'publisher', 'copyright', 'upc', 'isrc',
     'playlist', 'playlist_artist',
 })
+DISC_DIR_TEMPLATE_FIELDS = frozenset({'disc', 'disc_total'})
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WHITESPACE_RE = re.compile(r'\s+')
 _WINDOWS_RESERVED_NAMES = frozenset({
@@ -301,6 +307,53 @@ def validate_dir_template(template: str) -> str:
     return template
 
 
+def validate_disc_dir_template(template: str) -> str:
+    """Validate an optional single-segment multi-disc folder template (e.g. ``CD{disc}``).
+
+    An empty string disables multi-disc subfolders.
+    """
+    if not isinstance(template, str):
+        raise ConfigError('invalid --disc-dir-template', template=template)
+    cleaned = template.strip()
+    if not cleaned:
+        return ''
+    if '/' in cleaned or '\\' in cleaned or '..' in cleaned:
+        raise ConfigError(
+            '--disc-dir-template must be a single folder name without path separators or ".."',
+            template=template,
+        )
+    try:
+        parsed = list(Formatter().parse(cleaned))
+    except ValueError as exc:
+        raise ConfigError(f'invalid --disc-dir-template syntax: {exc}', template=template) from exc
+    has_disc = False
+    for _literal, field_name, _format_spec, _conv in parsed:
+        if field_name is None:
+            continue
+        if not field_name or '.' in field_name or '[' in field_name:
+            raise ConfigError(
+                f'unsupported placeholder {{{field_name}}} in --disc-dir-template; '
+                f"allowed fields: {', '.join(sorted(DISC_DIR_TEMPLATE_FIELDS))}",
+                template=template,
+                field=field_name,
+            )
+        if field_name not in DISC_DIR_TEMPLATE_FIELDS:
+            raise ConfigError(
+                f'unknown placeholder {{{field_name}}} in --disc-dir-template; '
+                f"allowed fields: {', '.join(sorted(DISC_DIR_TEMPLATE_FIELDS))}",
+                template=template,
+                field=field_name,
+            )
+        if field_name == 'disc':
+            has_disc = True
+    if not has_disc:
+        raise ConfigError(
+            '--disc-dir-template must include the {disc} placeholder (e.g. "CD{disc}" or "Disc {disc}")',
+            template=template,
+        )
+    return cleaned
+
+
 def sanitize_filename(value: str, *, max_length: int = 180) -> str:
     """Sanitize a filename stem for safe cross-platform (Windows/POSIX) use."""
     cleaned = _INVALID_FILENAME_RE.sub('_', str(value or ''))
@@ -312,17 +365,16 @@ def sanitize_filename(value: str, *, max_length: int = 180) -> str:
     return cleaned
 
 
-def format_dir_name(
+def _extract_template_values(
     track,
     *,
-    template: str = DEFAULT_DIR_TEMPLATE,
+    playlist_index: int | None = None,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
-) -> str:
-    """Render a sanitized relative directory path from metadata and a --dir-template pattern."""
-    tmpl = validate_dir_template(template)
-
+) -> dict:
     def _get(name: str, default=''):
+        if name == 'playlist_index' and playlist_index is not None:
+            return playlist_index
         if name == 'playlist' and playlist_name is not None:
             return playlist_name
         if name == 'playlist_artist' and playlist_artist is not None:
@@ -336,26 +388,109 @@ def format_dir_name(
     album = str(_get('album', '') or '').strip()
     album_artist = str(_get('album_artist', '') or artist).strip()
     genre = str(_get('genre', '') or '').strip()
+    release_date = str(_get('album_release_date', '') or _get('release_date', '') or '').strip()
     raw_year = str(_get('year', '') or '').strip()
+    if not raw_year and len(release_date) >= 4 and release_date[:4].isdigit():
+        raw_year = release_date[:4]
     track_num = _get('track_number', None)
+    track_tot = _get('track_total', None)
     disc_num = _get('disc_number', None)
-    playlist = str(_get('playlist', '') or _get('playlistName', '') or album).strip()
-    playlist_artist = str(_get('playlist_artist', '') or _get('playlistCuratorName', '') or '').strip()
+    disc_tot = _get('disc_total', None)
+    label = str(_get('record_label', '') or _get('publisher', '') or _get('label', '') or '').strip()
+    copyright_text = str(_get('copyright', '') or '').strip()
+    upc = str(_get('upc', '') or '').strip()
+    isrc = str(_get('isrc', '') or '').strip()
+    album_id = str(_get('album_id', '') or '').strip()
+    artist_id = str(_get('artist_id', '') or '').strip()
+    playlist = str(_get('playlist', '') or _get('playlistName', '') or '').strip()
+    playlist_artist_val = str(_get('playlist_artist', '') or _get('playlistCuratorName', '') or '').strip()
     adam_id = str(_get('adam_id', '') or _get('id', '') or '').strip()
-    values = {
+    return {
         'title': title,
         'artist': artist,
         'album': album,
         'album_artist': album_artist,
         'track': track_num,
+        'track_total': track_tot,
         'disc': disc_num,
+        'disc_total': disc_tot,
         'year': raw_year,
+        'release_date': release_date,
         'id': adam_id,
         'adam_id': adam_id,
+        'album_id': album_id,
+        'artist_id': artist_id,
         'genre': genre,
+        'label': label,
+        'record_label': label,
+        'publisher': label,
+        'copyright': copyright_text,
+        'upc': upc,
+        'isrc': isrc,
         'playlist': playlist,
-        'playlist_artist': playlist_artist,
+        'playlist_artist': playlist_artist_val,
+        'playlist_index': _get('playlist_index', None),
+        '_album_fallback_playlist': playlist or album,
     }
+
+
+def format_disc_dir_name(track, *, template: str = DEFAULT_DISC_DIR_TEMPLATE) -> str:
+    """Render a multi-disc subfolder name when ``template`` is set and ``disc_total > 1``."""
+    tmpl = validate_disc_dir_template(template)
+    if not tmpl:
+        return ''
+    if isinstance(track, dict):
+        disc_num = track.get('disc_number')
+        disc_tot = track.get('disc_total')
+    else:
+        disc_num = getattr(track, 'disc_number', None)
+        disc_tot = getattr(track, 'disc_total', None)
+    try:
+        disc_total_int = int(disc_tot) if disc_tot is not None and not isinstance(disc_tot, bool) else 0
+        disc_num_int = int(disc_num) if disc_num is not None and not isinstance(disc_num, bool) else 0
+    except (TypeError, ValueError):
+        return ''
+    if disc_total_int <= 1 or disc_num_int <= 0:
+        return ''
+    values = {'disc': disc_num_int, 'disc_total': disc_total_int}
+    pieces: list[str] = []
+    for literal, field_name, format_spec, conv in Formatter().parse(tmpl):
+        if literal:
+            pieces.append(literal)
+        if field_name is None:
+            continue
+        val = values[field_name]
+        if conv == 's':
+            val = str(val)
+        elif conv == 'r':
+            val = repr(val)
+        elif conv == 'a':
+            val = ascii(val)
+        try:
+            pieces.append(format(val, format_spec or ''))
+        except (ValueError, TypeError) as exc:
+            raise ConfigError(
+                f'invalid format specifier {{{field_name}:{format_spec}}} in --disc-dir-template: {exc}',
+                template=tmpl,
+            ) from exc
+    return sanitize_filename(''.join(pieces))
+
+
+def format_dir_name(
+    track,
+    *,
+    template: str = DEFAULT_DIR_TEMPLATE,
+    playlist_name: str | None = None,
+    playlist_artist: str | None = None,
+) -> str:
+    """Render a sanitized relative directory path from metadata and a --dir-template pattern."""
+    tmpl = validate_dir_template(template)
+    values = _extract_template_values(
+        track,
+        playlist_name=playlist_name,
+        playlist_artist=playlist_artist,
+    )
+    values['playlist'] = values['_album_fallback_playlist']
     pieces: list[str] = []
     for literal, field_name, format_spec, conv in Formatter().parse(tmpl):
         if literal:
@@ -364,7 +499,10 @@ def format_dir_name(
             continue
         val = values.get(field_name, '')
         if val is None:
-            val = ''
+            if format_spec and any(ch in format_spec for ch in 'dxXob'):
+                val = 0
+            else:
+                val = ''
         if conv == 's':
             val = str(val)
         elif conv == 'r':
@@ -403,36 +541,22 @@ def format_track_filename(
 ) -> str:
     """Render a safe track filename from metadata and a --name-template pattern."""
     tmpl = validate_name_template(template)
-    def _get(name: str, default=''):
-        if name == 'playlist_index' and playlist_index is not None:
-            return playlist_index
-        if name == 'playlist' and playlist_name is not None:
-            return playlist_name
-        if name == 'playlist_artist' and playlist_artist is not None:
-            return playlist_artist
-        if isinstance(track, dict):
-            return track.get(name, default)
-        return getattr(track, name, default)
-
-    adam_id = str(_get('adam_id', '') or _get('id', '') or '').strip()
-    kind = str(_get('kind', 'songs') or 'songs')
+    values = _extract_template_values(
+        track,
+        playlist_index=playlist_index,
+        playlist_name=playlist_name,
+        playlist_artist=playlist_artist,
+    )
+    adam_id = values['adam_id']
+    kind = str((track.get('kind', 'songs') if isinstance(track, dict) else getattr(track, 'kind', 'songs')) or 'songs')
     if ext is None:
         ext = '.mp4' if kind in ('music-video', 'music-videos') else '.m4a'
     elif ext and not ext.startswith('.'):
         ext = '.' + ext
 
-    title = str(_get('title', '') or '').strip()
-    artist = str(_get('artist', '') or '').strip()
-    album = str(_get('album', '') or '').strip()
-    album_artist = str(_get('album_artist', '') or artist).strip()
-    genre = str(_get('genre', '') or '').strip()
-    raw_year = str(_get('year', '') or '').strip()
-    if not raw_year:
-        rel = str(_get('release_date', '') or '').strip()
-        if len(rel) >= 4 and rel[:4].isdigit():
-            raw_year = rel[:4]
-    track_num = _get('track_number', None)
-    disc_num = _get('disc_number', None)
+    title = values['title']
+    track_num = values['track']
+    disc_num = values['disc']
 
     def _as_positive_int(value):
         if value is None or value == '' or isinstance(value, bool):
@@ -443,9 +567,8 @@ def format_track_filename(
             return None
         return number if number > 0 else None
 
-    playlist_index_int = _as_positive_int(_get('playlist_index', None))
-    playlist_name_val = str(_get('playlist', '') or '')
-    playlist_artist_val = str(_get('playlist_artist', '') or '')
+    playlist_index_int = _as_positive_int(values['playlist_index'])
+    values['playlist_index'] = playlist_index_int
 
     if tmpl == DEFAULT_NAME_TEMPLATE:
         track_index = _as_positive_int(track_num)
@@ -458,21 +581,6 @@ def format_track_filename(
         effective_tmpl = tmpl
         if tmpl == DEFAULT_PLAYLIST_NAME_TEMPLATE and playlist_index_int is None:
             effective_tmpl = '{artist} - {title}'
-        values = {
-            'title': title,
-            'artist': artist,
-            'album': album,
-            'album_artist': album_artist,
-            'track': track_num,
-            'disc': disc_num,
-            'year': raw_year,
-            'id': adam_id,
-            'adam_id': adam_id,
-            'genre': genre,
-            'playlist_index': playlist_index_int,
-            'playlist': playlist_name_val,
-            'playlist_artist': playlist_artist_val,
-        }
         pieces: list[str] = []
         for literal, field_name, format_spec, conv in Formatter().parse(effective_tmpl):
             if literal:

@@ -188,23 +188,49 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | 选项 | 说明 |
 |---|---|
 | `-o, --out <path>` | 单曲输出文件路径，或专辑/歌单/批量输出目录（默认目录：`downloads`） |
+| `--dir-template <tmpl>` | 专辑/艺人/单曲目录输出的子目录模板（默认：`{album_artist}/{album}`） |
+| `--playlist-dir-template <tmpl>` | 歌单独立的子目录模板（默认：`playlists/{playlist}`） |
+| `--disc-dir-template <tmpl>` | 多碟专辑（`disc_total > 1`）可选子目录模板（如 `CD{disc}`、`Disc {disc}`） |
+| `--name-template <tmpl>` | 专辑/艺人/单曲文件名模板（默认：`{disc}-{track:02d} {title}`） |
+| `--playlist-name-template <tmpl>` | 歌单曲目文件名模板（默认：`{playlist_index:02d}. {artist} - {title}`） |
 | `--overwrite` | 覆盖已存在的输出文件（默认拒绝覆盖） |
-| `--concurrency <N>` | 分段下载并发数，取值范围 `1`–`8`（默认：`4`） |
+| `--concurrency <N>` | 单曲分段下载并发数，取值范围 `1`–`8`（默认：`4`） |
+| `--song-concurrency <N>` | 批量下载时的并发曲目数，取值范围 `1`–`8`（默认：`4`） |
+| `--no-alac-repair` | 跳过无损曲目下载后的 ALAC 受损帧自动扫描与修复 |
+| `--ffmpeg-verify` | 若本机安装 `ffmpeg`，对成品文件执行一次解码校验 |
+| `--lyrics-format <fmt>` | 内嵌歌词标签与外挂歌词格式：`lrc`（默认）、`plain`、`karaoke` 或 `ttml` |
+| `--save-sidecars` / `--no-sidecars` | 在音轨旁写出歌词与封面文件（默认开启） |
 | `--relogin` | 会话过期时自动重新登录一次（需配合 `--email` 与 `--password-file`，不缓存密码） |
 | `--json` | 在标准输出打印完整 JSON 结果（默认输出人类可读摘要） |
 | `-v` / `-q` | 输出详细调试日志 / 静默模式（仅输出错误） |
 
 ## 配置文件
 
-可在当前工作目录创建 `hiro.toml`，或通过 `--config <config-file>` 指定配置文件路径，以统一管理常用参数：
+可将 [`hiro.toml.example`](hiro.toml.example) 复制为当前工作目录下的 `hiro.toml`，或通过 `--config <config-file>` 指定路径，以统一管理目录命名、文件名模板与常用参数：
 
 ```toml
+[defaults]
 state = "state"
-out = "downloads/"  # 尾斜杠表示目录；否则单曲会被存成名为 "downloads" 的文件
+out = "downloads"
+
+[run]
 quality = "alac"
+quality_priority = ["alac", "aac"]
+dir_template = "{album_artist}/{year} - {album}"
+playlist_dir_template = "playlists/{playlist}"
+disc_dir_template = "CD{disc}"            # 仅在 disc_total > 1 时自动插入
+name_template = "{disc}-{track:02d} {title}"
+playlist_name_template = "{playlist_index:02d}. {artist} - {title}"
+lyrics_format = "lrc"                     # plain | lrc | karaoke | ttml
+save_sidecars = true
 concurrency = 4
+song_concurrency = 4
+
+[network]
 # proxy = "http://127.0.0.1:7890"
 ```
+
+支持的模板占位符：`{title}`、`{artist}`、`{album}`、`{album_artist}`、`{track}`、`{track_total}`、`{disc}`、`{disc_total}`、`{year}`、`{release_date}`、`{genre}`、`{label}`（别名 `{record_label}`、`{publisher}`）、`{copyright}`、`{upc}`、`{isrc}`、`{id}` / `{adam_id}`、`{album_id}`、`{artist_id}`、`{playlist}`、`{playlist_artist}` 以及 `{playlist_index}`（仅文件名模板）。数字字段支持 Python 格式说明符（如 `{track:02d}`、`{disc:02d}`）。完整带注释配置项详见 [`hiro.toml.example`](hiro.toml.example)。
 
 优先级规则：命令行显式传入的参数优先于配置文件中的对应配置项。
 

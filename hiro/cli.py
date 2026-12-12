@@ -63,15 +63,19 @@ from .subplayback import (
 from .urls import (
     DEFAULT_DIR_TEMPLATE,
     DEFAULT_NAME_TEMPLATE,
+    DEFAULT_PLAYLIST_DIR_TEMPLATE,
     DEFAULT_PLAYLIST_NAME_TEMPLATE,
     SUPPORTED_QUALITIES,
     SUPPORTED_VIDEO_QUALITIES,
     StoreLink,
+    format_dir_name,
+    format_disc_dir_name,
     parse_link,
     parse_track_selection,
     read_batch_file,
     select_tracks,
     validate_dir_template,
+    validate_disc_dir_template,
     validate_name_template,
     validate_quality,
     validate_video_quality,
@@ -353,17 +357,34 @@ def _plan_single_output_path(
     *,
     track: CatalogTrack | None = None,
     name_template: str | None = None,
+    dir_template: str | None = None,
+    disc_dir_template: str | None = None,
     default_dir_layout: bool | None = None,
 ) -> Path:
     """Compute single-track output path without creating directories on disk."""
     is_default = (out is None) if default_dir_layout is None else bool(default_dir_layout)
+
+    def _apply_single_subdir(base: Path) -> Path:
+        if kind in ('music-video', 'music-videos'):
+            return base / 'music-videos' if is_default else base
+        if dir_template is not None and track is not None:
+            sub = format_dir_name(track, template=dir_template)
+            target_dir = base / sub if sub else base
+            if disc_dir_template:
+                disc_sub = format_disc_dir_name(track, template=disc_dir_template)
+                if disc_sub:
+                    target_dir = target_dir / disc_sub
+            return target_dir
+        return base
+
     if out is None:
-        base = Path('downloads/music-videos') if kind in ('music-video', 'music-videos') else Path('downloads')
+        base = _apply_single_subdir(Path('downloads'))
         return base / _track_filename(adam_id, kind, track=track, name_template=name_template)
     raw = str(out)
     path = Path(raw).expanduser()
-    if _is_directory_output(out):
-        target_dir = path / 'music-videos' if (is_default and kind in ('music-video', 'music-videos')) else path
+    as_dir = _is_directory_output(out) or (bool(default_dir_layout) and not path.suffix)
+    if as_dir:
+        target_dir = _apply_single_subdir(path)
         return target_dir / _track_filename(adam_id, kind, track=track, name_template=name_template)
     return path
 
@@ -474,6 +495,12 @@ def _run_inspect(
     dir_template = kwargs.get('dir_template')
     if dir_template is not None:
         validate_dir_template(dir_template)
+    playlist_dir_template = kwargs.get('playlist_dir_template')
+    if playlist_dir_template is not None:
+        validate_dir_template(playlist_dir_template)
+    disc_dir_template = kwargs.get('disc_dir_template')
+    if disc_dir_template is not None:
+        disc_dir_template = validate_disc_dir_template(disc_dir_template)
     default_dir_layout = kwargs.get('default_dir_layout')
     is_default_layout = (args.out is None) if default_dir_layout is None else bool(default_dir_layout)
     effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
@@ -705,6 +732,8 @@ def _run_inspect(
                         item_dir = _track_output_dir(
                             out_dir, naming_track, item_kind,
                             is_default=is_default_layout, dir_template=dir_template,
+                            playlist_dir_template=playlist_dir_template,
+                            disc_dir_template=disc_dir_template,
                             playlist_name=item_playlist_name,
                         )
                         planned_dirs.append(item_dir)
@@ -714,11 +743,15 @@ def _run_inspect(
                             playlist_name=item_playlist_name,
                         )
                     else:
-                        out_is_dir = _is_directory_output(args.out)
+                        out_is_dir = _is_directory_output(args.out) or (
+                            bool(default_dir_layout) and args.out is not None and not Path(str(args.out)).expanduser().suffix
+                        )
                         use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
                         target = _plan_single_output_path(
                             args.out, adam_id, track_link.kind, track=merged,
                             name_template=effective_template if use_name_template else None,
+                            dir_template=dir_template,
+                            disc_dir_template=disc_dir_template,
                             default_dir_layout=default_dir_layout,
                         )
                     chosen_desc = describe_classic_asset(chosen_asset)
@@ -794,6 +827,8 @@ def _run_inspect(
                     item_dir = _track_output_dir(
                         out_dir, naming_track, item_kind,
                         is_default=is_default_layout, dir_template=dir_template,
+                        playlist_dir_template=playlist_dir_template,
+                        disc_dir_template=disc_dir_template,
                         playlist_name=item_playlist_name,
                     )
                     planned_dirs.append(item_dir)
@@ -803,7 +838,9 @@ def _run_inspect(
                         playlist_name=item_playlist_name,
                     )
                 else:
-                    out_is_dir = _is_directory_output(args.out)
+                    out_is_dir = _is_directory_output(args.out) or (
+                        bool(default_dir_layout) and args.out is not None and not Path(str(args.out)).expanduser().suffix
+                    )
                     use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
                     target = _plan_single_output_path(
                         args.out,
@@ -811,6 +848,8 @@ def _run_inspect(
                         track_link.kind,
                         track=merged,
                         name_template=effective_template if use_name_template else None,
+                        dir_template=dir_template,
+                        disc_dir_template=disc_dir_template,
                         default_dir_layout=default_dir_layout,
                     )
                 _log.info(
@@ -971,6 +1010,10 @@ def _run(args) -> int:
         kwargs['playlist_name_template'] = validate_name_template(args.playlist_name_template)
     if getattr(args, 'dir_template', None):
         kwargs['dir_template'] = args.dir_template
+    if getattr(args, 'playlist_dir_template', None):
+        kwargs['playlist_dir_template'] = args.playlist_dir_template
+    if getattr(args, 'disc_dir_template', None):
+        kwargs['disc_dir_template'] = args.disc_dir_template
     if getattr(args, '_out_from_config', False) and args.out is not None:
         kwargs['default_dir_layout'] = True
     if getattr(args, 'no_metadata', False):
@@ -1118,6 +1161,10 @@ def _radio(args) -> int:
         kwargs['playlist_name_template'] = validate_name_template(args.playlist_name_template)
     if getattr(args, 'dir_template', None):
         kwargs['dir_template'] = args.dir_template
+    if getattr(args, 'playlist_dir_template', None):
+        kwargs['playlist_dir_template'] = args.playlist_dir_template
+    if getattr(args, 'disc_dir_template', None):
+        kwargs['disc_dir_template'] = args.disc_dir_template
     if getattr(args, '_out_from_config', False) and args.out is not None:
         kwargs['default_dir_layout'] = True
     if getattr(args, 'fetch_lyrics', True) is False:
@@ -1315,7 +1362,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
     run.add_argument("--playlist-name-template", default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
-    run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist collections (default: {DEFAULT_DIR_TEMPLATE}).")
+    run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist/single-track directory output (default: {DEFAULT_DIR_TEMPLATE}).")
+    run.add_argument("--playlist-dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for playlist collections (default: {DEFAULT_PLAYLIST_DIR_TEMPLATE}).")
+    run.add_argument("--disc-dir-template", type=validate_disc_dir_template, default=None, help="Optional multi-disc subfolder template inserted when disc_total > 1 (e.g. 'CD{disc}', 'Disc {disc}').")
     run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     run.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding cover artwork.")
@@ -1426,6 +1475,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--name-template", default=None, help="Filename template for tracks-based station downloads (default: '{artist} - {title}').")
     radio.add_argument("--playlist-name-template", default=None, help=f"Filename template for ordered playlist-style station downloads (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
     radio.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for collection output (default: {DEFAULT_DIR_TEMPLATE}).")
+    radio.add_argument("--playlist-dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for playlist-style station output (default: {DEFAULT_PLAYLIST_DIR_TEMPLATE}).")
+    radio.add_argument("--disc-dir-template", type=validate_disc_dir_template, default=None, help="Optional multi-disc subfolder template inserted when disc_total > 1 (e.g. 'CD{disc}').")
     radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
     radio.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     radio.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
