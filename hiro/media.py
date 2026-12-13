@@ -732,8 +732,13 @@ def build_ilst_box(metadata: TrackMetadata) -> bytes:
     return _pack_box(b'ilst', b''.join(items))
 
 
-def build_meta_box(metadata: TrackMetadata) -> bytes:
-    """Build a QuickTime/MP4 meta FullBox containing hdlr(mdir/appl) + ilst."""
+def build_meta_box(metadata: TrackMetadata, padding: int = 0) -> bytes:
+    """Build a QuickTime/MP4 meta FullBox containing hdlr(mdir/appl) + ilst.
+
+    ``padding`` >= 8 appends a ``free`` box of that total size right after
+    ``ilst``: where iTunes keeps its tag padding and TagLib / Mutagen look for
+    it, so they can grow the tags in place without moving ``mdat``.
+    """
     hdlr_payload = (
         b'\x00\x00\x00\x00'
         + b'\x00\x00\x00\x00'
@@ -744,18 +749,19 @@ def build_meta_box(metadata: TrackMetadata) -> bytes:
     )
     hdlr = _pack_box(b'hdlr', hdlr_payload)
     ilst = build_ilst_box(metadata)
-    return _pack_box(b'meta', b'\x00\x00\x00\x00' + hdlr + ilst)
+    free = _pack_box(b'free', bytes(padding - 8)) if padding >= 8 else b''
+    return _pack_box(b'meta', b'\x00\x00\x00\x00' + hdlr + ilst + free)
 
 
-def upsert_moov_metadata(moov_bytes: bytes, metadata: TrackMetadata) -> bytes:
-    """Insert or replace udta/meta/ilst inside a moov box."""
+def upsert_moov_metadata(moov_bytes: bytes, metadata: TrackMetadata, padding: int = 0) -> bytes:
+    """Insert or replace udta/meta/ilst inside a moov box (``padding``: see build_meta_box)."""
     if metadata.is_empty():
         return moov_bytes
     top = list(_iter_raw_boxes(moov_bytes))
     if len(top) != 1 or top[0][0] != b'moov':
         raise MediaError('expected a single moov box')
     _, _, payload_start, end = top[0]
-    meta_box = build_meta_box(metadata)
+    meta_box = build_meta_box(metadata, padding)
     children: list[bytes] = []
     found_udta = False
     for child_type, c_start, c_payload, c_end in _iter_raw_boxes(moov_bytes, payload_start, end):
