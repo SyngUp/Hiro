@@ -30,9 +30,10 @@ from .media import (
 # Keep every emitted mdat payload below 2 GiB so the 8-byte header path stays valid.
 _MAX_MDAT_PAYLOAD = 0x7FFFFF00
 _MAX_SINGLE_SAMPLE = 0xFFFFFFFF - 16
-# Trailing free-box cushion right after moov (ftyp -> moov -> free -> mdat) so
-# downstream taggers (Mp3tag, Mutagen, TagLib, Apple Music) can update tags in
-# place without shifting mdat (matches AMDL faststartFreePaddingBytes = 16 KiB).
+# Tag padding so downstream taggers can update tags in place without shifting
+# mdat. With metadata it sits inside moov/udta/meta right after ilst, where
+# iTunes keeps it and TagLib / Mutagen use it (they ignore a top-level free);
+# without metadata it trails moov (ftyp -> moov -> free -> mdat).
 FASTSTART_FREE_PADDING_BYTES = 16 * 1024
 _MIN_FREE_BOX_BYTES = 8
 _U32_MAX = 0xFFFFFFFF
@@ -1114,6 +1115,7 @@ def _build_moov(
     co64: bool,
     mvhd_timescale: int,
     metadata: TrackMetadata | None = None,
+    meta_padding: int = 0,
 ) -> bytes:
     mvhd_duration = max((track.movie_duration for track in tracks if track.samples), default=0)
     min_next_track_id = max((track.id for track in tracks), default=0) + 1
@@ -1137,7 +1139,7 @@ def _build_moov(
         body += moov[span[1]:span[3]]
     built = _pack_box(b"moov", bytes(body))
     if metadata is not None and not metadata.is_empty():
-        built = upsert_moov_metadata(built, metadata)
+        built = upsert_moov_metadata(built, metadata, padding=meta_padding)
     return built
 
 
@@ -1157,6 +1159,7 @@ def _assemble(
     metadata: TrackMetadata | None = None,
     faststart: bool = True,
     free_box_len: int = 0,
+    meta_padding: int = 0,
 ) -> bytes:
     empty_chunks = {
         track_id: [
@@ -1165,7 +1168,7 @@ def _assemble(
         ]
         for track_id, track_chunks in chunks.items()
     }
-    probe = _build_moov(moov, tracks, empty_chunks, False, mvhd_timescale, metadata=metadata)
+    probe = _build_moov(moov, tracks, empty_chunks, False, mvhd_timescale, metadata=metadata, meta_padding=meta_padding)
     base = (len(ftyp) + len(probe) + free_box_len) if faststart else len(ftyp)
     need_co64 = False
     for track_chunks in chunks.values():
@@ -1173,7 +1176,7 @@ def _assemble(
             need_co64 = True
             break
     if need_co64:
-        probe = _build_moov(moov, tracks, empty_chunks, True, mvhd_timescale, metadata=metadata)
+        probe = _build_moov(moov, tracks, empty_chunks, True, mvhd_timescale, metadata=metadata, meta_padding=meta_padding)
         base = (len(ftyp) + len(probe) + free_box_len) if faststart else len(ftyp)
     resolved: dict[int, list[dict[str, int]]] = {}
     for track_id, track_chunks in chunks.items():
@@ -1181,7 +1184,7 @@ def _assemble(
             {"offset": base + chunk["offset"], "count": chunk["count"], "desc_index": chunk.get("desc_index", 1)}
             for chunk in track_chunks
         ]
-    return _build_moov(moov, tracks, resolved, need_co64, mvhd_timescale, metadata=metadata)
+    return _build_moov(moov, tracks, resolved, need_co64, mvhd_timescale, metadata=metadata, meta_padding=meta_padding)
 
 
 def _emit_mdats(buf: Any, write: Callable[[bytes], Any], mdats: list[dict[str, Any]], tracks: list[_Track]) -> None:
@@ -1235,7 +1238,9 @@ def _defragment(
     for track in tracks:
         track.rels = [0 for _sample in track.samples]
     mdats, chunks = _layout(tracks, _MAX_MDAT_PAYLOAD)
-    free_box = _make_free_box(free_padding) if faststart and free_padding >= _MIN_FREE_BOX_BYTES else b""
+    padded = faststart and free_padding >= _MIN_FREE_BOX_BYTES
+    pad_in_meta = padded and metadata is not None and not metadata.is_empty()
+    free_box = _make_free_box(free_padding) if padded and not pad_in_meta else b""
     final_moov = _assemble(
         ftyp,
         moov,
@@ -1245,6 +1250,7 @@ def _defragment(
         metadata=metadata,
         faststart=faststart,
         free_box_len=len(free_box),
+        meta_padding=free_padding if pad_in_meta else 0,
     )
     _emit(buf, write, ftyp, final_moov, mdats, tracks, faststart=faststart, free_box=free_box)
     return sum(len(track.samples) for track in tracks)

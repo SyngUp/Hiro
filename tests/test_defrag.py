@@ -83,6 +83,25 @@ class SyntheticDefragTests(unittest.TestCase):
         moov = out[moov_span[1]:moov_span[3]]
         self.assertNotIn(b"mvex", child_types(moov))
 
+    def test_tag_padding_sits_after_ilst_when_tagged(self) -> None:
+        from hiro.defrag import FASTSTART_FREE_PADDING_BYTES
+        from hiro.media import TrackMetadata, find_path
+
+        out = defragment_bytes(self.data, metadata=TrackMetadata(title="Song"))
+        self.assertEqual(top_types(out), [b"ftyp", b"moov", b"mdat"])
+        moov = next(entry for entry in _iter_raw_boxes(out, 0, len(out)) if entry[0] == b"moov")
+        udta = next(entry for entry in _iter_raw_boxes(out, moov[2], moov[3]) if entry[0] == b"udta")
+        meta = next(entry for entry in _iter_raw_boxes(out, udta[2], udta[3]) if entry[0] == b"meta")
+        children = list(_iter_raw_boxes(out, meta[2] + 4, meta[3]))
+        self.assertEqual([child[0] for child in children], [b"hdlr", b"ilst", b"free"])
+        self.assertEqual(children[2][3] - children[2][1], FASTSTART_FREE_PADDING_BYTES)
+        expected = b"".join(data for data, _d in self.samples_a) + b"".join(data for data, _d in self.samples_b)
+        mdat = next(entry for entry in _iter_raw_boxes(out, 0, len(out)) if entry[0] == b"mdat")
+        self.assertEqual(out[mdat[2]:mdat[3]], expected)
+        stco, _ = find_path(out, ["moov", "trak", "mdia", "minf", "stbl", "stco"])[0]
+        second_chunk = mdat[2] + sum(len(data) for data, _ in self.samples_a)
+        self.assertEqual(struct.unpack_from(">III", out, stco + 4), (2, mdat[2], second_chunk))
+
     def test_sample_payload_is_bit_identical(self) -> None:
         out = defragment_bytes(self.data)
         expected = b"".join(data for data, _d in self.samples_a) + b"".join(data for data, _d in self.samples_b)
