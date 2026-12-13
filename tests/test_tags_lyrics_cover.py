@@ -35,19 +35,28 @@ def _data_value(payload: bytes) -> tuple[int, bytes]:
     return int.from_bytes(payload[8:12], 'big'), payload[16:]
 
 
-def _freeform(payload: bytes) -> tuple[str, str, str]:
-    fields: dict[str, bytes] = {}
+def _freeform_multi(payload: bytes) -> tuple[str, str, list[str]]:
+    mean = ''
+    name = ''
+    values: list[str] = []
     offset = 0
     while offset + 8 <= len(payload):
         size = int.from_bytes(payload[offset:offset + 4], 'big')
         box_type = payload[offset + 4:offset + 8].decode('latin-1')
-        fields[box_type] = payload[offset + 8:offset + size]
+        body = payload[offset + 8:offset + size]
+        if box_type == 'mean':
+            mean = body[4:].decode('utf-8')
+        elif box_type == 'name':
+            name = body[4:].decode('utf-8')
+        elif box_type == 'data':
+            values.append(body[8:].decode('utf-8'))
         offset += size
-    return (
-        fields['mean'][4:].decode('utf-8'),
-        fields['name'][4:].decode('utf-8'),
-        fields['data'][8:].decode('utf-8'),
-    )
+    return mean, name, values
+
+
+def _freeform(payload: bytes) -> tuple[str, str, str]:
+    mean, name, values = _freeform_multi(payload)
+    return mean, name, (values[0] if values else '')
 
 
 class Mp4ExtendedTagTests(unittest.TestCase):
@@ -73,12 +82,223 @@ class Mp4ExtendedTagTests(unittest.TestCase):
         self.assertEqual(_data_value(copyright_payload), (1, b'(c) 2026 Label'))
         self.assertEqual(_data_value(_atoms(build_ilst_box(meta), 'sonm')[0])[1], b'Song (Sort)')
 
-    def test_freeform_barcode_and_isrc(self) -> None:
-        meta = TrackMetadata(upc='0123456789012', isrc='USRC17607839')
-        freeforms = [_freeform(payload) for payload in _atoms(build_ilst_box(meta), '----')]
-        self.assertEqual(len(freeforms), 2)
-        self.assertIn(('com.apple.iTunes', 'BARCODE', '0123456789012'), freeforms)
-        self.assertIn(('com.apple.iTunes', 'ISRC', 'USRC17607839'), freeforms)
+    def test_freeform_amdl_custom_atoms_and_multi_artists(self) -> None:
+        meta = TrackMetadata(
+            performer='Artist A & Artist B',
+            release_time='2026-07-29',
+            publisher='Victor Entertainment',
+            upc='0123456789012',
+            isrc='USRC17607839',
+            artists=('Artist A', 'Artist B'),
+            album_artists=('Single Album Artist',),
+            compilation=True,
+        )
+        ilst = build_ilst_box(meta)
+        freeforms = [_freeform_multi(payload) for payload in _atoms(ilst, '----')]
+        self.assertIn(('com.apple.iTunes', 'PERFORMER', ['Artist A & Artist B']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'RELEASETIME', ['2026-07-29']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'ISRC', ['USRC17607839']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'LABEL', ['Victor Entertainment']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'UPC', ['0123456789012']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'ARTISTS', ['Artist A', 'Artist B']), freeforms)
+        # Single-entry album_artists should not emit a multi-value ALBUMARTISTS atom (AMDL parity).
+        self.assertFalse(any(name == 'ALBUMARTISTS' for _m, name, _v in freeforms))
+        self.assertFalse(any(name == 'BARCODE' for _m, name, _v in freeforms))
+        self.assertEqual(_data_value(_atoms(ilst, '\xa9pub')[0]), (1, b'Victor Entertainment'))
+        self.assertEqual(_data_value(_atoms(ilst, 'cpil')[0]), (21, b'\x01'))
+
+    def test_amp_album_song_playlist_and_dispatch_metadata_alignment(self) -> None:
+        import json
+        from dataclasses import dataclass
+        from hiro.live import (
+            extract_dispatch_metadata,
+            fetch_amp_catalog_tracks,
+            fetch_amp_song_metadata,
+        )
+
+        @dataclass
+        class _Resp:
+            status: int
+            body: bytes
+
+        seen_urls: list[str] = []
+
+        def fake_http(url, body, headers, method):
+            seen_urls.append(url)
+            if '/albums/9001' in url:
+                doc = {
+                    'data': [{
+                        'id': '9001',
+                        'type': 'albums',
+                        'attributes': {
+                            'name': 'Neon Garden',
+                            'artistName': 'Penthouse',
+                            'releaseDate': '2026-07-29',
+                            'copyright': '℗ 2026 Victor Entertainment',
+                            'recordLabel': 'Victor Entertainment',
+                            'upc': '4988002999999',
+                            'trackCount': 3,
+                            'isCompilation': False,
+                            'genreNames': ['R&B/Soul'],
+                        },
+                        'relationships': {
+                            'artists': {
+                                'data': [
+                                    {'id': '555', 'type': 'artists', 'attributes': {'name': 'Penthouse'}},
+                                    {'id': '556', 'type': 'artists', 'attributes': {'name': 'Guest Band'}},
+                                ],
+                            },
+                            'tracks': {
+                                'data': [
+                                    {
+                                        'id': '6788200543',
+                                        'type': 'songs',
+                                        'attributes': {
+                                            'name': 'Dear Cupid',
+                                            'artistName': 'Penthouse',
+                                            'albumName': 'Neon Garden',
+                                            'composerName': 'Namioka Shintaro',
+                                            'releaseDate': '2026-07-01',
+                                            'trackNumber': 1,
+                                            'discNumber': 1,
+                                            'isrc': 'JPVI02601814',
+                                            'contentRating': 'explicit',
+                                            'genreNames': ['R&B/Soul'],
+                                        },
+                                        'relationships': {
+                                            'artists': {
+                                                'data': [
+                                                    {'id': '555', 'type': 'artists', 'attributes': {'name': 'Penthouse'}},
+                                                ],
+                                            },
+                                        },
+                                    },
+                                    {
+                                        'id': '6788200544',
+                                        'type': 'songs',
+                                        'attributes': {
+                                            'name': 'Track Two',
+                                            'artistName': 'Penthouse',
+                                            'trackNumber': 2,
+                                            'discNumber': 1,
+                                        },
+                                    },
+                                    {
+                                        'id': '6788200545',
+                                        'type': 'songs',
+                                        'attributes': {
+                                            'name': 'Disc Two Opener',
+                                            'artistName': 'Penthouse',
+                                            'trackNumber': 1,
+                                            'discNumber': 2,
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    }],
+                }
+                return _Resp(200, json.dumps(doc).encode('utf-8'))
+            if '/songs/6788200543' in url:
+                doc = {
+                    'data': [{
+                        'id': '6788200543',
+                        'type': 'songs',
+                        'attributes': {
+                            'name': 'Dear Cupid',
+                            'artistName': 'Penthouse',
+                            'albumName': 'Neon Garden',
+                            'releaseDate': '2026-07-01',
+                            'trackNumber': 1,
+                            'discNumber': 1,
+                            'isrc': 'JPVI02601814',
+                            'contentRating': 'clean',
+                        },
+                        'relationships': {
+                            'albums': {
+                                'data': [{
+                                    'id': '9001',
+                                    'type': 'albums',
+                                    'attributes': {
+                                        'name': 'Neon Garden',
+                                        'artistName': 'Penthouse',
+                                        'releaseDate': '2026-07-29',
+                                        'copyright': '℗ 2026 Victor Entertainment',
+                                        'recordLabel': 'Victor Entertainment',
+                                        'upc': '4988002999999',
+                                        'trackCount': 10,
+                                    },
+                                }],
+                            },
+                            'artists': {
+                                'data': [{'id': '555', 'type': 'artists', 'attributes': {'name': 'Penthouse'}}],
+                            },
+                        },
+                    }],
+                }
+                return _Resp(200, json.dumps(doc).encode('utf-8'))
+            raise AssertionError(f'unexpected URL {url}')
+
+        album = fetch_amp_catalog_tracks(fake_http, 'album', '9001', 'jp', 'tok')
+        self.assertIn('include=tracks,artists', seen_urls[0])
+        self.assertEqual(album.tracks[0].copyright, '℗ 2026 Victor Entertainment')
+        self.assertEqual(album.tracks[0].record_label, 'Victor Entertainment')
+        self.assertEqual(album.tracks[0].upc, '4988002999999')
+        self.assertEqual(album.tracks[0].album_id, '9001')
+        self.assertEqual(album.tracks[0].artist_id, '555')
+        self.assertEqual(album.tracks[0].album_artists, ('Penthouse', 'Guest Band'))
+        self.assertEqual(album.tracks[0].track_total, 2)
+        self.assertEqual(album.tracks[0].disc_total, 2)
+        self.assertEqual(album.tracks[2].track_total, 1)
+
+        ilst = build_ilst_box(album.tracks[0].to_track_metadata())
+        self.assertEqual(_data_value(_atoms(ilst, 'cprt')[0])[1].decode('utf-8'), '℗ 2026 Victor Entertainment')
+        self.assertEqual(_data_value(_atoms(ilst, '\xa9pub')[0])[1].decode('utf-8'), 'Victor Entertainment')
+        self.assertEqual(_data_value(_atoms(ilst, '\xa9day')[0])[1].decode('utf-8'), '2026-07-29')
+        self.assertEqual(_data_value(_atoms(ilst, 'rtng')[0]), (21, b'\x01'))
+        self.assertEqual(int.from_bytes(_data_value(_atoms(ilst, 'plID')[0])[1], 'big'), 9001)
+        self.assertEqual(int.from_bytes(_data_value(_atoms(ilst, 'atID')[0])[1], 'big'), 555)
+        self.assertEqual(int.from_bytes(_data_value(_atoms(ilst, 'cnID')[0])[1], 'big'), 6788200543)
+        self.assertEqual(_atoms(ilst, '\xa9trk'), [])
+        freeforms = [_freeform_multi(p) for p in _atoms(ilst, '----')]
+        self.assertIn(('com.apple.iTunes', 'LABEL', ['Victor Entertainment']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'UPC', ['4988002999999']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'RELEASETIME', ['2026-07-01']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'PERFORMER', ['Penthouse']), freeforms)
+        self.assertIn(('com.apple.iTunes', 'ALBUMARTISTS', ['Penthouse', 'Guest Band']), freeforms)
+
+        song = fetch_amp_song_metadata(fake_http, '6788200543', 'jp', 'tok')
+        self.assertIn('include=albums,artists', seen_urls[1])
+        self.assertEqual(song.copyright, '℗ 2026 Victor Entertainment')
+        self.assertEqual(song.record_label, 'Victor Entertainment')
+        self.assertEqual(song.upc, '4988002999999')
+        self.assertEqual(song.content_rating, 'clean')
+        self.assertEqual(song.album_release_date, '2026-07-29')
+
+        dispatch = extract_dispatch_metadata({
+            'songList': [{
+                'songId': 6788200543,
+                'metadata': {
+                    'itemName': 'Dear Cupid',
+                    'artistName': 'Penthouse',
+                    'copyright': '℗ 2026 Victor Entertainment',
+                    'playlistId': 9001,
+                    'artistId': 555,
+                    'composerId': 777,
+                    'genreId': 15,
+                    's': 143462,
+                    'explicit': 1,
+                },
+            }],
+        }, '6788200543')
+        assert dispatch is not None
+        self.assertEqual(dispatch.copyright, '℗ 2026 Victor Entertainment')
+        self.assertEqual(dispatch.album_id, '9001')
+        self.assertEqual(dispatch.artist_id, '555')
+        self.assertEqual(dispatch.composer_id, '777')
+        self.assertEqual(dispatch.genre_id, '15')
+        self.assertEqual(dispatch.storefront_id, '143462')
+        self.assertEqual(dispatch.content_rating, 'explicit')
 
     def test_integer_id_widening_past_i32(self) -> None:
         small = _atoms(build_ilst_box(TrackMetadata(catalog_id=42)), 'cnID')[0]

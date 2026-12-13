@@ -392,5 +392,201 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
         )
 
 
+class ExtendedTemplatesAndConfigTests(unittest.TestCase):
+    def test_example_config_file_parses_cleanly(self) -> None:
+        example = Path(__file__).resolve().parent.parent / 'hiro.toml.example'
+        self.assertTrue(example.is_file())
+        loaded = load_config(example)
+        run_vals = loaded.values_for(('run',))
+        self.assertEqual(run_vals['out'], 'downloads')
+        self.assertEqual(run_vals['quality'], 'alac')
+        self.assertEqual(run_vals['quality_priority'], ('alac', 'aac'))
+        self.assertEqual(run_vals['dir_template'], '{album_artist}/{album}')
+        self.assertEqual(run_vals['playlist_dir_template'], 'playlists/{playlist}')
+        self.assertEqual(run_vals['disc_dir_template'], '')
+        self.assertEqual(run_vals['lyrics_format'], 'lrc')
+        self.assertIs(run_vals['save_sidecars'], True)
+
+    def test_config_supports_quality_priority_array_and_new_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'hiro.toml'
+            cfg.write_text(
+                '[run]\n'
+                'quality_priority = ["alac", "aac"]\n'
+                'playlist_dir_template = "pl/{playlist}"\n'
+                'disc_dir_template = "CD{disc:02d}"\n'
+                'no_sidecars = true\n'
+                'lease = true\n',
+                encoding='utf-8',
+            )
+            loaded = load_config(cfg)
+            vals = loaded.values_for(('run',))
+            self.assertEqual(vals['quality_priority'], ('alac', 'aac'))
+            self.assertEqual(vals['playlist_dir_template'], 'pl/{playlist}')
+            self.assertEqual(vals['disc_dir_template'], 'CD{disc:02d}')
+            self.assertIs(vals['save_sidecars'], False)
+            self.assertIs(vals['lease'], True)
+
+            bad_arr = Path(tmp) / 'bad.toml'
+            bad_arr.write_text('quality_priority = [123]\n', encoding='utf-8')
+            with self.assertRaises(ConfigError):
+                load_config(bad_arr)
+
+            conflict = Path(tmp) / 'conflict.toml'
+            conflict.write_text('save_sidecars = true\nno_sidecars = true\n', encoding='utf-8')
+            with self.assertRaises(ConfigError):
+                load_config(conflict)
+
+    def test_extended_placeholders_in_dir_and_filename_templates(self) -> None:
+        track = CatalogTrack(
+            adam_id='6788200543',
+            title='Dear Cupid',
+            artist='Penthouse',
+            album='Neon Garden',
+            album_artist='Penthouse',
+            track_number=1,
+            track_total=10,
+            disc_number=1,
+            disc_total=2,
+            release_date='2026-07-01',
+            album_release_date='2026-07-29',
+            record_label='Victor Entertainment',
+            copyright='℗ 2026 Victor Entertainment',
+            upc='4988002999999',
+            isrc='JPVI02601814',
+            album_id='9001',
+            artist_id='555',
+        )
+        self.assertEqual(
+            format_dir_name(track, template='{album_artist}/{year} - {album} [{label}] ({album_id})'),
+            'Penthouse/2026 - Neon Garden [Victor Entertainment] (9001)',
+        )
+        self.assertEqual(
+            format_track_filename(
+                track,
+                template='{disc}-{track:02d} of {track_total:02d} {title} [{isrc}] ({release_date})',
+            ),
+            '1-01 of 10 Dear Cupid [JPVI02601814] (2026-07-29).m4a',
+        )
+        # Dict without explicit 'year' falls back to release_date[:4] in format_dir_name.
+        self.assertEqual(
+            format_dir_name({'album_artist': 'A', 'album': 'B', 'release_date': '2025-11-01'}, template='{year}/{album}'),
+            '2025/B',
+        )
+
+    def test_playlist_dir_template_isolated_from_album_dir_template(self) -> None:
+        track = CatalogTrack(
+            adam_id='1', title='Song', album='Album A', album_artist='Band X',
+            album_release_date='2026-05-01',
+        )
+        # Album dir_template without {playlist} does not clobber default playlist folder layout.
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), track, 'playlist', is_default=True,
+                dir_template='{album_artist}/{year} - {album}', playlist_name='Daily Mix',
+            ),
+            Path('downloads') / 'playlists' / 'Daily Mix',
+        )
+        # Explicit playlist_dir_template overrides playlists cleanly.
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), track, 'playlist', is_default=True,
+                dir_template='{album_artist}/{year} - {album}',
+                playlist_dir_template='my-lists/{playlist}',
+                playlist_name='Daily Mix',
+            ),
+            Path('downloads') / 'my-lists' / 'Daily Mix',
+        )
+
+    def test_disc_dir_template_only_inserted_for_multidisc(self) -> None:
+        from hiro.urls import validate_disc_dir_template
+
+        single_disc = CatalogTrack(
+            adam_id='1', title='One', album='Alb', album_artist='Band',
+            disc_number=1, disc_total=1,
+        )
+        multi_disc = CatalogTrack(
+            adam_id='2', title='Two', album='Alb', album_artist='Band',
+            disc_number=2, disc_total=2,
+        )
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), single_disc, 'album', is_default=True,
+                disc_dir_template='CD{disc}',
+            ),
+            Path('downloads') / 'Band' / 'Alb',
+        )
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), multi_disc, 'album', is_default=True,
+                disc_dir_template='CD{disc}',
+            ),
+            Path('downloads') / 'Band' / 'Alb' / 'CD2',
+        )
+        self.assertEqual(
+            _track_output_dir(
+                Path('custom'), multi_disc, 'album', is_default=False,
+                disc_dir_template='Disc {disc:02d}',
+            ),
+            Path('custom') / 'Disc 02',
+        )
+        for bad in ('CD/1', '../CD{disc}', 'Disc', '{album}'):
+            with self.assertRaises(ConfigError):
+                validate_disc_dir_template(bad)
+
+    def test_single_song_respects_dir_template_and_config_out_without_trailing_slash(self) -> None:
+        track = CatalogTrack(
+            adam_id='1001', title='Dear Cupid', artist='Penthouse',
+            album='Neon Garden', album_artist='Penthouse',
+            track_number=1, disc_number=2, disc_total=2,
+            album_release_date='2026-07-29',
+        )
+        # Explicit dir_template applies to single songs when outputting to a directory.
+        self.assertEqual(
+            _resolve_single_output(
+                None, '1001', 'song', track=track,
+                name_template=DEFAULT_NAME_TEMPLATE,
+                dir_template='{album_artist}/{year} - {album}',
+                disc_dir_template='CD{disc}',
+            ),
+            Path('downloads') / 'Penthouse' / '2026 - Neon Garden' / 'CD2' / '2-01 Dear Cupid.m4a',
+        )
+        # Config-sourced `out = "downloads"` without trailing slash is treated as a directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            target_root = Path(tmp) / 'music_out'
+            resolved = _resolve_single_output(
+                str(target_root), '1001', 'song', track=track,
+                name_template=DEFAULT_NAME_TEMPLATE,
+                dir_template='{album_artist}/{album}',
+                default_dir_layout=True,
+            )
+            self.assertEqual(
+                resolved,
+                target_root / 'Penthouse' / 'Neon Garden' / '2-01 Dear Cupid.m4a',
+            )
+        # Explicit CLI file path `-o custom.m4a` still writes straight to that file.
+        self.assertEqual(
+            _resolve_single_output(
+                'custom.m4a', '1001', 'song', track=track,
+                name_template=DEFAULT_NAME_TEMPLATE,
+                dir_template='{album_artist}/{album}',
+                default_dir_layout=False,
+            ),
+            Path('custom.m4a'),
+        )
+
+    def test_cli_accepts_playlist_and_disc_dir_template_flags(self) -> None:
+        args = cli.build_parser().parse_args([
+            'run',
+            '--dir-template', '{album_artist}/{year} - {album}',
+            '--playlist-dir-template', 'lists/{playlist}',
+            '--disc-dir-template', 'CD{disc}',
+            'https://music.apple.com/jp/album/demo/1',
+        ])
+        self.assertEqual(args.dir_template, '{album_artist}/{year} - {album}')
+        self.assertEqual(args.playlist_dir_template, 'lists/{playlist}')
+        self.assertEqual(args.disc_dir_template, 'CD{disc}')
+
+
 if __name__ == '__main__':
     unittest.main()

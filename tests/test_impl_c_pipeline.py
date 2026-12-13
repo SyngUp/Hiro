@@ -184,14 +184,34 @@ class RuntimeIntegrationTests(unittest.TestCase):
     def test_enrich_track_metadata_fills_extended_fields(self) -> None:
         from hiro.live import CatalogTrack
 
-        meta = TrackMetadata(title='Song', artist='Artist', album='Album')
-        track = CatalogTrack(adam_id='1440833098', title='Song', isrc='USRC17607839')
+        meta = TrackMetadata(title='Song', artist='Artist', album='Album', release_date='2026-07-29')
+        track = CatalogTrack(
+            adam_id='1440833098',
+            title='Song',
+            isrc='USRC17607839',
+            copyright='℗ 2026 Demo Label',
+            record_label='Demo Label',
+            upc='0123456789012',
+            content_rating='explicit',
+            album_id='9001',
+            artist_id='555',
+            release_date='2026-07-01',
+        )
         enriched = _enrich_track_metadata(meta, track, '1440833098')
         assert enriched is not None
         self.assertEqual(enriched.isrc, 'USRC17607839')
+        self.assertEqual(enriched.copyright, '℗ 2026 Demo Label')
+        self.assertEqual(enriched.publisher, 'Demo Label')
+        self.assertEqual(enriched.upc, '0123456789012')
+        self.assertEqual(enriched.rating, 1)
+        self.assertEqual(enriched.playlist_id, 9001)
+        self.assertEqual(enriched.artist_id, 555)
+        self.assertEqual(enriched.performer, 'Artist')
+        self.assertEqual(enriched.release_time, '2026-07-01')
         self.assertEqual(enriched.sort_title, 'Song')
         self.assertEqual(enriched.sort_artist, 'Artist')
-        self.assertEqual(enriched.track_title, 'Song')
+        # AMDL parity: do not auto-populate non-standard ©trk atom.
+        self.assertEqual(enriched.track_title, '')
         self.assertEqual(enriched.catalog_id, 1440833098)
 
     def test_write_lyrics_sidecar_writes_lrc(self) -> None:
