@@ -12,7 +12,9 @@ import unittest
 
 from hiro.alac_repair import (
     ALACConfig,
+    _BitReader,
     _decode_packet_bits,
+    _decode_rice_block,
     decode_alac_packet,
     escape_frame_ok,
     is_chunk_size_signature,
@@ -372,6 +374,130 @@ class TestAlacContainerAndRepair(unittest.TestCase):
             for loc in pkts:
                 _l, _r, end_bit = _decode_packet_bits(raw[loc.offset:loc.offset + loc.size], cfg)
                 self.assertLessEqual(loc.size * 8 - end_bit, 10)
+
+class _BitWriter:
+    def __init__(self) -> None:
+        self.bits: list[int] = []
+
+    def write(self, value: int, nbits: int) -> None:
+        for shift in range(nbits - 1, -1, -1):
+            self.bits.append((value >> shift) & 1)
+
+    def to_bytes(self) -> bytes:
+        pad = (8 - (len(self.bits) % 8)) % 8
+        padded = self.bits + [0] * pad
+        out = bytearray()
+        for idx in range(0, len(padded), 8):
+            byte = 0
+            for bit in padded[idx:idx + 8]:
+                byte = (byte << 1) | bit
+            out.append(byte)
+        return bytes(out)
+
+
+def _encode_rice_scalar(bw: _BitWriter, coded: int, k: int, bps: int) -> None:
+    if k == 0:
+        if coded == 0:
+            bw.write(0, 1)
+            return
+        bw.write(0b111111111, 9)
+        bw.write(coded, bps)
+        return
+    if k == 1:
+        if coded <= 8:
+            for _ in range(coded):
+                bw.write(1, 1)
+            bw.write(0, 1)
+            return
+        bw.write(0b111111111, 9)
+        bw.write(coded, bps)
+        return
+    m = (1 << k) - 1
+    q, b = divmod(coded, m)
+    if q > 8:
+        bw.write(0b111111111, 9)
+        bw.write(coded, bps)
+        return
+    for _ in range(q):
+        bw.write(1, 1)
+    bw.write(0, 1)
+    if b == 0:
+        bw.write(0, k - 1)
+    else:
+        t = b + 1
+        bw.write(t >> 1, k - 1)
+        bw.write(t & 1, 1)
+
+
+class TestAlacRiceClampRegression(unittest.TestCase):
+    """Regression for FFmpeg #25727/#25791: Rice history clamp tests coded, not val=coded+sign_mod."""
+
+    @staticmethod
+    def _build_post_zrun_trigger_bits(bps: int, trigger_coded: int, next_coded: int, next_k: int) -> _BitWriter:
+        bw = _BitWriter()
+        # Sample 0: history_init=10, rice_mod=40 -> k=1; coded=0 keeps history=10 (<128).
+        _encode_rice_scalar(bw, 0, 1, bps)
+        # Zero-run (Sample 1): clz(10)=28 -> k_z=4; zrun=1 (<0xFFFF) sets sign_mod=1, history=0.
+        _encode_rice_scalar(bw, 1, 4, 16)
+        # Sample 2: history=0 -> k=1; coded=trigger_coded (0xFFFF => val=0x10000).
+        _encode_rice_scalar(bw, trigger_coded, 1, bps)
+        # Sample 3: decoded with next_k (k=12 if unclamped history=0x280000, k=7 if clamped to 0xFFFF).
+        _encode_rice_scalar(bw, next_coded, next_k, bps)
+        return bw
+
+    def test_zero_run_followed_by_coded_0xffff_does_not_clamp_history(self) -> None:
+        # After sign_mod=1 + coded=0xFFFF (val=0x10000), history becomes 0x10000*40 = 2621440 -> k=12.
+        # With the buggy `if val > 0xFFFF:` clamp, history was clamped to 0xFFFF -> k=7 (decoding 77 instead of 2500).
+        bw16 = self._build_post_zrun_trigger_bits(bps=16, trigger_coded=0xFFFF, next_coded=5000, next_k=12)
+        got16 = _decode_rice_block(_BitReader(bw16.to_bytes()), num_samples=4, bps=16, rice_mod=40, kb=14, history_init=10)
+        self.assertEqual(got16, [0, 0, -32768, 2500])
+
+        # 24-bit bps verifies exact positive sample 0x8000 (32768) and k=12 recovery.
+        bw24 = self._build_post_zrun_trigger_bits(bps=24, trigger_coded=0xFFFF, next_coded=5000, next_k=12)
+        got24 = _decode_rice_block(_BitReader(bw24.to_bytes()), num_samples=4, bps=24, rice_mod=40, kb=14, history_init=10)
+        self.assertEqual(got24, [0, 0, 32768, 2500])
+
+        # Contrast boundary: coded=0x10000 (> 0xFFFF) MUST clamp history=0xFFFF -> k=7.
+        bw_clamp = self._build_post_zrun_trigger_bits(bps=24, trigger_coded=0x10000, next_coded=200, next_k=7)
+        got_clamp = _decode_rice_block(_BitReader(bw_clamp.to_bytes()), num_samples=4, bps=24, rice_mod=40, kb=14, history_init=10)
+        self.assertEqual(got_clamp, [0, 0, -32769, 100])
+
+    def test_compressed_mono_packet_decodes_post_zrun_coded_0xffff_exact(self) -> None:
+        bw = _BitWriter()
+        # SCE tag=0 (3b), inst=0 (4b), unused=0 (12b), has_size=1 (1b), extra_bytes=0 (2b), is_uncompressed=0 (1b)
+        bw.write(0, 3)
+        bw.write(0, 4)
+        bw.write(0, 12)
+        bw.write(1, 1)
+        bw.write(0, 2)
+        bw.write(0, 1)
+        bw.write(4, 32)  # num_samples = 4
+        bw.write(0, 8)   # mix_bits
+        bw.write(0, 8)   # mix_res
+        bw.write(0, 4)   # pt
+        bw.write(0, 4)   # qs
+        bw.write(4, 3)   # rm=4 -> rice_mod = (4 * pb) // 4 = 40
+        bw.write(0, 5)   # od=0 (no LPC coefs)
+        # Rice payload
+        _encode_rice_scalar(bw, 0, 1, 16)
+        _encode_rice_scalar(bw, 1, 4, 16)
+        _encode_rice_scalar(bw, 0xFFFF, 1, 16)
+        _encode_rice_scalar(bw, 5000, 12, 16)
+        expected_end_bit = len(bw.bits)
+        bw.write(0b111, 3)  # END tag
+        pkt = bw.to_bytes()
+
+        cfg = ALACConfig(
+            frame_length=4096, compatible_version=0, bit_depth=16, pb=40, mb=10,
+            kb=14, channels=1, max_run=0, max_frame_bytes=1024,
+            avg_bit_rate=705600, sample_rate=44100,
+        )
+        left, right, end_bit = _decode_packet_bits(pkt, cfg)
+        self.assertEqual(right, [])
+        self.assertEqual(left, [0, 0, -32768, 2500])
+        self.assertEqual(end_bit, expected_end_bit)
+        self.assertEqual(decode_alac_packet(pkt, cfg)[0], [0, 0, -32768, 2500])
+
 
 if __name__ == "__main__":
     unittest.main()

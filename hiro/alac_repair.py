@@ -542,11 +542,12 @@ def _decode_rice_block(br: _BitReader, num_samples: int, bps: int, rice_mod: int
         k = ((history >> 9) + 3).bit_length() - 1
         if k > kb:
             k = kb
-        val = _decode_scalar(br, k, bps) + sign_mod
+        coded = _decode_scalar(br, k, bps)
+        val = coded + sign_mod
         sign_mod = 0
         s = -((val + 1) >> 1) if (val & 1) else (val >> 1)
         out[i] = _sign_extend(s, bps)
-        if val > 0xFFFF:
+        if coded > 0xFFFF:
             history = 0xFFFF
         else:
             history += val * rice_mod - ((history * rice_mod) >> 9)
