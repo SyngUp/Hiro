@@ -48,7 +48,7 @@ _AUDIO_GROUP_EXAMPLES = (
 _AUDIO_KEYWORD_TOKENS = frozenset({
     'alac', 'aac', 'he', 'he2', 'heaac', 'atmos', 'ac3', 'ec3', 'eac3',
     'mp3', 'opus', 'flac', 'lpcm', 'pcm', 'dolby',
-    'mono', 'stereo', 'binaural', '2ch', '6ch', '8ch', '5.1', '7.1',
+    'mono', 'stereo', 'binaural', 'downmix', '2ch', '6ch', '8ch', '5.1', '7.1',
 })
 _AUDIO_DEPTH_TOKENS = frozenset({16.0, 20.0, 24.0, 32.0})
 _AUDIO_KHZ_RATES = frozenset({32.0, 44.0, 44.1, 48.0, 88.0, 96.0, 176.0, 192.0})
@@ -184,6 +184,15 @@ class MediaRendition:
         return self.media_type.upper() == 'SUBTITLES'
 
     @property
+    def is_spatial_downmix(self) -> bool:
+        """Return ``True`` if this rendition is an Atmos binaural or downmix render."""
+        tokens = set(self.group_id.lower().split('-'))
+        if 'downmix' in tokens or 'binaural' in tokens:
+            return True
+        chan_parts = {part.strip().upper() for part in self.channels.split('/')}
+        return bool(chan_parts & {'DOWNMIX', 'BINAURAL'})
+
+    @property
     def bitrate_hint(self) -> int:
         """Extract a numeric bitrate hint from ``group_id`` (e.g. ``256``), or ``0``."""
         for part in reversed(self.group_id.split('-')):
@@ -286,6 +295,16 @@ class Variant:
         """Return ``True`` if the variant uses an AAC (``mp4a``) codec."""
         return 'mp4a' in self.codecs
 
+    @property
+    def is_downmix(self) -> bool:
+        """Return ``True`` if the variant targets an Atmos downmix audio group."""
+        return 'downmix' in self.audio.lower().split('-')
+
+    @property
+    def is_binaural(self) -> bool:
+        """Return ``True`` if the variant targets a binaural audio group."""
+        return 'binaural' in self.audio.lower().split('-')
+
     def describe(self) -> str:
         """Return a human-readable summary string for this stream variant."""
         bits = [self.audio or self.codecs, str(self.bandwidth)]
@@ -355,7 +374,18 @@ class MasterPlaylist:
         candidates = [v for v in self.variants if v.is_aac]
         if not candidates:
             return None
-        return max(candidates, key=lambda v: v.bandwidth)
+        standard = [v for v in candidates if not self._is_spatial_aac_variant(v)]
+        pool = standard or candidates
+        return max(pool, key=lambda v: v.bandwidth)
+
+    def _is_spatial_aac_variant(self, variant: Variant) -> bool:
+        if variant.is_downmix or variant.is_binaural:
+            return True
+        if variant.audio:
+            for rendition in self.media:
+                if rendition.is_audio and rendition.group_id == variant.audio and rendition.is_spatial_downmix:
+                    return True
+        return False
 
     def select_audio_group(self, group_id: str) -> Variant:
         """Return the Variant whose AUDIO attribute exactly matches group_id.
@@ -441,7 +471,7 @@ class MasterPlaylist:
             return None
         return max(
             all_audio,
-            key=lambda r: (r.bitrate_hint, 1 if r.default else 0, 1 if r.autoselect else 0),
+            key=lambda r: (0 if r.is_spatial_downmix else 1, r.bitrate_hint, 1 if r.default else 0, 1 if r.autoselect else 0),
         )
 
 

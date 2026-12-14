@@ -35,6 +35,8 @@ class ValidateAudioGroupNameTests(unittest.TestCase):
             "audio-atmos-256",
             "audio-atmos-16",
             "audio-stereo-256",
+            "audio-stereo-256-binaural",
+            "audio-stereo-256-downmix",
             "audio-stereo-128",
             "audio-stereo-64",
             "audio-aac-stereo-44100-16",

@@ -313,7 +313,7 @@ def _variant_channels(audio: str) -> int | None:
     tokens = [token for token in (audio or '').lower().split('-') if token]
     if 'mono' in tokens:
         return 1
-    if 'stereo' in tokens or 'binaural' in tokens:
+    if 'stereo' in tokens or 'binaural' in tokens or 'downmix' in tokens:
         return 2
     if '5.1' in tokens:
         return 6

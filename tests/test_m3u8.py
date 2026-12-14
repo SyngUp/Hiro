@@ -55,6 +55,43 @@ class MasterTests(unittest.TestCase):
     def test_aac(self) -> None:
         self.assertEqual(self.master.by_quality('aac').uri, 'aac.m3u8')
 
+    def test_aac_prefers_standard_stereo_over_downmix_and_binaural(self) -> None:
+        playlist = parse_master('\n'.join([
+            '#EXTM3U',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-downmix",AUTOSELECT=YES,CHANNELS="2/-/DOWNMIX",NAME="songEnhanced"',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256-binaural",AUTOSELECT=YES,CHANNELS="2/-/BINAURAL",NAME="songEnhanced"',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio-stereo-256",AUTOSELECT=YES,CHANNELS="2",NAME="songEnhanced"',
+            '#EXT-X-STREAM-INF:BANDWIDTH=273782,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-downmix"',
+            'aac_dm.m3u8',
+            '#EXT-X-STREAM-INF:BANDWIDTH=272708,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-binaural"',
+            'aac_bm.m3u8',
+            '#EXT-X-STREAM-INF:BANDWIDTH=270450,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"',
+            'aac_stereo.m3u8',
+        ]))
+        self.assertEqual(playlist.by_quality('aac').uri, 'aac_stereo.m3u8')
+        self.assertEqual(playlist.by_quality('audio-stereo-256-downmix').uri, 'aac_dm.m3u8')
+        self.assertEqual(playlist.by_quality('audio-stereo-256-binaural').uri, 'aac_bm.m3u8')
+
+        # Also catches CHANNELS="2/-/DOWNMIX" / "2/-/BINAURAL" when GROUP-ID omits the suffix.
+        by_channels = parse_master('\n'.join([
+            '#EXTM3U',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-sp",CHANNELS="2/-/DOWNMIX",NAME="Spatial"',
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-st",CHANNELS="2",NAME="Stereo"',
+            '#EXT-X-STREAM-INF:BANDWIDTH=280000,CODECS="mp4a.40.2",AUDIO="aud-sp"',
+            'spatial.m3u8',
+            '#EXT-X-STREAM-INF:BANDWIDTH=260000,CODECS="mp4a.40.2",AUDIO="aud-st"',
+            'stereo.m3u8',
+        ]))
+        self.assertEqual(by_channels.by_quality('aac').uri, 'stereo.m3u8')
+
+        # Falls back to spatial AAC when no standard stereo variant exists.
+        spatial_only = parse_master('\n'.join([
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=273000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256-downmix"',
+            'aac_dm.m3u8',
+        ]))
+        self.assertEqual(spatial_only.by_quality('aac').uri, 'aac_dm.m3u8')
+
     def test_auto_prefers_hi_res(self) -> None:
         self.assertEqual(self.master.by_quality('auto').uri, 'alac_hires.m3u8')
 
