@@ -1,4 +1,5 @@
 import unittest
+from itertools import product
 from unittest import mock
 import base64
 import json
@@ -11,9 +12,11 @@ from hiro.auth.profile import DeviceProfile
 from hiro.auth.store import STORE_BAG_URL, CookieJar, StoreSession
 from tests._fixtures_ckc import build_ckc_for_test, with_fixed_spc
 from hiro import spc as spc_mod
-from hiro.live import _join
+from hiro import cli
+from hiro.config import load_config
+from hiro.live import CatalogTrack, _join
 from hiro.media import strip_protection
-from tests._fixtures_mp4 import build_init, build_segment
+from tests._fixtures_mp4 import build_init, build_segment, read_mp4_metadata
 from hiro.runtime import Runtime
 from hiro.identity import build_identity
 
@@ -175,6 +178,93 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(summary['source'], 'subplayback')
         self.assertIn('key_uri', summary)
         self.assertFalse(any('/webPlayback' in req[0] for req in runtime.world.requests))
+
+    @with_fixed_spc(SPCK, SEED)
+    def test_independent_lyrics_and_artwork_outputs(self):
+        runtime = self._runtime()
+        parser = cli.build_parser()
+        track = CatalogTrack(adam_id='1234', title='Demo', artwork_url='https://example.org/cover.jpg')
+        ttml = '<tt><body><div><p begin="00:01.00">Hello</p></div></body></tt>'
+        image = b'\xff\xd8\xff\xe0' + bytes(32)
+        switches = ('embed-lyrics', 'lyrics-sidecar', 'embed-artwork', 'artwork-sidecar')
+        cases = [
+            ([f'--no-{key}' for key, on in zip(switches, enabled) if not on], enabled)
+            for enabled in product((True, False), repeat=4)
+        ]
+        cases.extend([
+            (['--no-sidecars'], (True, False, True, False)),
+            (['--no-lyrics', '--lyrics-sidecar'], (False, False, True, True)),
+            (['--no-artwork', '--artwork-sidecar'], (True, True, False, False)),
+            (['--no-metadata', '--no-embed-artwork', '--no-embed-lyrics'], (False, True, False, True)),
+        ])
+        for index, (flags, enabled) in enumerate(cases):
+            embed_lyrics, lyric_file, embed_artwork, cover_file = enabled
+            path = self.state / str(index) / 'song.m4a'
+            args = parser.parse_args(['run', 'https://music.apple.com/us/song/x/1234', '--state', str(self.state), '-o', str(path), *flags])
+            with (
+                self.subTest(flags=flags),
+                mock.patch.object(Runtime, 'create', return_value=runtime),
+                mock.patch.object(cli, 'emit_action_output') as emit,
+                mock.patch.object(runtime, '_resolve_song_meta', return_value=track),
+                mock.patch.object(runtime, '_ensure_amp_lyrics_tokens', return_value=('dev', 'user', '')),
+                mock.patch('hiro.runtime.fetch_amp_lyrics', return_value={'ttml': ttml}) as lyrics,
+                mock.patch('hiro.runtime.fetch_artwork_cached', return_value=(image, 'image/jpeg')) as artwork,
+            ):
+                self.assertEqual(cli._run(args), 0)
+                summary = emit.call_args.args[1]
+                tags = read_mp4_metadata(path)
+                self.assertEqual(lyrics.called, embed_lyrics or lyric_file)
+                self.assertEqual(artwork.called, embed_artwork or cover_file)
+                self.assertEqual(bool(tags.get('lyrics')), embed_lyrics)
+                self.assertEqual(bool(tags.get('artwork_bytes')), embed_artwork)
+                self.assertEqual(summary['artwork_embedded'], embed_artwork)
+                self.assertEqual(bool(summary['artwork_sidecar']), cover_file)
+                self.assertEqual(bool(summary['lyrics_sidecar']), lyric_file)
+                status = 'embedded' if embed_lyrics else 'sidecar' if lyric_file else 'disabled'
+                self.assertEqual(summary['lyrics_status'], status)
+                self.assertEqual(path.with_suffix('.lrc').exists(), lyric_file)
+                self.assertEqual(path.with_name('cover.jpg').exists(), cover_file)
+                if lyric_file:
+                    self.assertIn('Hello', path.with_suffix('.lrc').read_text(encoding='utf-8'))
+                if cover_file:
+                    self.assertEqual(path.with_name('cover.jpg').read_bytes(), image)
+
+    @with_fixed_spc(SPCK, SEED)
+    def test_batch_embeds_lyrics_and_writes_only_cover(self):
+        runtime = self._runtime()
+        track = CatalogTrack(adam_id='1234', title='Demo', artwork_url='https://example.org/cover.jpg')
+        ttml = '<tt><body><div><p begin="00:01.00">Hello</p></div></body></tt>'
+        folder = self.state / 'batch'
+        with (
+            mock.patch.object(runtime, '_resolve_song_meta', return_value=track),
+            mock.patch.object(runtime, '_ensure_amp_lyrics_tokens', return_value=('dev', 'user', '')),
+            mock.patch('hiro.runtime.fetch_amp_lyrics', return_value={'ttml': ttml}),
+            mock.patch('hiro.runtime.fetch_artwork_cached', return_value=(b'cover', 'image/jpeg')),
+        ):
+            result = runtime.run_batch(['https://music.apple.com/us/song/x/1234'], out=str(folder),
+                                       lyrics_sidecar=False, song_concurrency=1)
+        self.assertEqual(result['failed'], [])
+        song = Path(result['succeeded'][0]['output'])
+        self.assertIn('Hello', read_mp4_metadata(song)['lyrics'])
+        self.assertTrue(read_mp4_metadata(song)['artwork_bytes'])
+        self.assertFalse(song.with_suffix('.lrc').exists())
+        self.assertEqual(song.with_name('cover.jpg').read_bytes(), b'cover')
+
+    def test_output_config_and_batch_overrides(self):
+        cfg = self.state / 'hiro.toml'
+        cfg.write_text('[run]\nembed_lyrics = false\nlyrics_sidecar = false\n'
+                       'embed_artwork = false\nartwork_sidecar = false\n', encoding='utf-8')
+        parser = cli.build_parser(config=load_config(cfg))
+        urls = ['https://music.apple.com/us/song/x/1234', 'https://music.apple.com/us/song/y/2345']
+        args = parser.parse_args(['run', *urls, '--embed-lyrics', '--artwork-sidecar'])
+        with mock.patch.object(Runtime, 'create') as create, mock.patch.object(cli, 'emit_action_output'):
+            create.return_value.run_batch.return_value = {}
+            self.assertEqual(cli._run(args), 0)
+            options = create.return_value.run_batch.call_args.kwargs
+            self.assertTrue(options.get('embed_lyrics', True))
+            self.assertFalse(options['lyrics_sidecar'])
+            self.assertFalse(options['embed_artwork'])
+            self.assertTrue(options['artwork_sidecar'])
 
     @with_fixed_spc(SPCK, SEED)
     def test_run_enhanced_hls_source_preserved(self) -> None:

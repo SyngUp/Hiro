@@ -131,14 +131,15 @@ class CollectionCoverWriteTests(unittest.TestCase):
             fetch.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
-    def test_save_sidecars_false_writes_nothing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ctx = {"save_sidecars": False, "fsync": False, "traced_http": object()}
-            col = _collection(artwork_url="https://cdn/art.jpg")
-            with patch("hiro.runtime.fetch_artwork_cached") as fetch:
-                out = _write_collection_cover(Path(tmp), col, ctx)
-            self.assertIsNone(out)
-            fetch.assert_not_called()
+    def test_disabled_cover_does_not_fetch_playlist_artwork(self) -> None:
+        col = _collection(artwork_url="https://cdn/art.jpg")
+        for options in ({"save_sidecars": False}, {"save_sidecars": True, "artwork_sidecar": False}):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as tmp:
+                ctx = {**options, "fsync": False, "traced_http": object()}
+                with patch("hiro.runtime.fetch_artwork_cached") as fetch:
+                    out = _write_collection_cover(Path(tmp), col, ctx)
+                self.assertIsNone(out)
+                fetch.assert_not_called()
 
 
 class PlaylistRunWiringTests(unittest.TestCase):

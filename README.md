@@ -168,10 +168,30 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 |---|---|
 | `--artwork-size <px>` | Square cover artwork edge length in pixels (default: `5000`) |
 | `--artwork-format <fmt>` | Cover artwork image format: `jpg` (default, alias `jpeg`) or `png` (affects embedded `covr` and `cover.<ext>` sidecar) |
-| `--no-artwork` | Skip downloading and embedding cover artwork |
-| `--no-metadata` | Skip writing MP4 metadata tags |
-| `--no-lyrics` | Skip fetching and embedding synchronized lyrics (`hiro run` enables `--lyrics` by default) |
+| `--no-artwork` | Skip artwork retrieval, embedding and cover files |
+| `--no-lyrics` | Skip lyrics retrieval, embedding and lyrics files |
+| `--no-sidecars` | Disable both lyrics and cover files while keeping the embedding settings |
+| `--no-metadata` | Skip standard MP4 metadata tags |
 | `--no-faststart` | Disable M4A faststart remuxing |
+
+#### Choosing lyrics and artwork outputs
+
+For song downloads, `hiro run` enables all four outputs by default. Turn off any one independently. The master switches above take precedence.
+
+| Output | Enable | Disable |
+|---|---|---|
+| Embedded lyrics | `--embed-lyrics` | `--no-embed-lyrics` |
+| Separate lyrics file | `--lyrics-sidecar` | `--no-lyrics-sidecar` |
+| Embedded cover | `--embed-artwork` | `--no-embed-artwork` |
+| Separate cover file (including playlist covers) | `--artwork-sidecar` | `--no-artwork-sidecar` |
+
+```bash
+# Embed lyrics without a separate lyrics file. Keep both the embedded cover and cover.jpg.
+hiro run "<URL>" --no-lyrics-sidecar
+
+# Save lyrics only as .lrc and keep artwork only in the audio file.
+hiro run "<URL>" --no-embed-lyrics --no-artwork-sidecar
+```
 
 ### Preview and Variant Listing
 
@@ -225,6 +245,10 @@ name_template = "{disc}-{track:02d} {title}"
 playlist_name_template = "{playlist_index:02d}. {artist} - {title}"
 lyrics_format = "lrc"                     # plain | lrc | karaoke | ttml
 save_sidecars = true
+embed_lyrics = true
+lyrics_sidecar = true
+embed_artwork = true
+artwork_sidecar = true
 concurrency = 4
 song_concurrency = 4
 

@@ -1142,8 +1142,11 @@ class Runtime:
         artwork_format: str = DEFAULT_ARTWORK_FORMAT,
         fetch_lyrics: bool = True,
         lyrics_format: str | None = None,
+        save_cover: bool = False,
     ) -> tuple[TrackMetadata | None, dict]:
-        if not embed_metadata and not embed_artwork and not fetch_lyrics:
+        embed_lyrics = ctx.get('embed_lyrics', True)
+        fetch_lyrics = fetch_lyrics and (embed_lyrics or ctx.get('lyrics_sidecar', False))
+        if not embed_metadata and not embed_artwork and not save_cover and not fetch_lyrics:
             return None, {
                 'metadata_applied': False,
                 'artwork_embedded': False,
@@ -1151,7 +1154,7 @@ class Runtime:
             }
         artwork_bytes: bytes | None = None
         artwork_mime = ''
-        if embed_artwork and track is not None and track.artwork_url:
+        if (embed_artwork or save_cover) and track is not None and track.artwork_url:
             try:
                 cached = fetch_artwork_cached(
                     COVER_CACHE,
@@ -1211,32 +1214,34 @@ class Runtime:
                     raw_ttml = str(lyric_doc.get('ttml') or '') if lyric_doc else ''
                     if raw_ttml:
                         lyrics_ttml = raw_ttml
-                        try:
-                            lyrics_text = render_lyrics(raw_ttml, lyrics_format, translation=True, transliteration=True)
-                        except ValueError:
-                            lyrics_text = str(lyric_doc.get('plain') or '') if lyric_doc else ''
+                        if embed_lyrics:
+                            try:
+                                lyrics_text = render_lyrics(raw_ttml, lyrics_format, translation=True, transliteration=True)
+                            except ValueError:
+                                lyrics_text = str(lyric_doc.get('plain') or '') if lyric_doc else ''
                         lyrics_status = 'embedded' if lyrics_text else 'unavailable'
                     else:
                         lyrics_status = 'unavailable'
 
+        embedded_artwork = artwork_bytes if embed_artwork else None
         media_meta: TrackMetadata | None = None
         if embed_metadata and track is not None:
             media_meta = track.to_track_metadata(
-                artwork=artwork_bytes,
-                artwork_mime=artwork_mime,
+                artwork=embedded_artwork,
+                artwork_mime=artwork_mime if embedded_artwork else '',
                 lyrics=lyrics_text,
             )
-        elif artwork_bytes or lyrics_text:
+        elif embedded_artwork or lyrics_text:
             media_meta = TrackMetadata(
-                artwork=artwork_bytes,
-                artwork_mime=artwork_mime,
+                artwork=embedded_artwork,
+                artwork_mime=artwork_mime if embedded_artwork else '',
                 lyrics=lyrics_text,
             )
         if media_meta is not None and media_meta.is_empty():
             media_meta = None
         return media_meta, {
             'metadata_applied': bool(media_meta is not None and embed_metadata and track is not None),
-            'artwork_embedded': bool(artwork_bytes),
+            'artwork_embedded': bool(embedded_artwork),
             'artwork_bytes': artwork_bytes,
             'artwork_mime': artwork_mime,
             'artwork_url': (track.artwork_url if track is not None else ''),
@@ -1333,6 +1338,7 @@ class Runtime:
         fetch_lyrics: bool = True,
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
+        save_cover: bool = False,
     ) -> dict | None:
         """Try each Classic asset in fallback order; return None to let the caller use HLS."""
         from .classic import order_classic_assets
@@ -1357,6 +1363,7 @@ class Runtime:
                     track_meta=track_meta,
                     embed_metadata=embed_metadata,
                     embed_artwork=embed_artwork,
+                    save_cover=save_cover,
                     artwork_size=artwork_size,
                     artwork_format=artwork_format,
                     fetch_lyrics=fetch_lyrics,
@@ -1404,6 +1411,7 @@ class Runtime:
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
         asset: Any = None,
+        save_cover: bool = False,
     ) -> dict:
         from .classic import derive_asset_keys, describe_classic_asset, select_classic_asset
         traced_http = ctx['traced_http']
@@ -1446,7 +1454,7 @@ class Runtime:
                 kind=asset.kind or link.kind,
             )
         resolved_track = track_meta
-        if resolved_track is None and (embed_metadata or embed_artwork):
+        if resolved_track is None and (embed_metadata or embed_artwork or save_cover):
             resolved_track = self._resolve_song_meta(ctx, link, adam_id)
         merged_track = _merge_catalog_tracks(resolved_track, dispatch_meta)
         media_meta, meta_info = self._prepare_media_metadata(
@@ -1456,6 +1464,7 @@ class Runtime:
             adam_id=adam_id,
             embed_metadata=embed_metadata,
             embed_artwork=embed_artwork,
+            save_cover=save_cover,
             artwork_size=artwork_size,
             artwork_format=artwork_format,
             fetch_lyrics=fetch_lyrics and not asset.is_video,
@@ -1474,6 +1483,7 @@ class Runtime:
             stream_client=getattr(self, 'http', None),
             fsync=bool(ctx.get('fsync', True)),
         )
+        outputs = _write_track_sidecars(path, meta_info, ctx, save_cover, classic=True)
         out_bytes = path.stat().st_size
         _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
@@ -1494,8 +1504,7 @@ class Runtime:
             'output': str(path),
             'bytes': out_bytes,
             'metadata_applied': bool(meta_info['metadata_applied'] or classic_info['metadata_applied']),
-            'artwork_embedded': meta_info['artwork_embedded'],
-            'lyrics_status': meta_info['lyrics_status'],
+            **outputs,
             'faststart': bool(classic_info['faststart']),
             'concurrency': concurrency,
             'relogged_in': bool(ctx.get('relogged_in', False)),
@@ -1530,6 +1539,7 @@ class Runtime:
         video_quality: str = 'best',
         write_track_cover: bool = True,
     ) -> dict:
+        save_cover = write_track_cover and ctx.get('artwork_sidecar', False)
         normalized_source = ctx['normalized_source']
         store_profile = ctx['store_profile']
         traced_http = ctx['traced_http']
@@ -1580,6 +1590,7 @@ class Runtime:
                         track_meta=track_meta,
                         embed_metadata=embed_metadata,
                         embed_artwork=embed_artwork,
+                        save_cover=save_cover,
                         artwork_size=artwork_size,
                         artwork_format=artwork_format,
                         fetch_lyrics=fetch_lyrics,
@@ -1661,7 +1672,7 @@ class Runtime:
                 primary = keys_by_uri[unique_uris[-1]]
                 dispatch_meta = extract_dispatch_metadata(doc, adam_id)
                 resolved_track = track_meta
-                if resolved_track is None and (embed_metadata or embed_artwork):
+                if resolved_track is None and (embed_metadata or embed_artwork or save_cover):
                     resolved_track = self._resolve_song_meta(ctx, link, adam_id)
                 merged_track = _merge_catalog_tracks(resolved_track, dispatch_meta)
                 media_meta, meta_info = self._prepare_media_metadata(
@@ -1671,6 +1682,7 @@ class Runtime:
                     adam_id=adam_id,
                     embed_metadata=embed_metadata,
                     embed_artwork=embed_artwork,
+                    save_cover=save_cover,
                     artwork_size=artwork_size,
                     artwork_format=artwork_format,
                     fetch_lyrics=fetch_lyrics,
@@ -1682,9 +1694,7 @@ class Runtime:
                         metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                     )
                 alac_info = _finalize_alac_output(path, quality, ctx)
-                sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
-                if write_track_cover:
-                    _write_cover_sidecar(path, meta_info, ctx)
+                outputs = _write_track_sidecars(path, meta_info, ctx, save_cover)
                 out_bytes = path.stat().st_size
                 dispatch_vmeta = extract_dispatch_verification_meta(doc)
                 declared_dur = (merged_track.duration_ms if merged_track else None) or dispatch_vmeta.get('duration_ms')
@@ -1721,10 +1731,8 @@ class Runtime:
                     'output': str(path),
                     'bytes': out_bytes,
                     'metadata_applied': meta_info['metadata_applied'],
-                    'artwork_embedded': meta_info['artwork_embedded'],
-                    'lyrics_status': meta_info['lyrics_status'],
+                    **outputs,
                     'alac_repair': alac_info,
-                    'lyrics_sidecar': sidecar_path,
                     'faststart': bool(faststart),
                     'concurrency': concurrency,
                     'relogged_in': bool(ctx.get('relogged_in', False)),
@@ -1787,7 +1795,7 @@ class Runtime:
                 raise
             _log.info('ckc: acquired 1 content key(s)')
             resolved_track = track_meta
-            if resolved_track is None and (embed_metadata or embed_artwork):
+            if resolved_track is None and (embed_metadata or embed_artwork or save_cover):
                 resolved_track = self._resolve_song_meta(ctx, link, adam_id)
             media_meta, meta_info = self._prepare_media_metadata(
                 ctx,
@@ -1796,6 +1804,7 @@ class Runtime:
                 adam_id=adam_id,
                 embed_metadata=embed_metadata,
                 embed_artwork=embed_artwork,
+                save_cover=save_cover,
                 artwork_size=artwork_size,
                 artwork_format=artwork_format,
                 fetch_lyrics=fetch_lyrics,
@@ -1807,9 +1816,7 @@ class Runtime:
                     metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                 )
             alac_info = _finalize_alac_output(path, quality, ctx)
-            sidecar_path = _write_lyrics_sidecar(path, meta_info, ctx)
-            if write_track_cover:
-                _write_cover_sidecar(path, meta_info, ctx)
+            outputs = _write_track_sidecars(path, meta_info, ctx, save_cover)
             out_bytes = path.stat().st_size
             declared_dur = resolved_track.duration_ms if resolved_track else None
             declared_sr = resolved_track.sample_rate if resolved_track else None
@@ -1843,10 +1850,8 @@ class Runtime:
                 'output': str(path),
                 'bytes': out_bytes,
                 'metadata_applied': meta_info['metadata_applied'],
-                'artwork_embedded': meta_info['artwork_embedded'],
-                'lyrics_status': meta_info['lyrics_status'],
+                **outputs,
                 'alac_repair': alac_info,
-                'lyrics_sidecar': sidecar_path,
                 'faststart': bool(faststart),
                 'concurrency': concurrency,
                 'relogged_in': bool(ctx.get('relogged_in', False)),
@@ -1872,6 +1877,8 @@ class Runtime:
             artwork_format: str = DEFAULT_ARTWORK_FORMAT,
             fetch_lyrics: bool = True, media_user_token: str | None = None,
             lyrics_format: str = 'lrc', save_sidecars: bool = True,
+            embed_lyrics: bool = True, lyrics_sidecar: bool = True,
+            artwork_sidecar: bool | None = None,
             alac_repair: bool = True, ffmpeg_verify: bool = False,
             faststart: bool = True,
             concurrency: int = DEFAULT_CONCURRENCY,
@@ -1924,7 +1931,7 @@ class Runtime:
                 playlist_dir_template=playlist_dir_template,
                 disc_dir_template=disc_dir_template,
                 default_dir_layout=default_dir_layout,
-                fetch_lyrics=fetch_lyrics,
+                fetch_lyrics=fetch_lyrics and embed_lyrics,
                 source=source,
                 lease=lease,
                 muxer=muxer,
@@ -1957,7 +1964,11 @@ class Runtime:
             lease=lease,
         )
         ctx['lyrics_format'] = lyrics_format
-        ctx['save_sidecars'] = bool(save_sidecars)
+        _configure_media_outputs(
+            ctx, save_sidecars=save_sidecars, embed_lyrics=embed_lyrics,
+            lyrics_sidecar=lyrics_sidecar, embed_artwork=embed_artwork,
+            artwork_sidecar=artwork_sidecar,
+        )
         ctx['alac_repair'] = bool(alac_repair)
         ctx['ffmpeg_verify'] = bool(ffmpeg_verify)
         ctx['quality_priority'] = validate_quality_priority(quality_priority)
@@ -2072,6 +2083,7 @@ class Runtime:
                             'key_uri': result['key_uri'],
                             'metadata_applied': result['metadata_applied'],
                             'artwork_embedded': result['artwork_embedded'],
+                            'artwork_sidecar': result.get('artwork_sidecar'),
                             'lyrics_status': result['lyrics_status'],
                             'faststart': result['faststart'],
                         })
@@ -2440,6 +2452,7 @@ class Runtime:
                             'key_uri': result['key_uri'],
                             'metadata_applied': result['metadata_applied'],
                             'artwork_embedded': result['artwork_embedded'],
+                            'artwork_sidecar': result.get('artwork_sidecar'),
                             'lyrics_status': result['lyrics_status'],
                             'faststart': result['faststart'],
                         })
@@ -2815,6 +2828,8 @@ class Runtime:
                   artwork_format: str = DEFAULT_ARTWORK_FORMAT,
                   fetch_lyrics: bool = True, media_user_token: str | None = None,
                   lyrics_format: str = 'lrc', save_sidecars: bool = True,
+                  embed_lyrics: bool = True, lyrics_sidecar: bool = True,
+                  artwork_sidecar: bool | None = None,
                   alac_repair: bool = True, ffmpeg_verify: bool = False,
                   faststart: bool = True,
                   concurrency: int = DEFAULT_CONCURRENCY,
@@ -2871,7 +2886,11 @@ class Runtime:
             lease=lease,
         )
         ctx['lyrics_format'] = lyrics_format
-        ctx['save_sidecars'] = bool(save_sidecars)
+        _configure_media_outputs(
+            ctx, save_sidecars=save_sidecars, embed_lyrics=embed_lyrics,
+            lyrics_sidecar=lyrics_sidecar, embed_artwork=embed_artwork,
+            artwork_sidecar=artwork_sidecar,
+        )
         ctx['alac_repair'] = bool(alac_repair)
         ctx['ffmpeg_verify'] = bool(ffmpeg_verify)
         ctx['quality_priority'] = validate_quality_priority(quality_priority)
@@ -3062,6 +3081,7 @@ class Runtime:
                         'key_uri': result['key_uri'],
                         'metadata_applied': result['metadata_applied'],
                         'artwork_embedded': result['artwork_embedded'],
+                        'artwork_sidecar': result.get('artwork_sidecar'),
                         'lyrics_status': result['lyrics_status'],
                         'faststart': result['faststart'],
                     }
@@ -3130,7 +3150,7 @@ class Runtime:
                     playlist_dir_template=playlist_dir_template,
                     disc_dir_template=disc_dir_template,
                     default_dir_layout=is_default_layout,
-                    fetch_lyrics=fetch_lyrics,
+                    fetch_lyrics=fetch_lyrics and embed_lyrics,
                     source=source,
                     lease=lease,
                     used_names=used_names,
@@ -3344,9 +3364,45 @@ def _finalize_alac_output(path: Path, quality: str, ctx: dict) -> dict | None:
     return report
 
 
+def _configure_media_outputs(
+    ctx: dict, *, save_sidecars: bool, embed_lyrics: bool, lyrics_sidecar: bool,
+    embed_artwork: bool, artwork_sidecar: bool | None,
+) -> None:
+    # Historically Python callers used embed_artwork=False to skip artwork
+    # entirely. Only an explicit artwork_sidecar=True opts into cover-only output.
+    if artwork_sidecar is None:
+        artwork_sidecar = embed_artwork
+    ctx['save_sidecars'] = save_sidecars
+    ctx['embed_lyrics'] = embed_lyrics
+    ctx['lyrics_sidecar'] = save_sidecars and lyrics_sidecar
+    ctx['artwork_sidecar'] = save_sidecars and artwork_sidecar
+
+
+def _write_track_sidecars(
+    path: Path, meta_info: dict, ctx: dict, save_cover: bool, *, classic: bool = False,
+) -> dict:
+    # Classic output historically embeds tags only. Allow sidecar-only requests
+    # without creating additional files for existing Classic downloads.
+    lyrics = None
+    cover = None
+    if not classic or not ctx.get('embed_lyrics', True):
+        lyrics = _write_lyrics_sidecar(path, meta_info, ctx)
+    if save_cover and (not classic or not meta_info['artwork_embedded']):
+        cover = _write_cover_sidecar(path, meta_info, ctx)
+    status = meta_info['lyrics_status']
+    if lyrics and status != 'embedded':
+        status = 'sidecar'
+    return {
+        'lyrics_status': status,
+        'lyrics_sidecar': lyrics,
+        'artwork_embedded': meta_info['artwork_embedded'],
+        'artwork_sidecar': cover,
+    }
+
+
 def _write_lyrics_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
     """Write a lyrics sidecar (txt/lrc/ttml) next to ``path`` when requested."""
-    if not bool(ctx.get('save_sidecars', False)):
+    if not ctx.get('save_sidecars', False) or not ctx.get('lyrics_sidecar', True):
         return None
     ttml = str(meta_info.get('lyrics_ttml') or '')
     if not ttml:
@@ -3382,7 +3438,7 @@ def _cover_sidecar_extension(mime: str) -> str:
 
 def _write_cover_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
     """Write a ``cover.<ext>`` sidecar next to ``path`` from cached cover bytes."""
-    if not bool(ctx.get('save_sidecars', False)):
+    if not ctx.get('save_sidecars', False) or not ctx.get('artwork_sidecar', True):
         return None
     data = meta_info.get('artwork_bytes')
     if not data:
@@ -3414,7 +3470,7 @@ def _write_collection_cover(
     Playlist covers are written once per collection directory; a collection without
     its own artwork writes no cover (no per-track fallback).
     """
-    if not bool(ctx.get('save_sidecars', False)):
+    if not ctx.get('save_sidecars', False) or not ctx.get('artwork_sidecar', True):
         return None
     artwork_url = str(getattr(collection, 'artwork_url', '') or '')
     if not artwork_url:

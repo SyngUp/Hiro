@@ -143,8 +143,8 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
         if total_bytes > 0:
             parts.append(f"size={format_bytes(total_bytes)}")
         if succ_items:
-            art_ok = sum(1 for item in succ_items if item.get("artwork_embedded"))
-            lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") == "embedded")
+            art_ok = sum(1 for item in succ_items if item.get("artwork_embedded") or item.get("artwork_sidecar"))
+            lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") in ("embedded", "sidecar"))
             parts.append(f"artwork={art_ok}/{len(succ_items)}")
             parts.append(f"lyrics={lyr_ok}/{len(succ_items)}")
         lines = [f"run: {' | '.join(parts)}"]
@@ -234,7 +234,10 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
     if duration_ms:
         parts.append(f"duration={float(duration_ms) / 1000.0:.2f}s")
     if "artwork_embedded" in summary:
-        parts.append(f"artwork={'yes' if summary.get('artwork_embedded') else 'no'}")
+        artwork = 'yes' if summary.get('artwork_embedded') else 'no'
+        if artwork == 'no' and summary.get('artwork_sidecar'):
+            artwork = 'sidecar'
+        parts.append(f"artwork={artwork}")
     if summary.get("lyrics_status"):
         parts.append(f"lyrics={summary['lyrics_status']}")
     if "faststart" in summary:
@@ -1034,6 +1037,13 @@ def _run(args) -> int:
         kwargs['embed_metadata'] = False
     if getattr(args, 'no_artwork', False):
         kwargs['embed_artwork'] = False
+    elif not args.embed_artwork or not args.artwork_sidecar:
+        kwargs['embed_artwork'] = args.embed_artwork
+        kwargs['artwork_sidecar'] = args.artwork_sidecar
+    if not args.embed_lyrics:
+        kwargs['embed_lyrics'] = False
+    if not args.lyrics_sidecar:
+        kwargs['lyrics_sidecar'] = False
     if getattr(args, 'no_alac_repair', False):
         kwargs['alac_repair'] = False
     if getattr(args, 'ffmpeg_verify', False):
@@ -1377,6 +1387,14 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     sidecar_group.add_argument("--save-sidecars", dest="save_sidecars", action="store_true", help="Write lyrics/cover sidecar files next to each downloaded track (default).")
     sidecar_group.add_argument("--no-sidecars", dest="save_sidecars", action="store_false", help="Do not write sidecar files.")
     run.set_defaults(save_sidecars=True)
+    run.add_argument("--embed-lyrics", action=argparse.BooleanOptionalAction, default=True,
+                     help="Embed lyrics in the audio file (default: on).")
+    run.add_argument("--lyrics-sidecar", action=argparse.BooleanOptionalAction, default=True,
+                     help="Write a separate lyrics file when sidecars are enabled (default: on).")
+    run.add_argument("--embed-artwork", action=argparse.BooleanOptionalAction, default=True,
+                     help="Embed cover artwork in the audio file (default: on).")
+    run.add_argument("--artwork-sidecar", action=argparse.BooleanOptionalAction, default=True,
+                     help="Write a separate track or playlist cover when sidecars are enabled (default: on).")
     run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
     run.add_argument("--playlist-name-template", default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
@@ -1393,7 +1411,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         "--lyrics",
         dest="fetch_lyrics",
         action="store_true",
-        help="Fetch TTML lyrics via apiToken -> createAmpToken (cached in session.json) and embed the lyr tag (default).",
+        help="Fetch lyrics for the selected outputs (default).",
     )
     lyrics_group.add_argument(
         "--no-lyrics",
