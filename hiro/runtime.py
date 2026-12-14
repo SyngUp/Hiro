@@ -1174,7 +1174,9 @@ class Runtime:
             lyrics_format = str(ctx.get('lyrics_format') or 'plain')
         lyrics_status = 'disabled'
         if fetch_lyrics:
-            dev_tok, mut, skip_reason = self._ensure_amp_lyrics_tokens(ctx)
+            # Concurrent tracks must wait for the first lyrics lookup to initialize.
+            with ctx.setdefault('lyrics_init_lock', threading.Lock()):
+                dev_tok, mut, skip_reason = self._ensure_amp_lyrics_tokens(ctx)
             if not mut:
                 lyrics_status = skip_reason or 'skipped: requires Media-User-Token'
                 _log.debug('lyrics skipped (id={}): {}', adam_id, lyrics_status)
@@ -1187,7 +1189,8 @@ class Runtime:
                     lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok, mut)
                 except FpsError as exc:
                     if ctx.get('media_user_token_source') == 'cache':
-                        dev_tok2, mut2, skip_reason2 = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
+                        with ctx['lyrics_init_lock']:
+                            dev_tok2, mut2, skip_reason2 = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
                         if mut2 and dev_tok2:
                             try:
                                 lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok2, mut2)
@@ -1888,9 +1891,11 @@ class Runtime:
             muxer: str = 'none',
             progressive: bool = True,
             resume: bool = True,
+            song_concurrency: int = 4,
             subtitles: str = 'sidecar',
             fsync: bool = True) -> dict:
         """Resolve, download, decrypt, and tag a single track, collection, or radio station URL."""
+        song_concurrency = validate_concurrency(song_concurrency)
         link = parse_link(url)
         if link.kind == 'station':
             return self.run_radio(
@@ -2026,13 +2031,19 @@ class Runtime:
             try:
                 if selected:
                     self._start_lease(ctx)
-                for pos, (track, track_dir) in enumerate(zip(selected, track_dirs), 1):
-                    self._renew_lease_if_needed(ctx)
-                    target = _unique_batch_target(
+
+                # Reserve filenames in catalog order, before any worker starts.
+                targets = [
+                    _unique_batch_target(
                         track_dir, track, track_template, used_names,
                         playlist_index=pos if is_playlist_collection else None,
                         playlist_name=collection.title if is_playlist_collection else None,
                     )
+                    for pos, (track, track_dir) in enumerate(zip(selected, track_dirs), 1)
+                ]
+
+                def _run_collection_item(pos, track, target):
+                    self._renew_lease_if_needed(ctx)
                     _log.info(
                         'track {}/{}: id={}{} -> {}',
                         pos,
@@ -2062,7 +2073,7 @@ class Runtime:
                             video_quality=video_quality,
                             write_track_cover=not is_playlist_collection,
                         )
-                        succeeded.append({
+                        return 'ok', {
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
@@ -2074,7 +2085,7 @@ class Runtime:
                             'artwork_embedded': result['artwork_embedded'],
                             'lyrics_status': result['lyrics_status'],
                             'faststart': result['faststart'],
-                        })
+                        }
                     except Exception as exc:
                         _log.error(
                             'track {}/{} failed (id={}): {}',
@@ -2083,14 +2094,20 @@ class Runtime:
                             track.adam_id,
                             exc,
                         )
-                        failed.append({
+                        return 'err', {
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
                             'output': str(target),
                             'error_type': type(exc).__name__,
                             'error': str(exc),
-                        })
+                        }
+
+                for state, payload in _run_song_jobs(
+                    list(zip(selected, targets)), _run_collection_item,
+                    song_concurrency=song_concurrency, lease=lease,
+                ):
+                    (succeeded if state == 'ok' else failed).append(payload)
             finally:
                 lease_summary = self._stop_lease(ctx)
             playlist_path = _write_batch_playlist(summary_dir, succeeded, ctx)
@@ -2834,7 +2851,7 @@ class Runtime:
                   song_concurrency: int = 4,
                   subtitles: str = 'sidecar',
                   fsync: bool = True) -> dict:
-        """Process multiple media URLs sequentially under shared session/lease state and return a summary."""
+        """Process multiple media URLs under shared session/lease state and return a summary."""
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
@@ -3078,21 +3095,10 @@ class Runtime:
                     }
 
             names_lock = threading.Lock()
-            items = list(enumerate(queue, 1))
-            workers = 1 if lease else max(1, int(song_concurrency))
-            if workers <= 1 or len(items) <= 1:
-                for pos, item in items:
-                    state, payload = _run_queue_item(pos, *item)
-                    (succeeded if state == 'ok' else failed).append(payload)
-            else:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hiro-song') as pool:
-                    pending = [pool.submit(_run_queue_item, pos, *item) for pos, item in items]
-                    for future in pending:
-                        state, payload = future.result()
-                        (succeeded if state == 'ok' else failed).append(payload)
-            succeeded.sort(key=lambda entry: entry.get('index', 0))
-            failed.sort(key=lambda entry: entry.get('index', 0))
+            for state, payload in _run_song_jobs(
+                queue, _run_queue_item, song_concurrency=song_concurrency, lease=lease,
+            ):
+                (succeeded if state == 'ok' else failed).append(payload)
         finally:
             lease_summary = self._stop_lease(ctx)
 
@@ -3218,6 +3224,21 @@ class Runtime:
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
         }
+
+
+def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool):
+    """Yield results in input order. Lease renewals must stay serial."""
+    if lease or song_concurrency == 1 or len(items) <= 1:
+        for pos, item in enumerate(items, 1):
+            yield run_item(pos, *item)
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=song_concurrency, thread_name_prefix='hiro-song') as pool:
+        pending = [pool.submit(run_item, pos, *item) for pos, item in enumerate(items, 1)]
+        for future in pending:
+            yield future.result()
 
 
 def _is_collection_link(link: StoreLink) -> bool:
@@ -3389,7 +3410,8 @@ def _write_cover_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
         return None
     sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
     try:
-        with sidecar.open('wb') as handle:
+        # Tracks in the same directory share one cover file.
+        with ctx.setdefault('cover_write_lock', threading.Lock()), sidecar.open('wb') as handle:
             handle.write(data)
             handle.flush()
             if bool(ctx.get('fsync', True)):
@@ -3596,11 +3618,15 @@ def _unique_batch_target(
     key = f'{dir_key}\x00{name.lower()}'
     if key in used_names:
         stem, dot, ext = name.rpartition('.')
-        if dot:
-            name = f'{stem} ({track.adam_id}).{ext}'
-        else:
-            name = f'{name} ({track.adam_id})'
+        base, suffix = (stem, f'.{ext}') if dot else (name, '')
+        name = f'{base} ({track.adam_id}){suffix}'
         key = f'{dir_key}\x00{name.lower()}'
+        # A playlist can include the very same song more than twice.
+        repeat = 2
+        while key in used_names:
+            name = f'{base} ({track.adam_id}-{repeat}){suffix}'
+            key = f'{dir_key}\x00{name.lower()}'
+            repeat += 1
     used_names.add(key)
     return out_dir / name
 

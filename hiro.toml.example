@@ -97,7 +97,7 @@ alac_repair = true       # Scan and repair damaged ALAC escape frames
 # Concurrency, reliability, and playback source
 # ---------------------------------------------------------------------------
 concurrency = 4          # Concurrent segment downloads per track (1-8)
-song_concurrency = 4     # Concurrent track downloads in a batch (1-8)
+song_concurrency = 4     # Concurrent tracks per collection or batch (1-8, serial with lease)
 overwrite = false        # Refuse to overwrite existing files by default
 resume = true            # Resume large Classic/single-file .part downloads
 fsync = true             # Flush finished media and sidecar files to disk

@@ -197,7 +197,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--playlist-name-template <tmpl>` | Filename template for playlist tracks (default: `{playlist_index:02d}. {artist} - {title}`) |
 | `--overwrite` | Overwrite existing output files (refused by default) |
 | `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
-| `--song-concurrency <N>` | Concurrent track downloads in a batch, `1`–`8` (default: `4`) |
+| `--song-concurrency <N>` | Concurrent tracks for a single collection URL or a multi-URL batch, `1`–`8` (default: `4`). Use `1` for serial downloads. `--lease` always runs tracks serially. |
 | `--no-alac-repair` | Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks |
 | `--ffmpeg-verify` | Decode the finished file once with `ffmpeg` (when installed) to prove it plays |
 | `--lyrics-format <fmt>` | Lyrics tag and sidecar format: `lrc` (default), `plain`, `karaoke`, or `ttml` |

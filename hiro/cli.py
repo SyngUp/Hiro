@@ -1467,7 +1467,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.set_defaults(resume=True)
     run.add_argument("--no-fsync", dest="fsync", action="store_false", help="Skip fsync of finished files and sidecars (default: fsync on).")
     run.set_defaults(fsync=True)
-    run.add_argument("--song-concurrency", type=int, default=4, help="Concurrent song downloads inside a batch (1-8, default: 4; 1 = serial).")
+    run.add_argument("--song-concurrency", type=int, default=4, help="Concurrent tracks in a collection or batch (1-8, default: 4; 1 or --lease = serial).")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",
