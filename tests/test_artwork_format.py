@@ -21,7 +21,7 @@ from hiro.live import (
     validate_artwork_format,
 )
 from hiro.media import IMAGE_TYPE_PNG, build_ilst_box, _iter_raw_boxes
-from hiro.runtime import Runtime, _write_collection_cover, _write_cover_sidecar
+from hiro.runtime import MediaOutputs, Runtime, _write_collection_cover, _write_cover_sidecar
 from hiro.urls import StoreLink
 
 FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
@@ -267,10 +267,9 @@ class RuntimeAndRadioArtworkFormatTests(unittest.TestCase):
                 link=link,
                 adam_id="101",
                 embed_metadata=True,
-                embed_artwork=True,
+                outputs=MediaOutputs(embed_lyrics=False, lyrics_sidecar=False),
                 artwork_size=1200,
                 artwork_format="png",
-                fetch_lyrics=False,
             )
 
         self.assertEqual(

@@ -44,6 +44,7 @@ from .radio import (
     validate_subtitles_mode,
 )
 from .runtime import (
+    MediaOutputs,
     Runtime,
     _LoggingHttpProxy,
     _is_collection_link,
@@ -143,10 +144,14 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
         if total_bytes > 0:
             parts.append(f"size={format_bytes(total_bytes)}")
         if succ_items:
-            art_ok = sum(1 for item in succ_items if item.get("artwork_embedded"))
-            lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") == "embedded")
+            art_ok = sum(1 for item in succ_items if item.get("artwork_embedded") or item.get("artwork_sidecar"))
+            lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") in ("embedded", "sidecar"))
             parts.append(f"artwork={art_ok}/{len(succ_items)}")
             parts.append(f"lyrics={lyr_ok}/{len(succ_items)}")
+        collections = summary.get("collections") or [summary.get("collection")]
+        covers = len({c["artwork_sidecar"] for c in collections if isinstance(c, dict) and c.get("artwork_sidecar")})
+        if covers:
+            parts.append(f"playlist_covers={covers}")
         lines = [f"run: {' | '.join(parts)}"]
         for item in failed_items[:5]:
             ident = item.get("title") or item.get("adam_id") or item.get("url") or "unknown"
@@ -234,7 +239,10 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
     if duration_ms:
         parts.append(f"duration={float(duration_ms) / 1000.0:.2f}s")
     if "artwork_embedded" in summary:
-        parts.append(f"artwork={'yes' if summary.get('artwork_embedded') else 'no'}")
+        artwork = 'yes' if summary.get('artwork_embedded') else 'no'
+        if artwork == 'no' and summary.get('artwork_sidecar'):
+            artwork = 'sidecar'
+        parts.append(f"artwork={artwork}")
     if summary.get("lyrics_status"):
         parts.append(f"lyrics={summary['lyrics_status']}")
     if "faststart" in summary:
@@ -1034,6 +1042,14 @@ def _run(args) -> int:
         kwargs['embed_metadata'] = False
     if getattr(args, 'no_artwork', False):
         kwargs['embed_artwork'] = False
+    outputs = MediaOutputs(
+        embed_artwork=getattr(args, 'embed_artwork', True),
+        artwork_sidecar=getattr(args, 'artwork_sidecar', True),
+        embed_lyrics=getattr(args, 'embed_lyrics', True),
+        lyrics_sidecar=getattr(args, 'lyrics_sidecar', True),
+    )
+    if outputs != MediaOutputs():
+        kwargs['media_outputs'] = outputs
     if getattr(args, 'no_alac_repair', False):
         kwargs['alac_repair'] = False
     if getattr(args, 'ffmpeg_verify', False):
@@ -1377,6 +1393,14 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     sidecar_group.add_argument("--save-sidecars", dest="save_sidecars", action="store_true", help="Write lyrics/cover sidecar files next to each downloaded track (default).")
     sidecar_group.add_argument("--no-sidecars", dest="save_sidecars", action="store_false", help="Do not write sidecar files.")
     run.set_defaults(save_sidecars=True)
+    run.add_argument("--embed-lyrics", action=argparse.BooleanOptionalAction, default=True,
+                     help="Embed lyrics in the audio file (default: on).")
+    run.add_argument("--lyrics-sidecar", action=argparse.BooleanOptionalAction, default=True,
+                     help="Write a separate lyrics file when sidecars are enabled (default: on).")
+    run.add_argument("--embed-artwork", action=argparse.BooleanOptionalAction, default=True,
+                     help="Embed cover artwork in the audio file (default: on).")
+    run.add_argument("--artwork-sidecar", action=argparse.BooleanOptionalAction, default=True,
+                     help="Write a separate track or playlist cover when sidecars are enabled (default: on).")
     run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
     run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
     run.add_argument("--playlist-name-template", default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
@@ -1386,20 +1410,25 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     run.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
-    run.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding cover artwork.")
+    artwork_group = run.add_mutually_exclusive_group()
+    artwork_group.add_argument("--artwork", dest="no_artwork", action="store_false",
+                               help="Fetch artwork for the selected outputs (default).")
+    artwork_group.add_argument("--no-artwork", action="store_true",
+                               help="Skip artwork retrieval, embedding and cover files.")
+    run.set_defaults(no_artwork=False)
     run.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
     lyrics_group = run.add_mutually_exclusive_group()
     lyrics_group.add_argument(
         "--lyrics",
         dest="fetch_lyrics",
         action="store_true",
-        help="Fetch TTML lyrics via apiToken -> createAmpToken (cached in session.json) and embed the lyr tag (default).",
+        help="Fetch lyrics for the selected outputs (default).",
     )
     lyrics_group.add_argument(
         "--no-lyrics",
         dest="fetch_lyrics",
         action="store_false",
-        help="Skip fetching and embedding TTML lyrics.",
+        help="Skip lyrics retrieval, embedding and lyrics files.",
     )
     run.set_defaults(fetch_lyrics=True)
     run.add_argument(
