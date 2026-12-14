@@ -1515,7 +1515,7 @@ class Runtime:
             stream_client=getattr(self, 'http', None),
             fsync=bool(ctx.get('fsync', True)),
         )
-        sidecars = _write_track_sidecars(path, meta_info, ctx, outputs)
+        sidecars = _write_track_sidecars(path, meta_info, ctx, outputs, overwrite=overwrite)
         out_bytes = path.stat().st_size
         _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
@@ -1723,7 +1723,7 @@ class Runtime:
                         metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                     )
                 alac_info = _finalize_alac_output(path, quality, ctx)
-                sidecars = _write_track_sidecars(path, meta_info, ctx, outputs)
+                sidecars = _write_track_sidecars(path, meta_info, ctx, outputs, overwrite=overwrite)
                 out_bytes = path.stat().st_size
                 dispatch_vmeta = extract_dispatch_verification_meta(doc)
                 declared_dur = (merged_track.duration_ms if merged_track else None) or dispatch_vmeta.get('duration_ms')
@@ -1843,7 +1843,7 @@ class Runtime:
                     metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                 )
             alac_info = _finalize_alac_output(path, quality, ctx)
-            sidecars = _write_track_sidecars(path, meta_info, ctx, outputs)
+            sidecars = _write_track_sidecars(path, meta_info, ctx, outputs, overwrite=overwrite)
             out_bytes = path.stat().st_size
             declared_dur = resolved_track.duration_ms if resolved_track else None
             declared_sr = resolved_track.sample_rate if resolved_track else None
@@ -2052,7 +2052,7 @@ class Runtime:
             if is_playlist_collection and selected:
                 playlist_cover = _write_collection_cover(
                     track_dirs[0], collection, ctx, artwork_size=artwork_size,
-                    artwork_format=artwork_format,
+                    artwork_format=artwork_format, overwrite=overwrite,
                 )
             if is_playlist_collection and name_template is None:
                 track_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
@@ -3018,9 +3018,12 @@ class Runtime:
                             playlist_name=collection.title,
                         ),
                         collection, ctx, artwork_size=artwork_size,
-                        artwork_format=artwork_format,
+                        artwork_format=artwork_format, overwrite=overwrite,
                     )
                     if playlist_cover:
+                        for previous in collections[:-1]:
+                            if previous.get('artwork_sidecar') == playlist_cover:
+                                previous.pop('artwork_sidecar', None)
                         collections[-1]['artwork_sidecar'] = playlist_cover
             else:
                 adam_id = link.track_id or link.resource_id
@@ -3387,10 +3390,10 @@ def _finalize_alac_output(path: Path, quality: str, ctx: dict) -> dict | None:
 
 
 def _write_track_sidecars(
-    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs,
+    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs, *, overwrite: bool = False,
 ) -> dict:
-    lyrics = _write_lyrics_sidecar(path, meta_info, ctx, outputs)
-    cover = _write_cover_sidecar(path, meta_info, ctx, outputs)
+    lyrics = _write_lyrics_sidecar(path, meta_info, ctx, outputs, overwrite=overwrite)
+    cover = _write_cover_sidecar(path, meta_info, ctx, outputs, overwrite=overwrite)
     status = meta_info['lyrics_status']
     if status == 'fetched':
         status = 'sidecar' if lyrics else 'sidecar_failed'
@@ -3405,7 +3408,7 @@ def _write_track_sidecars(
 
 
 def _write_lyrics_sidecar(
-    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None,
+    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None, *, overwrite: bool = False,
 ) -> str | None:
     """Write a lyrics sidecar (txt/lrc/ttml) next to ``path`` when requested."""
     if not (outputs or _media_outputs(ctx)).lyrics_sidecar:
@@ -3425,11 +3428,14 @@ def _write_lyrics_sidecar(
     sidecar = path.with_name(name)
     try:
         payload = content if content.endswith('\n') else content + '\n'
-        with sidecar.open('w', encoding='utf-8') as handle:
+        with sidecar.open('w' if overwrite else 'x', encoding='utf-8') as handle:
             handle.write(payload)
             handle.flush()
             if bool(ctx.get('fsync', True)):
                 os.fsync(handle.fileno())
+    except FileExistsError:
+        _log.info('lyrics sidecar exists; keeping existing file ({})', sidecar)
+        return None
     except OSError as exc:
         _log.warning('lyrics sidecar write failed ({}): {}', sidecar, exc)
         return None
@@ -3443,7 +3449,7 @@ def _cover_sidecar_extension(mime: str) -> str:
 
 
 def _write_cover_sidecar(
-    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None,
+    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None, *, overwrite: bool = False,
 ) -> str | None:
     """Write a ``cover.<ext>`` sidecar next to ``path`` from cached cover bytes."""
     if not (outputs or _media_outputs(ctx)).artwork_sidecar:
@@ -3453,11 +3459,14 @@ def _write_cover_sidecar(
         return None
     sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
     try:
-        with sidecar.open('wb') as handle:
+        with sidecar.open('wb' if overwrite else 'xb') as handle:
             handle.write(data)
             handle.flush()
             if bool(ctx.get('fsync', True)):
                 os.fsync(handle.fileno())
+    except FileExistsError:
+        _log.info('cover sidecar exists; keeping existing file ({})', sidecar)
+        return None
     except OSError as exc:
         _log.warning('cover sidecar write failed ({}): {}', sidecar, exc)
         return None
@@ -3472,6 +3481,7 @@ def _write_collection_cover(
     *,
     artwork_size: int = DEFAULT_ARTWORK_SIZE,
     artwork_format: str = DEFAULT_ARTWORK_FORMAT,
+    overwrite: bool = False,
 ) -> str | None:
     """Write a single collection ``cover.<ext>`` sidecar from the collection's own artwork.
 
@@ -3502,11 +3512,14 @@ def _write_collection_cover(
     sidecar = Path(collection_dir) / ('cover' + _cover_sidecar_extension(mime))
     try:
         sidecar.parent.mkdir(parents=True, exist_ok=True)
-        with sidecar.open('wb') as handle:
+        with sidecar.open('wb' if overwrite else 'xb') as handle:
             handle.write(data)
             handle.flush()
             if bool(ctx.get('fsync', True)):
                 os.fsync(handle.fileno())
+    except FileExistsError:
+        _log.info('collection cover sidecar exists; keeping existing file ({})', sidecar)
+        return None
     except OSError as exc:
         _log.warning('collection cover sidecar write failed ({}): {}', sidecar, exc)
         return None

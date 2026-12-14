@@ -149,7 +149,7 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
             parts.append(f"artwork={art_ok}/{len(succ_items)}")
             parts.append(f"lyrics={lyr_ok}/{len(succ_items)}")
         collections = summary.get("collections") or [summary.get("collection")]
-        covers = sum(1 for c in collections if isinstance(c, dict) and c.get("artwork_sidecar"))
+        covers = len({c["artwork_sidecar"] for c in collections if isinstance(c, dict) and c.get("artwork_sidecar")})
         if covers:
             parts.append(f"playlist_covers={covers}")
         lines = [f"run: {' | '.join(parts)}"]

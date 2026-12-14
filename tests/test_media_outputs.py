@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from hiro.live import CatalogTrack
+from hiro.cli import _format_run_summary
+from hiro.live import CatalogCollection, CatalogTrack
 from hiro.runtime import MediaOutputs, Runtime, _media_outputs, _write_track_sidecars
 from hiro.urls import StoreLink
 from tests.test_impl_p_classic_fallback import _asset
@@ -30,7 +31,7 @@ class MediaOutputTests(unittest.TestCase):
             stub.start()
             self.addCleanup(stub.stop)
 
-    def classic(self, target, outputs, video=False):
+    def classic(self, target, outputs, video=False, overwrite=False):
         asset = _asset("HQ", 12)
         if video:
             asset = replace(asset, file_extension="m4v", kind="music-video", flavor="SDMV")
@@ -43,7 +44,7 @@ class MediaOutputTests(unittest.TestCase):
             result = self.runtime._execute_classic_track(
                 self.ctx, link=self.link, adam_id="101", doc={}, classic_assets=[asset],
                 quality="aac", video_quality="best", target=target, cdn_headers={},
-                track_meta=self.track, asset=asset, outputs=outputs,
+                overwrite=overwrite, track_meta=self.track, asset=asset, outputs=outputs,
             )
         return writer.call_args.kwargs["metadata"], result
 
@@ -85,3 +86,70 @@ class MediaOutputTests(unittest.TestCase):
             result = _write_track_sidecars(self.root / "song.m4a", info, self.ctx, outputs)
         self.assertEqual(result["lyrics_status"], "sidecar_failed")
         self.assertIsNone(result["lyrics_sidecar"])
+
+    def test_existing_sidecars_respect_overwrite_flag(self):
+        target = self.root / "existing" / "song.m4a"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lrc = target.with_suffix(".lrc")
+        cover = target.with_name("cover.jpg")
+        lrc.write_text("custom lyrics\n", encoding="utf-8")
+        cover.write_bytes(b"custom-cover")
+
+        _, kept = self.classic(target, MediaOutputs(), overwrite=False)
+        self.assertEqual(lrc.read_text(encoding="utf-8"), "custom lyrics\n")
+        self.assertEqual(cover.read_bytes(), b"custom-cover")
+        self.assertIsNone(kept["lyrics_sidecar"])
+        self.assertIsNone(kept["artwork_sidecar"])
+
+        _, replaced = self.classic(target, MediaOutputs(), overwrite=True)
+        self.assertIn("Hello", lrc.read_text(encoding="utf-8"))
+        self.assertEqual(cover.read_bytes(), b"img")
+        self.assertEqual(replaced["lyrics_sidecar"], str(lrc))
+        self.assertEqual(replaced["artwork_sidecar"], str(cover))
+
+    def test_shared_output_dir_playlists_keep_cover_summary_accurate(self):
+        p1 = CatalogCollection(
+            kind="playlist", resource_id="pl.1", storefront="jp", title="First",
+            tracks=(CatalogTrack(adam_id="1", title="One", kind="song"),),
+            source="amp-catalog", artwork_url="https://example.org/p1.jpg",
+        )
+        p2 = CatalogCollection(
+            kind="playlist", resource_id="pl.2", storefront="jp", title="Second",
+            tracks=(CatalogTrack(adam_id="2", title="Two", kind="song"),),
+            source="amp-catalog", artwork_url="https://example.org/p2.jpg",
+        )
+        urls = [
+            "https://music.apple.com/jp/playlist/first/pl.1",
+            "https://music.apple.com/jp/playlist/second/pl.2",
+        ]
+        by_id = {"pl.1": p1, "pl.2": p2}
+        covers = {"https://example.org/p1.jpg": (b"cover-1", "image/jpeg"),
+                  "https://example.org/p2.jpg": (b"cover-2", "image/jpeg")}
+
+        def fake_exec(_ctx, **kw):
+            return {
+                "output": str(kw["target"]), "bytes": 10, "variant": "alac",
+                "key_uri": "skd://k", "metadata_applied": True,
+                "artwork_embedded": True, "artwork_sidecar": None,
+                "lyrics_sidecar": None, "lyrics_status": "unavailable", "faststart": True,
+            }
+
+        for overwrite, expected_bytes, winner in ((False, b"cover-1", 0), (True, b"cover-2", 1)):
+            with self.subTest(overwrite=overwrite):
+                shared = self.root / f"shared-{overwrite}"
+                ctx = dict(self.ctx, traced_http=object())
+                with patch.object(self.runtime, "_prepare_run_context", return_value=ctx), \
+                     patch.object(self.runtime, "_run_subscription_precheck"), \
+                     patch.object(self.runtime, "_ensure_run_certificate", return_value=(b"", {})), \
+                     patch.object(self.runtime, "_resolve_catalog", side_effect=lambda _c, link: by_id[link.resource_id]), \
+                     patch.object(self.runtime, "_start_lease"), \
+                     patch.object(self.runtime, "_renew_lease_if_needed"), \
+                     patch.object(self.runtime, "_stop_lease", return_value=None), \
+                     patch.object(self.runtime, "_execute_track_with_fallback", side_effect=fake_exec), \
+                     patch("hiro.runtime.fetch_artwork_cached", side_effect=lambda _cache, _http, url, **_kw: covers[url]):
+                    summary = self.runtime.run_batch(urls, out=str(shared), overwrite=overwrite, song_concurrency=1)
+                cover_path = shared / "cover.jpg"
+                self.assertEqual(cover_path.read_bytes(), expected_bytes)
+                self.assertEqual(summary["collections"][winner].get("artwork_sidecar"), str(cover_path))
+                self.assertNotIn("artwork_sidecar", summary["collections"][1 - winner])
+                self.assertIn("playlist_covers=1", _format_run_summary(summary))
