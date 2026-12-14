@@ -168,7 +168,7 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 |---|---|
 | `--artwork-size <px>` | Square cover artwork edge length in pixels (default: `5000`) |
 | `--artwork-format <fmt>` | Cover artwork image format: `jpg` (default, alias `jpeg`) or `png` (affects embedded `covr` and `cover.<ext>` sidecar) |
-| `--no-artwork` | Skip artwork retrieval, embedding and cover files |
+| `--artwork` / `--no-artwork` | Enable artwork (default) or skip artwork retrieval, embedding and cover files |
 | `--no-lyrics` | Skip lyrics retrieval, embedding and lyrics files |
 | `--no-sidecars` | Disable both lyrics and cover files while keeping the embedding settings |
 | `--no-metadata` | Skip standard MP4 metadata tags |
@@ -176,7 +176,9 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 
 #### Choosing lyrics and artwork outputs
 
-For song downloads, `hiro run` enables all four outputs by default. Turn off any one independently. The master switches above take precedence.
+For song downloads, `hiro run` enables all four outputs by default. Turn off any one independently. The master switches above take precedence. Use `--artwork` or `--lyrics` to re-enable retrieval if it was disabled in `hiro.toml`.
+
+HLS and Classic audio use the same settings. Classic music videos do not write separate lyrics or cover files. A playlist uses its own cover instead of individual track covers. The JSON summary reports the playlist cover under `collection.artwork_sidecar` (or each entry in `collections` for multiple URLs). Track results include `lyrics_sidecar` and `artwork_sidecar` paths when written. For file-only lyrics, `lyrics_status` is `sidecar_failed` if Hiro retrieved lyrics but could not save them.
 
 | Output | Enable | Disable |
 |---|---|---|

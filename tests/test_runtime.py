@@ -17,7 +17,7 @@ from hiro.config import load_config
 from hiro.live import CatalogTrack, _join
 from hiro.media import strip_protection
 from tests._fixtures_mp4 import build_init, build_segment, read_mp4_metadata
-from hiro.runtime import Runtime
+from hiro.runtime import MediaOutputs, Runtime
 from hiro.identity import build_identity
 
 SPCK = bytes(range(1, 17))
@@ -242,29 +242,39 @@ class RuntimeTests(unittest.TestCase):
             mock.patch('hiro.runtime.fetch_artwork_cached', return_value=(b'cover', 'image/jpeg')),
         ):
             result = runtime.run_batch(['https://music.apple.com/us/song/x/1234'], out=str(folder),
-                                       lyrics_sidecar=False, song_concurrency=1)
+                                       media_outputs=MediaOutputs(lyrics_sidecar=False), song_concurrency=1)
         self.assertEqual(result['failed'], [])
         song = Path(result['succeeded'][0]['output'])
+        self.assertIsNone(result['succeeded'][0]['lyrics_sidecar'])
+        self.assertEqual(result['succeeded'][0]['artwork_sidecar'], str(song.with_name('cover.jpg')))
         self.assertIn('Hello', read_mp4_metadata(song)['lyrics'])
         self.assertTrue(read_mp4_metadata(song)['artwork_bytes'])
         self.assertFalse(song.with_suffix('.lrc').exists())
         self.assertEqual(song.with_name('cover.jpg').read_bytes(), b'cover')
 
+    def test_legacy_namespace_needs_no_individual_switches(self):
+        args = cli.build_parser().parse_args(['run', 'https://music.apple.com/us/song/x/1234'])
+        for field in ('embed_lyrics', 'embed_artwork', 'lyrics_sidecar', 'artwork_sidecar'):
+            delattr(args, field)
+        with mock.patch.object(Runtime, 'create') as create, mock.patch.object(cli, 'emit_action_output'):
+            create.return_value.run.return_value = {}
+            self.assertEqual(cli._run(args), 0)
+            self.assertNotIn('media_outputs', create.return_value.run.call_args.kwargs)
+
     def test_output_config_and_batch_overrides(self):
         cfg = self.state / 'hiro.toml'
-        cfg.write_text('[run]\nembed_lyrics = false\nlyrics_sidecar = false\n'
+        cfg.write_text('[run]\nartwork = false\nembed_lyrics = false\nlyrics_sidecar = false\n'
                        'embed_artwork = false\nartwork_sidecar = false\n', encoding='utf-8')
         parser = cli.build_parser(config=load_config(cfg))
         urls = ['https://music.apple.com/us/song/x/1234', 'https://music.apple.com/us/song/y/2345']
-        args = parser.parse_args(['run', *urls, '--embed-lyrics', '--artwork-sidecar'])
+        self.assertTrue(parser.parse_args(['run', *urls]).no_artwork)
+        args = parser.parse_args(['run', *urls, '--artwork', '--embed-lyrics', '--artwork-sidecar'])
+        self.assertFalse(args.no_artwork)
         with mock.patch.object(Runtime, 'create') as create, mock.patch.object(cli, 'emit_action_output'):
             create.return_value.run_batch.return_value = {}
             self.assertEqual(cli._run(args), 0)
             options = create.return_value.run_batch.call_args.kwargs
-            self.assertTrue(options.get('embed_lyrics', True))
-            self.assertFalse(options['lyrics_sidecar'])
-            self.assertFalse(options['embed_artwork'])
-            self.assertTrue(options['artwork_sidecar'])
+            self.assertEqual(options['media_outputs'], MediaOutputs(lyrics_sidecar=False, embed_artwork=False))
 
     @with_fixed_spc(SPCK, SEED)
     def test_run_enhanced_hls_source_preserved(self) -> None:

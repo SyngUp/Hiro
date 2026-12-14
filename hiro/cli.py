@@ -44,6 +44,7 @@ from .radio import (
     validate_subtitles_mode,
 )
 from .runtime import (
+    MediaOutputs,
     Runtime,
     _LoggingHttpProxy,
     _is_collection_link,
@@ -147,6 +148,10 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
             lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") in ("embedded", "sidecar"))
             parts.append(f"artwork={art_ok}/{len(succ_items)}")
             parts.append(f"lyrics={lyr_ok}/{len(succ_items)}")
+        collections = summary.get("collections") or [summary.get("collection")]
+        covers = sum(1 for c in collections if isinstance(c, dict) and c.get("artwork_sidecar"))
+        if covers:
+            parts.append(f"playlist_covers={covers}")
         lines = [f"run: {' | '.join(parts)}"]
         for item in failed_items[:5]:
             ident = item.get("title") or item.get("adam_id") or item.get("url") or "unknown"
@@ -1037,13 +1042,14 @@ def _run(args) -> int:
         kwargs['embed_metadata'] = False
     if getattr(args, 'no_artwork', False):
         kwargs['embed_artwork'] = False
-    elif not args.embed_artwork or not args.artwork_sidecar:
-        kwargs['embed_artwork'] = args.embed_artwork
-        kwargs['artwork_sidecar'] = args.artwork_sidecar
-    if not args.embed_lyrics:
-        kwargs['embed_lyrics'] = False
-    if not args.lyrics_sidecar:
-        kwargs['lyrics_sidecar'] = False
+    outputs = MediaOutputs(
+        embed_artwork=getattr(args, 'embed_artwork', True),
+        artwork_sidecar=getattr(args, 'artwork_sidecar', True),
+        embed_lyrics=getattr(args, 'embed_lyrics', True),
+        lyrics_sidecar=getattr(args, 'lyrics_sidecar', True),
+    )
+    if outputs != MediaOutputs():
+        kwargs['media_outputs'] = outputs
     if getattr(args, 'no_alac_repair', False):
         kwargs['alac_repair'] = False
     if getattr(args, 'ffmpeg_verify', False):
@@ -1404,7 +1410,12 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     run.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
-    run.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding cover artwork.")
+    artwork_group = run.add_mutually_exclusive_group()
+    artwork_group.add_argument("--artwork", dest="no_artwork", action="store_false",
+                               help="Fetch artwork for the selected outputs (default).")
+    artwork_group.add_argument("--no-artwork", action="store_true",
+                               help="Skip artwork retrieval, embedding and cover files.")
+    run.set_defaults(no_artwork=False)
     run.add_argument("--no-faststart", action="store_true", help="Disable M4A faststart remuxing (moov before mdat).")
     lyrics_group = run.add_mutually_exclusive_group()
     lyrics_group.add_argument(
@@ -1417,7 +1428,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         "--no-lyrics",
         dest="fetch_lyrics",
         action="store_false",
-        help="Skip fetching and embedding TTML lyrics.",
+        help="Skip lyrics retrieval, embedding and lyrics files.",
     )
     run.set_defaults(fetch_lyrics=True)
     run.add_argument(
