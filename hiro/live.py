@@ -2942,7 +2942,14 @@ def verify_downloaded_artifact(
                 f'declared ({ref_duration_source}) {ref_duration_ms / 1000.0:.2f}s (delta {diff_ms / 1000.0:.2f}s > tolerance {tol_ms / 1000.0:.2f}s)'
             )
 
-    expected_sr = variant_sample_rate if (variant_sample_rate and variant_sample_rate > 0) else declared_sample_rate
+    # Sample rate verification: for HLS streams only compare when the selected HLS variant
+    # declares a sample rate (e.g. ALAC); dispatch assets[*].metadata.sampleRate describes
+    # the legacy 44.1 kHz single-file asset and does not constrain 48 kHz HLS AAC/Atmos.
+    expected_sr = (
+        variant_sample_rate
+        if (variant_sample_rate and variant_sample_rate > 0)
+        else (None if is_hls_stream else declared_sample_rate)
+    )
     if expected_sr and actual_sample_rate and actual_sample_rate != expected_sr:
         warnings.append(
             f'Artifact sample rate mismatch: actual {actual_sample_rate} Hz, declared {expected_sr} Hz'

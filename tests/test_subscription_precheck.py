@@ -513,6 +513,29 @@ class ArtifactMetadataAndVerificationTests(unittest.TestCase):
             self.assertEqual(info2["duration_ms"], 2000)
             self.assertEqual(info2["sample_rate"], 96000)
 
+            # 3) 48 kHz HLS AAC/Atmos without variant_sample_rate ignores legacy 44.1 kHz dispatch asset sampleRate;
+            #    non-HLS direct downloads still check declared_sample_rate.
+            f3 = Path(tmp) / "aac48.m4a"
+            f3.write_bytes(_build_fmp4_sample(timescale=48000, sample_rate_16=48000, sample_durations=(48000, 48000)))
+            ver_hls_aac = verify_downloaded_artifact(
+                f3,
+                declared_duration_ms=2000,
+                declared_sample_rate=44100,
+                variant_sample_rate=None,
+                is_hls_stream=True,
+            )
+            self.assertTrue(ver_hls_aac["ok"])
+            self.assertEqual(ver_hls_aac["warnings"], [])
+            ver_direct = verify_downloaded_artifact(
+                f3,
+                declared_duration_ms=2000,
+                declared_sample_rate=44100,
+                variant_sample_rate=None,
+                is_hls_stream=False,
+            )
+            self.assertFalse(ver_direct["ok"])
+            self.assertTrue(any("sample rate" in w.lower() for w in ver_direct["warnings"]))
+
     def test_verify_chunk_hashes_md5_and_unsupported_format(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "asset.bin"
