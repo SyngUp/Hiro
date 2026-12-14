@@ -196,7 +196,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--playlist-name-template <tmpl>` | 歌单曲目文件名模板（默认：`{playlist_index:02d}. {artist} - {title}`） |
 | `--overwrite` | 覆盖已存在的输出文件（默认拒绝覆盖） |
 | `--concurrency <N>` | 单曲分段下载并发数，取值范围 `1`–`8`（默认：`4`） |
-| `--song-concurrency <N>` | 单个专辑、歌单或艺人链接及多链接批量下载时的并发曲目数，取值范围 `1`–`8`（默认 `4`）。设为 `1` 时逐首下载，开启 `--lease` 时始终逐首下载。 |
+| `--song-concurrency <N>` | 单个专辑、歌单或艺人链接及多链接批量下载时的并发曲目数，取值范围 `1`–`8`（默认 `4`）。设为 `1` 时逐首下载，开启 `--lease` 时始终逐首下载。按 Ctrl+C 后不再启动新曲目，等待正在下载的曲目结束。 |
 | `--no-alac-repair` | 跳过无损曲目下载后的 ALAC 受损帧自动扫描与修复 |
 | `--ffmpeg-verify` | 若本机安装 `ffmpeg`，对成品文件执行一次解码校验 |
 | `--lyrics-format <fmt>` | 内嵌歌词标签与外挂歌词格式：`lrc`（默认）、`plain`、`karaoke` 或 `ttml` |

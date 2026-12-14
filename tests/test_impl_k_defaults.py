@@ -14,7 +14,7 @@ from hiro import cli, live, media_pipeline, net
 from hiro.config import load_config
 from hiro.errors import ConfigError
 from hiro.live import CatalogCollection, CatalogTrack, render_lyrics
-from hiro.runtime import Runtime, _write_lyrics_sidecar
+from hiro.runtime import Runtime, _write_cover_sidecar, _write_lyrics_sidecar
 from tests._fixtures_mp4 import build_init, build_segment
 from tests.test_tags_lyrics_cover import TTML_SYLLABLE
 
@@ -193,6 +193,7 @@ class CollectionConcurrencyTests(unittest.TestCase):
             self.assertEqual(args.func(args), 1)  # One track failed.
         self.assertEqual(pool.call_args.kwargs["max_workers"], 2)
         summary = emit.call_args.args[1]
+        self.assertEqual(summary["song_concurrency"], 2)
         self.assertEqual([t["adam_id"] for t in summary["succeeded"]], ["101", "103", "105"])
         self.assertEqual([t["index"] for t in summary["succeeded"]], [1, 2, 4])
         self.assertEqual([t["index"] for t in summary["failed"]], [3])
@@ -204,7 +205,68 @@ class CollectionConcurrencyTests(unittest.TestCase):
             with self.subTest(options=options), patch("concurrent.futures.ThreadPoolExecutor") as pool:
                 result = self.runtime.run(self.album, out=str(self.out), **options)
                 pool.assert_not_called()
+                self.assertEqual(result["song_concurrency"], 1)
                 self.assertEqual(result["succeeded_count"], len(self.ids))
+
+    def test_interrupt_does_not_start_waiting_tracks(self):
+        started = []
+        ready = threading.Barrier(3, timeout=5)
+        release = threading.Event()
+
+        def execute(ctx, **kwargs):
+            started.append(kwargs["adam_id"])
+            ready.wait()
+            release.wait(timeout=5)
+            return self.execute(ctx, **kwargs)
+
+        def interrupt(*args, **kwargs):
+            try:
+                ready.wait()
+                raise KeyboardInterrupt
+            finally:
+                release.set()
+
+        self.runtime._execute_track_with_fallback = execute
+        with patch("concurrent.futures.wait", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.runtime.run(self.album, out=str(self.out), song_concurrency=2)
+        self.assertCountEqual(started, self.ids[:2])
+
+    def test_unfinished_first_track_does_not_block_next_free_worker(self):
+        self.ids = ("101", "102", "103")
+        last_written = threading.Event()
+
+        def execute(ctx, **kwargs):
+            track_id = kwargs["adam_id"]
+            if track_id == "101" and not last_written.wait(timeout=5):
+                raise RuntimeError("free worker was not refilled")
+            _write_cover_sidecar(kwargs["target"], {"artwork_bytes": track_id.encode()}, ctx)
+            if track_id == "103":
+                last_written.set()
+            return self.execute(ctx, **kwargs)
+
+        self.runtime._execute_track_with_fallback = execute
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                out = self.out / str(batch)
+                options = dict(out=str(out), name_template="{title}", song_concurrency=2)
+                if batch:
+                    result = self.runtime.run_batch([self.album], **options)
+                else:
+                    result = self.runtime.run(self.album, **options)
+                self.assertEqual(result["failed"], [])
+                self.assertEqual(result["song_concurrency"], 2)
+                self.assertEqual((out / "cover.jpg").read_bytes(), b"103")
+                self.assertEqual([Path(t["output"]).name for t in result["succeeded"]],
+                                 ["Same.m4a", "Same (102).m4a", "Same (103).m4a"])
+
+    def test_invalid_concurrency_rejected_before_inspection(self):
+        for mode in ([], ["--dry-run"], ["--list-variants"]):
+            args = cli.build_parser().parse_args(["run", self.album, "--song-concurrency", "9", *mode])
+            with self.subTest(mode=mode), patch.object(Runtime, "create", return_value=self.runtime), \
+                 patch.object(cli, "_run_inspect") as inspect_run:
+                with self.assertRaisesRegex(ConfigError, "--song-concurrency"):
+                    args.func(args)
+                inspect_run.assert_not_called()
 
     def test_repeated_playlist_track_has_distinct_targets(self):
         self.ids = ("101",) * 3

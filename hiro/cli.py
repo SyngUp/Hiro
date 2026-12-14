@@ -1046,8 +1046,15 @@ def _run(args) -> int:
         kwargs['artwork_size'] = args.artwork_size
     if getattr(args, 'artwork_format', None) and args.artwork_format != DEFAULT_ARTWORK_FORMAT:
         kwargs['artwork_format'] = args.artwork_format
-    if getattr(args, 'song_concurrency', None) is not None and args.song_concurrency != 4:
-        kwargs['song_concurrency'] = args.song_concurrency
+    song_concurrency = getattr(args, 'song_concurrency', None)
+    if song_concurrency is not None and song_concurrency != 4:
+        try:
+            kwargs['song_concurrency'] = validate_concurrency(song_concurrency)
+        except ConfigError as exc:
+            raise ConfigError(
+                f'--song-concurrency must be between {MIN_CONCURRENCY} and {MAX_CONCURRENCY}',
+                song_concurrency=song_concurrency,
+            ) from exc
     if not getattr(args, 'fsync', True):
         kwargs['fsync'] = False
     if getattr(args, 'no_faststart', False):

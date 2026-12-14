@@ -2042,6 +2042,8 @@ class Runtime:
                     for pos, (track, track_dir) in enumerate(zip(selected, track_dirs), 1)
                 ]
 
+                ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
+
                 def _run_collection_item(pos, track, target):
                     self._renew_lease_if_needed(ctx)
                     _log.info(
@@ -2135,6 +2137,7 @@ class Runtime:
                 'succeeded': succeeded,
                 'failed': failed,
                 'concurrency': concurrency,
+                'song_concurrency': 1 if lease else song_concurrency,
                 'relogged_in': bool(ctx.get('relogged_in', False)),
                 'precheck': ctx.get('precheck'),
                 'lease': lease_summary,
@@ -3030,22 +3033,27 @@ class Runtime:
         try:
             if queue:
                 self._start_lease(ctx)
+
+            # Assign duplicate names before dispatch, just as for a single collection.
+            targets = []
+            for index, (_, adam_id, track_meta, kind) in enumerate(queue):
+                naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                item_playlist = queue_kinds[index] == 'playlist'
+                item_template = effective_template
+                if item_playlist and name_template is None:
+                    item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
+                targets.append(_unique_batch_target(
+                    queue_dirs[index], naming_track, item_template, used_names,
+                    playlist_index=queue_playlist_indices[index] if item_playlist else None,
+                    playlist_name=(queue_playlists[index] or None) if item_playlist else None,
+                ))
+            ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
+
             def _run_queue_item(pos, track_link, adam_id, track_meta, kind):
                 self._renew_lease_if_needed(ctx)
                 title = track_meta.title if track_meta is not None else ''
-                naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
-                item_kind = queue_kinds[pos - 1]
-                item_playlist = item_kind == 'playlist'
-                if item_playlist and name_template is None:
-                    item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
-                else:
-                    item_template = effective_template
-                with names_lock:
-                    target = _unique_batch_target(
-                        queue_dirs[pos - 1], naming_track, item_template, used_names,
-                        playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
-                        playlist_name=(queue_playlists[pos - 1] or None) if item_playlist else None,
-                    )
+                item_playlist = queue_kinds[pos - 1] == 'playlist'
+                target = targets[pos - 1]
                 _log.info(
                     'track {}/{}: id={}{} -> {}',
                     pos,
@@ -3094,7 +3102,6 @@ class Runtime:
                         'error': str(exc),
                     }
 
-            names_lock = threading.Lock()
             for state, payload in _run_song_jobs(
                 queue, _run_queue_item, song_concurrency=song_concurrency, lease=lease,
             ):
@@ -3216,6 +3223,7 @@ class Runtime:
             'succeeded': succeeded,
             'failed': failed,
             'concurrency': concurrency,
+            'song_concurrency': 1 if lease else song_concurrency,
             'relogged_in': bool(ctx.get('relogged_in', False)),
             'precheck': ctx.get('precheck'),
             'lease': lease_summary,
@@ -3233,12 +3241,30 @@ def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool):
             yield run_item(pos, *item)
         return
 
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
-    with ThreadPoolExecutor(max_workers=song_concurrency, thread_name_prefix='hiro-song') as pool:
-        pending = [pool.submit(run_item, pos, *item) for pos, item in enumerate(items, 1)]
-        for future in pending:
-            yield future.result()
+    # Only submit work for free slots. On Ctrl+C the remaining items have
+    # never entered the executor, so shutdown only waits for active tracks.
+    jobs = iter(enumerate(items, 1))
+    results: list[Any] = [None] * len(items)
+    pending: dict[Future, int] = {}
+    pool = ThreadPoolExecutor(max_workers=song_concurrency, thread_name_prefix='hiro-song')
+    try:
+        while True:
+            while len(pending) < song_concurrency:
+                job = next(jobs, None)
+                if job is None:
+                    break
+                pos, item = job
+                pending[pool.submit(run_item, pos, *item)] = pos
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future) - 1] = future.result()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    yield from results
 
 
 def _is_collection_link(link: StoreLink) -> bool:
@@ -3410,12 +3436,19 @@ def _write_cover_sidecar(path: Path, meta_info: dict, ctx: dict) -> str | None:
         return None
     sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
     try:
-        # Tracks in the same directory share one cover file.
-        with ctx.setdefault('cover_write_lock', threading.Lock()), sidecar.open('wb') as handle:
-            handle.write(data)
-            handle.flush()
-            if bool(ctx.get('fsync', True)):
-                os.fsync(handle.fileno())
+        # Preserve serial semantics: the last successful cover in input
+        # order wins, even if an earlier track finishes much later.
+        position = ctx.get('cover_positions', {}).get(path, 0)
+        with ctx.setdefault('cover_write_lock', threading.Lock()):
+            written = ctx.setdefault('written_cover_positions', {})
+            if written.get(sidecar, -1) > position:
+                return str(sidecar)
+            with sidecar.open('wb') as handle:
+                handle.write(data)
+                handle.flush()
+                if bool(ctx.get('fsync', True)):
+                    os.fsync(handle.fileno())
+            written[sidecar] = position
     except OSError as exc:
         _log.warning('cover sidecar write failed ({}): {}', sidecar, exc)
         return None
