@@ -66,20 +66,47 @@ def validate_account_material(
     return sids, android_id, mid
 
 
+def validate_account_fields(
+    x16: bytes | bytearray | memoryview,
+    context384: bytes | bytearray | memoryview,
+    mid60: bytes | bytearray | memoryview,
+) -> tuple[bytes, bytes, bytes]:
+    """Validate and normalize ``(x16, context384, mid60)`` account fields."""
+    if not isinstance(x16, (bytes, bytearray, memoryview)):
+        raise TypeError("x16 must be bytes-like")
+    if not isinstance(context384, (bytes, bytearray, memoryview)):
+        raise TypeError("context384 must be bytes-like")
+    if not isinstance(mid60, (bytes, bytearray, memoryview)):
+        raise TypeError("mid60 must be bytes-like")
+    x16_bytes = bytes(x16)
+    context = bytes(context384)
+    mid = bytes(mid60)
+    if len(x16_bytes) != 16:
+        raise ValueError(f"x16 must be 16 bytes, got {len(x16_bytes)}")
+    if len(context) != 384:
+        raise ValueError(f"context384 must be 384 bytes, got {len(context)}")
+    if len(mid) != 60:
+        raise ValueError(f"mid60 must be 60 bytes, got {len(mid)}")
+    return x16_bytes, context, mid
+
+
 @dataclass
 class ClassicSeedContext:
     """Instance-scoped Classic media seed inputs and thread-safe derivation cache."""
 
     account_material: tuple[bytes, str, bytes] | None = None
+    account_fields: tuple[bytes, bytes, bytes] | None = None
     fallback_seed: bytes | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
-    _cache: dict[tuple[bytes, str, bytes, int, int], bytes] = field(
+    _cache: dict[tuple[object, ...], bytes] = field(
         default_factory=dict, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
         if self.account_material is not None:
             self.account_material = validate_account_material(*self.account_material)
+        if self.account_fields is not None:
+            self.account_fields = validate_account_fields(*self.account_fields)
         if self.fallback_seed is not None:
             raw = bytes(self.fallback_seed)
             if len(raw) not in (384, 512):
@@ -88,15 +115,68 @@ class ClassicSeedContext:
 
     @property
     def has_account_material(self) -> bool:
-        """Return whether dynamic ``IC-Info.sids`` account material is bound."""
-        return self.account_material is not None
+        """Return whether dynamic account material or h3 account fields are bound."""
+        return self.account_material is not None or self.account_fields is not None
+
+    def set_account_fields(
+        self,
+        x16: bytes | bytearray | memoryview,
+        context384: bytes | bytearray | memoryview,
+        mid60: bytes | bytearray | memoryview,
+    ) -> None:
+        """Bind direct ``(x16, C384, mid60)`` account fields derived from h3."""
+        fields = validate_account_fields(x16, context384, mid60)
+        with self._lock:
+            self.account_fields = fields
+
+    def bind_subkeybag(
+        self,
+        subkeybag: bytes,
+        sbsync_plain: bytes,
+        *,
+        dsid: int,
+        mid18: bytes,
+        android_id: str,
+        mid60: bytes,
+    ) -> bool:
+        """Decrypt ``subkeybag`` and bind its h3 record2 fields; return whether full."""
+        from . import classic_keybag
+
+        result = classic_keybag.decrypt_subkeybag(
+            subkeybag, sbsync_plain, dsid, mid18,
+        )
+        fields = classic_keybag.derive_h3_account_fields(result["h3"], android_id)
+        if fields is None:
+            return False
+        self.set_account_fields(fields[0], fields[1], mid60)
+        return True
 
     def resolve_seed(self, sinf2_bytes: bytes) -> bytes | None:
         """Return the 384-byte seed for ``sinf2_bytes``, preferring dynamic derivation."""
-        if self.account_material is not None:
-            sids, android_id, mid60 = self.account_material
+        with self._lock:
+            fields = self.account_fields
+            material = self.account_material
+        if fields is not None:
+            x16, context384, mid60 = fields
+            meta10_raw, meta18_raw = parse_sinf2_metadata(sinf2_bytes)
+            key: tuple[object, ...] = (
+                "fields", x16, context384, mid60, meta10_raw, meta18_raw,
+            )
+            with self._lock:
+                cached = self._cache.get(key)
+            if cached is not None:
+                return cached
+            seed = derive_seed_for_account_fields(
+                x16, context384, mid60, sinf2_bytes,
+            )
+            with self._lock:
+                self._cache[key] = seed
+            return seed
+        if material is not None:
+            sids, android_id, mid60 = material
             meta10_raw, meta18_raw = parse_sinf2_metadata(sinf2_bytes)
             key = (
+                "sids",
                 hashlib.sha256(sids).digest(),
                 android_id,
                 hashlib.sha256(mid60).digest(),
@@ -148,6 +228,22 @@ def parse_sinf2_metadata(sinf2_bytes: bytes) -> tuple[int, int]:
     return meta10_raw, meta18_raw
 
 
+def derive_seed_for_account_fields(
+    x16: bytes,
+    context384: bytes,
+    mid60: bytes,
+    sinf2_bytes: bytes,
+) -> bytes:
+    """Derive the 384-byte Classic media VM seed from decoded account fields."""
+    from . import classic_seed_expand
+
+    x16_b, context_b, mid = validate_account_fields(x16, context384, mid60)
+    meta10_raw, meta18_raw = parse_sinf2_metadata(sinf2_bytes)
+    return classic_seed_expand.derive_seed(
+        x16_b, context_b, mid, meta10_raw, meta18_raw
+    )
+
+
 def derive_seed_for_sinf2(
     ic_info_sids: bytes,
     android_id: str,
@@ -155,15 +251,12 @@ def derive_seed_for_sinf2(
     sinf2_bytes: bytes,
 ) -> bytes:
     """Derive the 384-byte Classic media VM seed for ``sinf2_bytes``."""
-    from . import classic_seed_expand, classic_sids
+    from . import classic_sids
 
     if len(mid60) != 60:
         raise ValueError(f"mid60 must be 60 bytes, got {len(mid60)}")
     x16, context384 = classic_sids.derive_account_fields(ic_info_sids, android_id)
-    meta10_raw, meta18_raw = parse_sinf2_metadata(sinf2_bytes)
-    return classic_seed_expand.derive_seed(
-        x16, context384, bytes(mid60), meta10_raw, meta18_raw
-    )
+    return derive_seed_for_account_fields(x16, context384, mid60, sinf2_bytes)
 
 
 def set_account_material(

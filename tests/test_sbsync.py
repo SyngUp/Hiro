@@ -95,6 +95,37 @@ class SbsyncGenerationTests(unittest.TestCase):
         self.assertEqual(by_name['const_16b'], sbsync.TLV12_CONST16)
         self.assertEqual(by_name['const_12b'], sbsync.TLV13_CONST12)
 
+    def test_generate_bootstrap_sbsync_628_and_fixed_sentinels(self) -> None:
+        dsid = 0x1122334455667788
+        sync_type = SYNC_TYPE_TRACK
+        in60 = bytes((i * 3 + 1) & 0xFF for i in range(60))
+        machine_id18 = bytes((i * 5 + 2) & 0xFF for i in range(18))
+        context = bytes(range(12))
+        timestamp = 1796534400
+        nonce4 = bytes.fromhex('01020304')
+        tlv8 = bytes((i * 7 + 3) & 0xFF for i in range(48))
+        pkt = sbsync.generate_sbsync(
+            dsid=dsid, sync_type=sync_type, in60=in60,
+            machine_id18=machine_id18, context=context, tlv8=tlv8,
+            timestamp=timestamp, nonce4=nonce4, bootstrap=True,
+        )
+        self.assertEqual(len(pkt), 628)
+        dec = sbsync.decrypt_sbsync(pkt, dsid=dsid, machine_id18=machine_id18)
+        self.assertTrue(dec['header_ok'] and dec['mac_ok'])
+        self.assertEqual(len(dec['plaintext']), 592)
+        self.assertEqual(len(dec['tlvs']), 14)
+        for item in dec['tlvs']:
+            self.assertTrue(item['tag_ok'], msg=item['name'])
+            self.assertTrue(item['plen_ok'], msg=item['name'])
+            self.assertTrue(item['vlen_default_ok'], msg=item['name'])
+        by_name = {item['name']: item['val'] for item in dec['tlvs']}
+        self.assertEqual(by_name['sync_type'], struct.pack('>I', sync_type))
+        self.assertEqual(by_name['in_payload_60'], in60)
+        self.assertEqual(by_name['field_16b'], bytes(16))
+        self.assertEqual(by_name['prov_blob_103'], sbsync.BOOTSTRAP_TLV10)
+        self.assertEqual(by_name['fsi_expiry'], bytes(8))
+        self.assertEqual(by_name['const_12b'], bytes(4))
+
     def test_decrypt_detects_tampered_mac_or_body(self) -> None:
         in60 = bytes(range(60))
         mid18 = bytes((i + 1) for i in range(18))
@@ -378,7 +409,7 @@ class SubplaybackProductizeTests(unittest.TestCase):
             self.assertEqual(len(dispatch_bodies), 1)
             self.assertEqual(dispatch_bodies[0]['guid'], full_guid)
             self.assertNotIn('kbsync', dispatch_bodies[0])
-            self.assertEqual(len(base64.b64decode(dispatch_bodies[0]['sbsync'])), 708)
+            self.assertEqual(len(base64.b64decode(dispatch_bodies[0]['sbsync'])), 628)
 
 
 if __name__ == '__main__':

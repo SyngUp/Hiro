@@ -120,6 +120,7 @@ from .subplayback import (
     lease_stop,
     playlist_url as dispatch_playlist_url,
 )
+from . import subplayback as subplayback_mod
 from .tokens import scrape_developer_token
 from .urls import (
     DEFAULT_DIR_TEMPLATE,
@@ -1618,6 +1619,58 @@ class Runtime:
             'fps_cert': ctx.get('fps_cert_info'),
         }
 
+    def _bind_classic_subkeybag(
+        self, doc: dict, sbsync_packet: bytes | None, *, session, store_profile,
+    ) -> bool:
+        """Bind Classic account fields from a full subKeyBag returned by dispatch."""
+        seed_ctx = self.classic_seed_ctx
+        if seed_ctx is None or seed_ctx.has_account_material or sbsync_packet is None:
+            return False
+        from . import sbsync as sbsync_mod
+        from .subplayback import key_bag
+
+        bag = key_bag(doc)
+        if not bag:
+            return False
+        try:
+            mid18 = sbsync_mod.machine_id18_from_guid(getattr(store_profile, 'guid', ''))
+            dsid = int(session.dsid)
+            decrypted = sbsync_mod.decrypt_sbsync(
+                sbsync_packet, dsid=dsid, machine_id18=mid18,
+            )
+            if not decrypted['mac_ok']:
+                _log.warning('classic: ignoring subKeyBag from sbsync with invalid MAC')
+                return False
+            mid60 = bytes(store_profile.state.profile_data)
+            bound = seed_ctx.bind_subkeybag(
+                bag,
+                decrypted['plaintext'],
+                dsid=dsid,
+                mid18=mid18,
+                android_id=store_profile.android_id,
+                mid60=mid60,
+            )
+        except Exception as exc:  # noqa: BLE001 - optional import must not block playback
+            _log.warning(
+                'classic: ignoring subKeyBag account fields ({}: {})',
+                type(exc).__name__, exc,
+            )
+            return False
+        if bound:
+            _log.info('classic: imported account fields from subKeyBag')
+        else:
+            _log.debug('classic: partial subKeyBag carried no new account fields')
+        return bound
+
+    def _call_dispatch(self, client, session, store_profile, adam_id, *, bootstrap: bool) -> tuple[dict, bytes | None]:
+        """Call subPlaybackDispatch and capture the generated sbsync packet."""
+        subplayback_mod.prepare_dispatch_sbsync(bootstrap=bootstrap)
+        try:
+            doc = dispatch_document(client, session, store_profile, adam_id)
+        finally:
+            packet = subplayback_mod.consume_dispatch_sbsync()
+        return doc, packet
+
     def _execute_single_track(
         self,
         ctx: dict,
@@ -1656,8 +1709,17 @@ class Runtime:
                 if cookie_hdr:
                     cdn_headers['Cookie'] = cookie_hdr
 
+                seed_ctx = self.classic_seed_ctx
+                need_subkeybag = (
+                    seed_ctx is not None
+                    and not seed_ctx.has_account_material
+                    and seed_ctx.fallback_seed is None
+                )
                 try:
-                    doc = dispatch_document(client, session, store_profile, adam_id)
+                    doc, sbsync_packet = self._call_dispatch(
+                        client, session, store_profile, adam_id,
+                        bootstrap=need_subkeybag,
+                    )
                     if not amd_retried and is_amd_clock_retryable(doc):
                         amd_retried = True
                         _log.warning(
@@ -1665,7 +1727,10 @@ class Runtime:
                             doc.get('customerMessage') or 'AMD-Action',
                             adam_id,
                         )
-                        doc = dispatch_document(client, session, store_profile, adam_id)
+                        doc, sbsync_packet = self._call_dispatch(
+                            client, session, store_profile, adam_id,
+                            bootstrap=need_subkeybag,
+                        )
                 except (PlaylistError, FpsError) as exc:
                     failure_info = classify_session_failure(error=exc)
                     if failure_info is not None:
@@ -1675,6 +1740,11 @@ class Runtime:
                 hls_url = dispatch_hls_playlist_url(doc)
                 classic_assets = dispatch_classic_assets(doc)
                 if classic_assets and (link.kind in ('music-video', 'music-videos') or not hls_url):
+                    if need_subkeybag:
+                        self._bind_classic_subkeybag(
+                            doc, sbsync_packet, session=session,
+                            store_profile=store_profile,
+                        )
                     classic_result = self._try_execute_classic_assets(
                         ctx,
                         link=link,

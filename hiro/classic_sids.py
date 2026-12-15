@@ -871,20 +871,23 @@ def _decode_context384(raw, physical_base):
 
 
 @_lru_cache(maxsize=8)
-def _derive_account_fields_cached(sids: bytes, android_id: str) -> tuple[bytes, bytes]:
+def _derive_account_records_cached(
+    sids: bytes, android_id: str
+) -> tuple[tuple[tuple[bytes, bytes], ...], ...]:
     e, context = _eval_sids_record(sids, android_id)
     root = (e.mem.u(context + 0x50) - _ROOT_BIAS) & _U64
     if not root:
         raise ValueError('no decoded account record')
     record = e.mem.u(root + 8)
     seen_records = set()
-    results = set()
+    records: list[tuple[tuple[bytes, bytes], ...]] = []
     while record:
         if record in seen_records:
             raise ValueError('cyclic account record list')
         seen_records.add(record)
         descriptor = e.mem.u(record + 0x10)
         seen_descriptors = set()
+        fields: list[tuple[bytes, bytes]] = []
         while descriptor:
             if descriptor in seen_descriptors:
                 raise ValueError('cyclic seed descriptor list')
@@ -894,12 +897,43 @@ def _derive_account_fields_cached(sids: bytes, android_id: str) -> tuple[bytes, 
             cptr = (enc - _CTX_BIAS) & _U64
             raw = e.mem.read(cptr, 384)
             c384 = _decode_context384(raw, cptr)
-            results.add((x16, c384))
+            fields.append((x16, c384))
             descriptor = e.mem.u(descriptor + 0x38)
+        records.append(tuple(fields))
         record = e.mem.u(record + 0x88)
-    if len(results) != 1:
-        raise ValueError(f'expected one account field set, found {len(results)}')
-    return next(iter(results))
+    return tuple(records)
+
+
+def derive_account_records(
+    ic_info_sids: bytes, android_id: str
+) -> list[list[tuple[bytes, bytes]]]:
+    """Return per-record descriptor field lists from a sids-format snapshot."""
+    if not isinstance(ic_info_sids, (bytes, bytearray, memoryview)):
+        raise TypeError('ic_info_sids must be bytes-like')
+    if not isinstance(android_id, str):
+        raise TypeError('android_id must be str')
+    records = _derive_account_records_cached(bytes(ic_info_sids), android_id)
+    return [list(record) for record in records]
+
+
+def derive_h3_account_fields(h3: bytes, android_id: str) -> tuple[bytes, bytes] | None:
+    """Return record2 ``(x16, C384)`` from a decrypted h3 payload, or ``None``.
+
+    Full keybags carry the new account fields in their second record; partial
+    keybags leave that record empty so callers keep the existing snapshot.
+    """
+    records = derive_account_records(h3, android_id)
+    if len(records) < 2:
+        selected = records[0] if records else []
+    else:
+        selected = records[1]
+    if not selected:
+        return None
+    if len(selected) != 1:
+        raise ValueError(
+            f'expected one field set in h3 record2, found {len(selected)}'
+        )
+    return selected[0]
 
 
 def derive_account_fields(ic_info_sids: bytes, android_id: str) -> tuple[bytes, bytes]:
@@ -908,4 +942,8 @@ def derive_account_fields(ic_info_sids: bytes, android_id: str) -> tuple[bytes, 
         raise TypeError('ic_info_sids must be bytes-like')
     if not isinstance(android_id, str):
         raise TypeError('android_id must be str')
-    return _derive_account_fields_cached(bytes(ic_info_sids), android_id)
+    records = _derive_account_records_cached(bytes(ic_info_sids), android_id)
+    results = {field for record in records for field in record}
+    if len(results) != 1:
+        raise ValueError(f'expected one account field set, found {len(results)}')
+    return next(iter(results))

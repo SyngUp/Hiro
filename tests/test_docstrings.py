@@ -49,6 +49,7 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/backends/port.py",
     "hiro/ckc.py",
     "hiro/classic.py",
+    "hiro/classic_keybag.py",
     "hiro/classic_seed.py",
     "hiro/classic_seed_expand.py",
     "hiro/classic_sids.py",
