@@ -184,6 +184,9 @@ class CatalogTrack:
     artists: tuple[str, ...] = ()
     album_artists: tuple[str, ...] = ()
     is_compilation: bool = False
+    is_apple_digital_master: bool = False
+    album_content_rating: str | None = None
+    album_is_apple_digital_master: bool | None = None
 
     @property
     def year(self) -> str:
@@ -289,6 +292,8 @@ class CatalogTrack:
             data['artist_id'] = self.artist_id
         if self.is_compilation:
             data['is_compilation'] = True
+        if self.is_apple_digital_master:
+            data['is_apple_digital_master'] = True
         if self.duration_ms is not None:
             data['duration_ms'] = self.duration_ms
         if self.sample_rate is not None:
@@ -1149,6 +1154,16 @@ def _parse_amp_track_entry(
     copyright_text = str(parent.get('copyright') or first_album_attrs.get('copyright') or attrs.get('copyright') or '')
     record_label = str(parent.get('recordLabel') or first_album_attrs.get('recordLabel') or attrs.get('recordLabel') or '')
     upc = str(parent.get('upc') or first_album_attrs.get('upc') or attrs.get('upc') or '')
+    track_is_master = bool(attrs.get('isAppleDigitalMaster') or attrs.get('isMasteredForItunes'))
+    album_attrs = parent if parent else first_album_attrs
+    album_content_rating: str | None = (
+        _normalize_content_rating(album_attrs.get('contentRating')) if album_attrs else None
+    )
+    album_is_master: bool | None = (
+        bool(album_attrs.get('isMasteredForItunes') or album_attrs.get('isAppleDigitalMaster'))
+        if album_attrs
+        else None
+    )
 
     return CatalogTrack(
         adam_id=adam_id,
@@ -1180,6 +1195,9 @@ def _parse_amp_track_entry(
         artists=track_artists,
         album_artists=album_artists,
         is_compilation=is_compilation,
+        is_apple_digital_master=track_is_master,
+        album_content_rating=album_content_rating,
+        album_is_apple_digital_master=album_is_master,
     )
 
 
@@ -1497,6 +1515,7 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
     collection_release_date = ''
     collection_track_count = None
     collection_copyright = ''
+    collection_content_rating = ''
     collection_id = str(album_id)
     indexed: list[tuple[tuple[int, int, int], CatalogTrack]] = []
     for pos, row in enumerate(results):
@@ -1514,6 +1533,8 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
                 collection_release_date = str(row.get('releaseDate') or '')
             if not collection_copyright:
                 collection_copyright = str(row.get('copyright') or '')
+            if not collection_content_rating:
+                collection_content_rating = _normalize_content_rating(row.get('collectionExplicitness'))
             if row.get('collectionId') is not None and str(row.get('collectionId')).isdigit():
                 collection_id = str(row['collectionId'])
             if collection_track_count is None and isinstance(row.get('trackCount'), int):
@@ -1557,6 +1578,8 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
                 content_rating=_normalize_content_rating(row.get('trackExplicitness')),
                 album_id=str(raw_col_id) if raw_col_id is not None and str(raw_col_id).isdigit() else collection_id,
                 artist_id=str(raw_art_id) if raw_art_id is not None and str(raw_art_id).isdigit() else '',
+                album_content_rating=collection_content_rating,
+                album_is_apple_digital_master=False,
             ),
         ))
     indexed.sort(key=lambda pair: pair[0])
@@ -1717,6 +1740,11 @@ def fetch_itunes_lookup_song_metadata(http, adam_id: str, storefront: str = 'us'
             content_rating=_normalize_content_rating(row.get('trackExplicitness')),
             album_id=str(raw_col_id) if raw_col_id is not None and str(raw_col_id).isdigit() else '',
             artist_id=str(raw_art_id) if raw_art_id is not None and str(raw_art_id).isdigit() else '',
+            album_content_rating=(
+                _normalize_content_rating(row.get('collectionExplicitness'))
+                if row.get('collectionExplicitness') is not None
+                else None
+            ),
         )
     raise PlaylistError('lookup song API returned no track row', id=str(adam_id))
 

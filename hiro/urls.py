@@ -20,13 +20,16 @@ DEFAULT_PLAYLIST_NAME_TEMPLATE = '{playlist_index:02d}. {artist} - {title}'
 DEFAULT_DIR_TEMPLATE = '{album_artist}/{album}'
 DEFAULT_PLAYLIST_DIR_TEMPLATE = 'playlists/{playlist}'
 DEFAULT_DISC_DIR_TEMPLATE = ''
+DEFAULT_EXPLICIT_TAG = '[E]'
+DEFAULT_CLEAN_TAG = '[C]'
+DEFAULT_APPLE_MASTER_TAG = '[M]'
 NAME_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
     'track', 'track_total', 'disc', 'disc_total',
     'year', 'release_date', 'id', 'adam_id', 'album_id', 'artist_id',
     'genre', 'label', 'record_label', 'publisher', 'copyright', 'upc', 'isrc',
     'playlist_index', 'playlist', 'playlist_artist',
-    'codec', 'quality',
+    'codec', 'quality', 'tag',
 })
 DIR_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
@@ -34,12 +37,14 @@ DIR_TEMPLATE_FIELDS = frozenset({
     'year', 'release_date', 'id', 'adam_id', 'album_id', 'artist_id',
     'genre', 'label', 'record_label', 'publisher', 'copyright', 'upc', 'isrc',
     'playlist', 'playlist_artist',
-    'codec', 'quality',
+    'codec', 'quality', 'tag',
 })
 STREAM_TEMPLATE_FIELDS = frozenset({'codec', 'quality'})
+DEFERRED_TEMPLATE_FIELDS = frozenset({'codec', 'quality', 'tag'})
 DISC_DIR_TEMPLATE_FIELDS = frozenset({'disc', 'disc_total'})
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WHITESPACE_RE = re.compile(r'\s+')
+_DUP_DASH_SEP_RE = re.compile(r'\s+-(?:\s+-)+\s+')
 _WINDOWS_RESERVED_NAMES = frozenset({
     'CON', 'PRN', 'AUX', 'NUL',
     *(f'COM{i}' for i in range(1, 10)),
@@ -382,6 +387,19 @@ def template_uses_stream_fields(template: str | None) -> bool:
         return False
 
 
+def template_uses_deferred_fields(template: str | None) -> bool:
+    """Return True when a template references fields that dispatch/stream resolution can populate."""
+    if not isinstance(template, str) or not template:
+        return False
+    try:
+        return any(
+            field_name in DEFERRED_TEMPLATE_FIELDS
+            for _literal, field_name, _format_spec, _conv in Formatter().parse(template)
+        )
+    except ValueError:
+        return False
+
+
 def _format_sample_rate_khz(sample_rate: int) -> str:
     if sample_rate % 1000 == 0:
         return f'{sample_rate // 1000}kHz'
@@ -496,6 +514,88 @@ def stream_template_tags(variant: Any = None, *, classic_asset: Any = None) -> t
     return '', ''
 
 
+def validate_template_tag(value: str, *, option: str = 'tag') -> str:
+    """Validate an optional template badge label such as ``[E]``, ``[C]``, or ``[M]``."""
+    if not isinstance(value, str):
+        raise ConfigError(f'invalid {option}: expected a string', option=option, value=value)
+    cleaned = value.strip()
+    if not cleaned:
+        return ''
+    if '/' in cleaned or '\\' in cleaned or any(ord(ch) < 32 for ch in cleaned):
+        raise ConfigError(
+            f'{option} must not contain path separators or control characters',
+            option=option,
+            value=value,
+        )
+    if cleaned in ('.', '..'):
+        raise ConfigError(f'{option} must not be "." or ".."', option=option, value=value)
+    return cleaned
+
+
+def format_content_tag(
+    *,
+    content_rating: str = '',
+    is_apple_digital_master: bool = False,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
+) -> str:
+    """Build the ``{tag}`` string from Apple Digital Master and Explicit/Clean metadata."""
+    master_label = validate_template_tag(apple_master_tag, option='apple_master_tag')
+    explicit_label = validate_template_tag(explicit_tag, option='explicit_tag')
+    clean_label = validate_template_tag(clean_tag, option='clean_tag')
+    parts: list[str] = []
+    if is_apple_digital_master and master_label:
+        parts.append(master_label)
+    rating = str(content_rating or '').strip().lower()
+    if rating in ('explicit', '1') and explicit_label:
+        parts.append(explicit_label)
+    elif rating in ('clean', 'cleaned', '2') and clean_label:
+        parts.append(clean_label)
+    return ' '.join(parts)
+
+
+def _resolve_track_tag(
+    track: Any,
+    *,
+    use_album: bool,
+    tag: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
+) -> str:
+    if tag is not None:
+        return str(tag).strip()
+
+    def _get(name: str, default: Any = None) -> Any:
+        if isinstance(track, dict):
+            return track.get(name, default)
+        return getattr(track, name, default)
+
+    direct = _get('tag', None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+
+    if use_album:
+        raw_rating = _get('album_content_rating', None)
+        if raw_rating is None:
+            raw_rating = _get('content_rating', '')
+        raw_master = _get('album_is_apple_digital_master', None)
+        if raw_master is None:
+            raw_master = _get('is_apple_digital_master', False)
+    else:
+        raw_rating = _get('content_rating', '')
+        raw_master = _get('is_apple_digital_master', False)
+
+    return format_content_tag(
+        content_rating=str(raw_rating or ''),
+        is_apple_digital_master=bool(raw_master),
+        explicit_tag=explicit_tag,
+        clean_tag=clean_tag,
+        apple_master_tag=apple_master_tag,
+    )
+
+
 def _extract_template_values(
     track,
     *,
@@ -504,6 +604,11 @@ def _extract_template_values(
     playlist_artist: str | None = None,
     codec: str | None = None,
     quality: str | None = None,
+    tag: str | None = None,
+    use_album_tag: bool = False,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> dict:
     def _get(name: str, default=''):
         if name == 'playlist_index' and playlist_index is not None:
@@ -544,6 +649,14 @@ def _extract_template_values(
     adam_id = str(_get('adam_id', '') or _get('id', '') or '').strip()
     codec_val = str(_get('codec', '') or '').strip()
     quality_val = str(_get('quality', '') or '').strip()
+    tag_val = _resolve_track_tag(
+        track,
+        use_album=use_album_tag,
+        tag=tag,
+        explicit_tag=explicit_tag,
+        clean_tag=clean_tag,
+        apple_master_tag=apple_master_tag,
+    )
     return {
         'title': title,
         'artist': artist,
@@ -571,6 +684,7 @@ def _extract_template_values(
         'playlist_index': _get('playlist_index', None),
         'codec': codec_val,
         'quality': quality_val,
+        'tag': tag_val,
         '_album_fallback_playlist': playlist or album,
     }
 
@@ -625,6 +739,10 @@ def format_dir_name(
     playlist_artist: str | None = None,
     codec: str | None = None,
     quality: str | None = None,
+    tag: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> str:
     """Render a sanitized relative directory path from metadata and a --dir-template pattern."""
     tmpl = validate_dir_template(template)
@@ -634,6 +752,11 @@ def format_dir_name(
         playlist_artist=playlist_artist,
         codec=codec,
         quality=quality,
+        tag=tag,
+        use_album_tag=True,
+        explicit_tag=explicit_tag,
+        clean_tag=clean_tag,
+        apple_master_tag=apple_master_tag,
     )
     values['playlist'] = values['_album_fallback_playlist']
     pieces: list[str] = []
@@ -662,17 +785,19 @@ def format_dir_name(
                 template=tmpl,
             ) from exc
     rendered = ''.join(pieces)
-    segments = [sanitize_filename(part) for part in rendered.split('/')]
+    segments = [sanitize_filename(_clean_template_separators(part)) for part in rendered.split('/')]
     return '/'.join(part for part in segments if part)
 
 
 def _clean_template_separators(text: str) -> str:
     out = _WHITESPACE_RE.sub(' ', text).strip()
+    out = _DUP_DASH_SEP_RE.sub(' - ', out)
     while out.startswith('- ') or out.startswith(' -'):
         out = out.lstrip(' -')
     while out.endswith(' -') or out.endswith('- '):
         out = out.rstrip(' -')
-    return out.strip()
+    out = out.strip()
+    return '' if out == '-' else out
 
 
 def format_track_filename(
@@ -685,6 +810,10 @@ def format_track_filename(
     playlist_artist: str | None = None,
     codec: str | None = None,
     quality: str | None = None,
+    tag: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> str:
     """Render a safe track filename from metadata and a --name-template pattern."""
     tmpl = validate_name_template(template)
@@ -695,6 +824,11 @@ def format_track_filename(
         playlist_artist=playlist_artist,
         codec=codec,
         quality=quality,
+        tag=tag,
+        use_album_tag=False,
+        explicit_tag=explicit_tag,
+        clean_tag=clean_tag,
+        apple_master_tag=apple_master_tag,
     )
     adam_id = values['adam_id']
     kind = str((track.get('kind', 'songs') if isinstance(track, dict) else getattr(track, 'kind', 'songs')) or 'songs')

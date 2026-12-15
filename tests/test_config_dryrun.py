@@ -651,6 +651,87 @@ class DryRunAndListVariantsTests(unittest.TestCase):
                 self.assertEqual(Path(payload["tracks"][0]["output"]), out_dir / Path(expected_rel))
                 self.assertFalse(out_dir.exists())
 
+    def test_dry_run_resolves_content_tag_with_custom_badge_flags(self) -> None:
+        class _RatedInspectWorld(_InspectWorld):
+            def __call__(self, url: str, body: bytes, headers: dict, method: str):
+                if "/v1/catalog/" in url and "/albums/999" in url:
+                    doc = {
+                        "data": [{
+                            "id": "999",
+                            "type": "albums",
+                            "attributes": {
+                                "name": "Demo Album",
+                                "artistName": "Demo Artist",
+                                "trackCount": 2,
+                                "contentRating": "explicit",
+                                "isMasteredForItunes": True,
+                            },
+                            "relationships": {
+                                "tracks": {
+                                    "data": [
+                                        {
+                                            "id": "101",
+                                            "type": "songs",
+                                            "attributes": {
+                                                "name": "First Song",
+                                                "artistName": "Demo Artist",
+                                                "albumName": "Demo Album",
+                                                "trackNumber": 1,
+                                                "discNumber": 1,
+                                                "contentRating": "explicit",
+                                                "isAppleDigitalMaster": True,
+                                            },
+                                        },
+                                        {
+                                            "id": "102",
+                                            "type": "songs",
+                                            "attributes": {
+                                                "name": "Clean Interlude",
+                                                "artistName": "Demo Artist",
+                                                "albumName": "Demo Album",
+                                                "trackNumber": 2,
+                                                "discNumber": 1,
+                                                "contentRating": "clean",
+                                                "isAppleDigitalMaster": False,
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                        }],
+                    }
+                    return _FakeResp(200, json.dumps(doc).encode("utf-8"))
+                return super().__call__(url, body, headers, method)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            out_dir = root / "out"
+            state_dir.mkdir()
+            stub_rt = _make_fake_runtime(state_dir, _RatedInspectWorld())
+            out_buf = io.StringIO()
+            with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main([
+                    "run",
+                    "https://music.apple.com/us/album/demo/999",
+                    "-o", str(out_dir),
+                    "--state", str(state_dir),
+                    "--dir-template", "{album_artist}/{album} {tag} [{codec}]",
+                    "--name-template", "{disc}-{track:02d} {title} {tag}",
+                    "--apple-master-tag", "",
+                    "--dry-run",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(
+            Path(payload["tracks"][0]["output"]),
+            out_dir / "Demo Artist" / "Demo Album [E] [ALAC]" / "1-01 First Song [E].m4a",
+        )
+        self.assertEqual(
+            Path(payload["tracks"][1]["output"]),
+            out_dir / "Demo Artist" / "Demo Album [E] [ALAC]" / "1-02 Clean Interlude [C].m4a",
+        )
+
     def test_print_json_survives_non_utf8_legacy_stdout(self) -> None:
         raw = io.BytesIO()
         wrapped = io.TextIOWrapper(raw, encoding="gbk", errors="strict")

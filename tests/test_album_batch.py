@@ -576,7 +576,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(
                 Path(single_res['output']),
-                fallback_out / 'AAC' / '256kbps' / '1001.m4a',
+                fallback_out / 'AAC' / '256kbps' / 'Song 1001.m4a',
             )
             self.assertTrue(Path(single_res['output']).is_file())
             self.assertEqual(sorted(p.name for p in fallback_out.iterdir()), ['AAC'])
@@ -601,6 +601,123 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             for item in batch_res['succeeded']:
                 self.assertEqual(Path(item['output']).parent, expected_pl_dir)
                 self.assertTrue(Path(item['output']).is_file())
+
+    @with_fixed_spc(SPCK, SEED)
+    def test_album_download_applies_album_and_track_content_tags(self) -> None:
+        class _RatedBatchWorld(BatchMockWorld):
+            def __call__(self, url: str, body: bytes, headers: dict, method: str):
+                if '/v1/catalog/' in url and '/albums/9000' in url:
+                    payload = {
+                        'data': [{
+                            'id': '9000',
+                            'attributes': {
+                                'name': 'Demo Album',
+                                'artistName': 'Demo Artist',
+                                'contentRating': 'explicit',
+                                'isMasteredForItunes': True,
+                            },
+                            'relationships': {
+                                'tracks': {
+                                    'data': [
+                                        {
+                                            'id': '1001',
+                                            'type': 'songs',
+                                            'attributes': {
+                                                'name': 'Track One',
+                                                'trackNumber': 1,
+                                                'discNumber': 1,
+                                                'contentRating': 'explicit',
+                                                'isAppleDigitalMaster': True,
+                                            },
+                                        },
+                                        {
+                                            'id': '1002',
+                                            'type': 'songs',
+                                            'attributes': {
+                                                'name': 'Track Two',
+                                                'trackNumber': 2,
+                                                'discNumber': 1,
+                                                'isAppleDigitalMaster': False,
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                        }],
+                    }
+                    return FakeResponse(200, json.dumps(payload).encode('utf-8'))
+                return super().__call__(url, body, headers, method)
+
+        world = _RatedBatchWorld()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = self._make_runtime(root, world)
+            out_dir = root / 'out'
+            res = rt.run(
+                'https://music.apple.com/jp/album/demo/9000',
+                quality='alac',
+                out=str(out_dir),
+                dir_template='{album} {tag} [{codec}]',
+                name_template='{disc}-{track:02d} {title} {tag}',
+                embed_metadata=False,
+                embed_artwork=False,
+                fetch_lyrics=False,
+                faststart=False,
+                alac_repair=False,
+                skip_precheck=True,
+            )
+            self.assertEqual(res['succeeded_count'], 2)
+            expected_dir = out_dir / 'Demo Album [M] [E] [ALAC]'
+            self.assertEqual(Path(res['output_dir']), expected_dir)
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ['Demo Album [M] [E] [ALAC]'])
+            outputs = [Path(item['output']) for item in res['succeeded']]
+            self.assertEqual(outputs, [
+                expected_dir / '1-01 Track One [M] [E].m4a',
+                expected_dir / '1-02 Track Two.m4a',
+            ])
+            for path in outputs:
+                self.assertTrue(path.is_file())
+
+            # When catalog omits contentRating but dispatch provides explicit=1,
+            # actual downloads resolve {tag} from merged dispatch metadata just like --dry-run.
+            class _DispatchRatedWorld(BatchMockWorld):
+                def __call__(self, url: str, body: bytes, headers: dict, method: str):
+                    if url.endswith('/subPlaybackDispatch'):
+                        req_doc = plistlib.loads(body)
+                        adam_id = str(req_doc.get('salableAdamId'))
+                        doc = {
+                            'status': 0,
+                            'songList': [{
+                                'songId': int(adam_id),
+                                'mp-hls-playlist-url': f'https://cdn.example/{adam_id}/master.m3u8',
+                                'metadata': {'itemName': f'Song {adam_id}', 'explicit': 1},
+                            }],
+                        }
+                        return FakeResponse(200, plistlib.dumps(doc))
+                    return super().__call__(url, body, headers, method)
+
+            disp_rt = self._make_runtime(root / 'disp_state', _DispatchRatedWorld())
+            for label, tmpl, expected_name in (
+                ('tag_only', '{title} {tag}', 'Track One [E].m4a'),
+                ('tag_and_codec', '{title} {tag} {codec}', 'Track One [E] ALAC.m4a'),
+            ):
+                disp_out = root / f'disp_{label}'
+                disp_res = disp_rt.run(
+                    'https://music.apple.com/jp/album/demo/9000',
+                    quality='alac',
+                    out=str(disp_out),
+                    tracks='1',
+                    name_template=tmpl,
+                    embed_metadata=False,
+                    embed_artwork=False,
+                    fetch_lyrics=False,
+                    faststart=False,
+                    alac_repair=False,
+                    skip_precheck=True,
+                )
+                self.assertEqual(disp_res['succeeded_count'], 1)
+                self.assertEqual(Path(disp_res['succeeded'][0]['output']).name, expected_name)
+                self.assertTrue(Path(disp_res['succeeded'][0]['output']).is_file())
 
 
 class CliBatchAndNetOptionsTests(unittest.TestCase):
