@@ -603,6 +603,25 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
                 self.assertTrue(Path(item['output']).is_file())
 
     @with_fixed_spc(SPCK, SEED)
+    def test_dispatch_only_batch_keeps_video_extension_in_dry_run_and_download(self) -> None:
+        urls = ['https://music.apple.com/jp/music-video/demo/1001', 'https://music.apple.com/jp/song/demo/1002']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = self._make_runtime(root, BatchMockWorld())
+            template = '{title} {tag} {codec}'
+            stdout = io.StringIO()
+            with patch.object(Runtime, 'create', return_value=rt), contextlib.redirect_stdout(stdout):
+                rc = cli.main(['run', *urls, '-o', tmp, '--state', str(root / 'state'),
+                               '--name-template', template, '--dry-run'])
+            self.assertEqual(rc, 0)
+            planned = json.loads(stdout.getvalue())['tracks']
+            result = rt.run_batch(urls, out=tmp, name_template=template, skip_precheck=True)
+            self.assertEqual(result['failed'], [])
+            for tracks in (planned, result['succeeded']):
+                self.assertEqual([Path(t['output']).name for t in tracks],
+                                 ['Song 1001 ALAC.mp4', 'Song 1002 ALAC.m4a'])
+
+    @with_fixed_spc(SPCK, SEED)
     def test_album_download_applies_album_and_track_content_tags(self) -> None:
         class _RatedBatchWorld(BatchMockWorld):
             def __call__(self, url: str, body: bytes, headers: dict, method: str):

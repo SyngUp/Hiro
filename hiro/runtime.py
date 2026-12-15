@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Protocol, cast
@@ -2155,7 +2155,7 @@ class Runtime:
                 if overwrite and not needs_stream_tags:
                     ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
 
-                def _run_collection_item(pos, track, target):
+                def _run_collection_item(pos, track, target, *, reserve):
                     self._renew_lease_if_needed(ctx)
                     resolved_holder: list[Path] = []
                     resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
@@ -2184,7 +2184,7 @@ class Runtime:
                                 explicit_tag=explicit_tag, clean_tag=clean_tag,
                                 apple_master_tag=apple_master_tag,
                             )
-                            with _run_lock(ctx, 'target_path_lock'):
+                            with reserve(pos):
                                 resolved = _unique_batch_target(
                                     t_dir, naming_track, track_template, used_names,
                                     playlist_index=pos if is_playlist_collection else None,
@@ -2263,7 +2263,7 @@ class Runtime:
 
                 for state, payload in _run_song_jobs(
                     list(zip(selected, targets)), _run_collection_item,
-                    song_concurrency=song_concurrency, lease=lease,
+                    song_concurrency=song_concurrency, lease=lease, ordered_targets=needs_stream_tags,
                 ):
                     (succeeded if state == 'ok' else failed).append(payload)
             finally:
@@ -3332,7 +3332,7 @@ class Runtime:
                 targets = [out_dir] * len(queue)
             else:
                 for index, (_, adam_id, track_meta, kind) in enumerate(queue):
-                    naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                    naming_track = _batch_naming_track(track_meta, adam_id, kind)
                     item_playlist = queue_kinds[index] == 'playlist'
                     item_template = effective_template
                     if item_playlist and name_template is None:
@@ -3347,7 +3347,7 @@ class Runtime:
             if overwrite and not batch_needs_stream_tags:
                 ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
 
-            def _run_queue_item(pos, track_link, adam_id, track_meta, kind):
+            def _run_queue_item(pos, track_link, adam_id, track_meta, kind, *, reserve):
                 self._renew_lease_if_needed(ctx)
                 title = track_meta.title if track_meta is not None else ''
                 item_kind = queue_kinds[pos - 1]
@@ -3356,7 +3356,6 @@ class Runtime:
                 resolved_holder: list[Path] = []
                 resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
                 if batch_needs_stream_tags:
-                    base_naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
                     item_template = effective_template
                     if item_playlist and name_template is None:
                         item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
@@ -3368,7 +3367,7 @@ class Runtime:
                         quality_tag: str,
                         resolved_track: CatalogTrack | None = None,
                     ) -> Path:
-                        naming_track = resolved_track if resolved_track is not None else base_naming_track
+                        naming_track = _batch_naming_track(resolved_track or track_meta, adam_id, kind)
                         t_dir = _track_output_dir(
                             out_dir, naming_track, item_kind,
                             is_default=is_default_layout, dir_template=dir_template,
@@ -3379,7 +3378,7 @@ class Runtime:
                             explicit_tag=explicit_tag, clean_tag=clean_tag,
                             apple_master_tag=apple_master_tag,
                         )
-                        with _run_lock(ctx, 'target_path_lock'):
+                        with reserve(pos):
                             resolved = _unique_batch_target(
                                 t_dir, naming_track, item_template, used_names,
                                 playlist_index=item_playlist_index,
@@ -3454,6 +3453,7 @@ class Runtime:
 
             for state, payload in _run_song_jobs(
                 queue, _run_queue_item, song_concurrency=song_concurrency, lease=lease,
+                ordered_targets=batch_needs_stream_tags,
             ):
                 (succeeded if state == 'ok' else failed).append(payload)
             if batch_needs_stream_tags and playlist_collections:
@@ -3609,14 +3609,47 @@ class Runtime:
         }
 
 
-def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool):
+def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool, ordered_targets: bool):
     """Yield results in input order. Lease renewals must stay serial."""
     if lease or song_concurrency == 1 or len(items) <= 1:
         for pos, item in enumerate(items, 1):
-            yield run_item(pos, *item)
+            yield run_item(pos, *item, reserve=nullcontext)
         return
 
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+    # Dispatch and downloads run concurrently. Only the filename reservation
+    # must follow input order so collisions match the serial dry-run.
+    condition = threading.Condition()
+    next_pos = 1
+    finished: set[int] = set()
+
+    def advance(pos):
+        nonlocal next_pos
+        if pos < next_pos:
+            return
+        finished.add(pos)
+        while next_pos in finished:
+            finished.remove(next_pos)
+            next_pos += 1
+        condition.notify_all()
+
+    @contextmanager
+    def reserve(pos):
+        with condition:
+            condition.wait_for(lambda: pos <= next_pos)
+            yield
+            advance(pos)
+
+    def run(pos, *item):
+        try:
+            return run_item(pos, *item, reserve=reserve)
+        finally:
+            # A failed dispatch must free its worker even if an earlier track
+            # has not reached the resolver yet.
+            if ordered_targets:
+                with condition:
+                    advance(pos)
 
     # Only submit work for free slots. On Ctrl+C the remaining items have
     # never entered the executor, so shutdown only waits for active tracks.
@@ -3631,7 +3664,7 @@ def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool):
                 if job is None:
                     break
                 pos, item = job
-                pending[pool.submit(run_item, pos, *item)] = pos
+                pending[pool.submit(run, pos, *item)] = pos
             if not pending:
                 break
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
@@ -4062,6 +4095,15 @@ def _track_filename(
             apple_master_tag=apple_master_tag,
         )
     return f'{adam_id}{ext}'
+
+
+def _batch_naming_track(track: CatalogTrack | None, adam_id: str, kind: str) -> CatalogTrack:
+    """Dispatch-only metadata defaults to songs even for a music-video link."""
+    if track is None:
+        return CatalogTrack(adam_id=adam_id, kind=kind)
+    if kind in ('music-video', 'music-videos') and track.kind != kind:
+        return replace(track, kind=kind)
+    return track
 
 
 def _unique_batch_target(

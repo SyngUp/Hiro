@@ -44,7 +44,6 @@ DEFERRED_TEMPLATE_FIELDS = frozenset({'codec', 'quality', 'tag'})
 DISC_DIR_TEMPLATE_FIELDS = frozenset({'disc', 'disc_total'})
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WHITESPACE_RE = re.compile(r'\s+')
-_DUP_DASH_SEP_RE = re.compile(r'\s+-(?:\s+-)+\s+')
 _WINDOWS_RESERVED_NAMES = frozenset({
     'CON', 'PRN', 'AUX', 'NUL',
     *(f'COM{i}' for i in range(1, 10)),
@@ -759,11 +758,21 @@ def format_dir_name(
         apple_master_tag=apple_master_tag,
     )
     values['playlist'] = values['_album_fallback_playlist']
+    rendered = _render_template(tmpl, values, directory=True)
+    segments = [sanitize_filename(part) for part in rendered.split('/')]
+    return '/'.join(part for part in segments if part)
+
+
+def _render_template(tmpl: str, values: dict, *, directory: bool) -> str:
+    """Remove a separator next to an empty field only from template literals."""
     pieces: list[str] = []
+    trim_next = False
     for literal, field_name, format_spec, conv in Formatter().parse(tmpl):
-        if literal:
-            pieces.append(literal)
+        if trim_next:
+            literal = re.sub(r'^\s+-(?:\s+|(?=/|$))', ' ', literal)
+            trim_next = False
         if field_name is None:
+            pieces.append(literal)
             continue
         val = values.get(field_name, '')
         if val is None:
@@ -778,26 +787,20 @@ def format_dir_name(
         elif conv == 'a':
             val = ascii(val)
         try:
-            pieces.append(sanitize_filename(str(format(val, format_spec or ''))))
+            value = format(val, format_spec or '')
         except (ValueError, TypeError) as exc:
+            option = '--dir-template' if directory else '--name-template'
             raise ConfigError(
-                f'invalid format specifier {{{field_name}:{format_spec}}} in --dir-template: {exc}',
+                f'invalid format specifier {{{field_name}:{format_spec}}} in {option}: {exc}',
                 template=tmpl,
             ) from exc
-    rendered = ''.join(pieces)
-    segments = [sanitize_filename(_clean_template_separators(part)) for part in rendered.split('/')]
-    return '/'.join(part for part in segments if part)
-
-
-def _clean_template_separators(text: str) -> str:
-    out = _WHITESPACE_RE.sub(' ', text).strip()
-    out = _DUP_DASH_SEP_RE.sub(' - ', out)
-    while out.startswith('- ') or out.startswith(' -'):
-        out = out.lstrip(' -')
-    while out.endswith(' -') or out.endswith('- '):
-        out = out.rstrip(' -')
-    out = out.strip()
-    return '' if out == '-' else out
+        if directory:
+            value = sanitize_filename(value)
+        if not value.strip() and (field_name == 'tag' or not directory):
+            literal, removed = re.subn(r'(?:\s+|(?<=/)|^)-\s+$', ' ', literal)
+            trim_next = not removed
+        pieces.extend((literal, value))
+    return ''.join(pieces)
 
 
 def format_track_filename(
@@ -864,32 +867,7 @@ def format_track_filename(
         effective_tmpl = tmpl
         if tmpl == DEFAULT_PLAYLIST_NAME_TEMPLATE and playlist_index_int is None:
             effective_tmpl = '{artist} - {title}'
-        pieces: list[str] = []
-        for literal, field_name, format_spec, conv in Formatter().parse(effective_tmpl):
-            if literal:
-                pieces.append(literal)
-            if field_name is None:
-                continue
-            val = values[field_name]
-            if val is None:
-                if format_spec and any(ch in format_spec for ch in 'dxXob'):
-                    val = 0
-                else:
-                    val = ''
-            if conv == 's':
-                val = str(val)
-            elif conv == 'r':
-                val = repr(val)
-            elif conv == 'a':
-                val = ascii(val)
-            try:
-                pieces.append(format(val, format_spec or ''))
-            except (ValueError, TypeError) as exc:
-                raise ConfigError(
-                    f'invalid format specifier {{{field_name}:{format_spec}}} in --name-template: {exc}',
-                    template=tmpl,
-                ) from exc
-        rendered = _clean_template_separators(''.join(pieces))
+        rendered = _render_template(effective_tmpl, values, directory=False)
 
     stem = sanitize_filename(rendered)
     if not stem:

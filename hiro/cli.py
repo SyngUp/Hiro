@@ -47,6 +47,7 @@ from .runtime import (
     MediaOutputs,
     Runtime,
     _LoggingHttpProxy,
+    _batch_naming_track,
     _is_collection_link,
     _is_directory_output,
     _merge_catalog_tracks,
@@ -785,7 +786,7 @@ def _run_inspect(
                 else:
                     codec_tag, quality_tag = stream_template_tags(classic_asset=chosen_asset)
                     if is_collection_or_batch:
-                        naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                        naming_track = _batch_naming_track(merged, adam_id, kind)
                         assert out_dir is not None
                         item_kind = queue_kinds[pos - 1]
                         item_playlist = item_kind == 'playlist'
@@ -904,7 +905,7 @@ def _run_inspect(
                     raise PlaylistError('no variant matches the requested quality', quality=quality)
                 codec_tag, quality_tag = stream_template_tags(selected_variant)
                 if is_collection_or_batch:
-                    naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                    naming_track = _batch_naming_track(merged, adam_id, kind)
                     assert out_dir is not None
                     item_kind = queue_kinds[pos - 1]
                     item_playlist = item_kind == 'playlist'

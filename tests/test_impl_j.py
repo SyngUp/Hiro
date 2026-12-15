@@ -68,6 +68,16 @@ class DirTemplateTests(unittest.TestCase):
     def test_dir_template_missing_fields_yield_empty(self) -> None:
         self.assertEqual(format_dir_name(CatalogTrack(adam_id='1')), '')
 
+    def test_empty_badge_only_removes_template_separators(self) -> None:
+        for name in ('-', '- (Deluxe)', 'X - - Y', 'X -'):
+            with self.subTest(name=name):
+                track = CatalogTrack(adam_id='1', artist='Band', album=name, title=name)
+                self.assertEqual(format_dir_name(track), f'Band/{name}')
+                self.assertEqual(format_dir_name(track, template='{artist}/{album} - {tag}'), f'Band/{name}')
+                self.assertEqual(format_dir_name(track, template='{artist}/- {tag}/{album}'), f'Band/{name}')
+                self.assertEqual(format_track_filename(track, template='{title}'), f'{name}.m4a')
+                self.assertEqual(format_track_filename(track, template='{tag} - {title}'), f'{name}.m4a')
+
     def test_validate_dir_template(self) -> None:
         self.assertEqual(validate_dir_template('{artist}/{album}'), '{artist}/{album}')
         for bad in ('../{album}', '/{album}', 'a\\b', '{unknown}', ''):

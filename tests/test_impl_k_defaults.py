@@ -209,6 +209,41 @@ class CollectionConcurrencyTests(unittest.TestCase):
                 self.assertEqual(result["song_concurrency"], 1)
                 self.assertEqual(result["succeeded_count"], len(self.ids))
 
+    def test_deferred_names_follow_input_order_even_after_dispatch_failure(self):
+        self.ids = ("101", "102", "103")
+        third_ready = threading.Event()
+        third_reserved = threading.Event()
+
+        def execute(ctx, **kwargs):
+            track_id = kwargs["adam_id"]
+            if track_id == "102":
+                raise ValueError("unavailable before naming")
+            if track_id == "101":
+                self.assertTrue(third_ready.wait(timeout=5))
+            else:
+                third_ready.set()
+            track = CatalogTrack(adam_id=track_id, title="Same", content_rating="explicit")
+            kwargs["target"] = kwargs["target_resolver"]("AAC", "256kbps", track)
+            if track_id == "101":
+                self.assertTrue(third_reserved.wait(timeout=5))  # Downloads must still overlap.
+            else:
+                third_reserved.set()
+            return self.execute(ctx, **kwargs)
+
+        self.runtime._execute_track_with_fallback = execute
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                third_ready.clear()
+                third_reserved.clear()
+                options = dict(out=str(self.out), name_template="{title} {tag}", song_concurrency=2)
+                if batch:
+                    result = self.runtime.run_batch([self.album], **options)
+                else:
+                    result = self.runtime.run(self.album, **options)
+                self.assertEqual([t["adam_id"] for t in result["failed"]], ["102"])
+                self.assertEqual([Path(t["output"]).name for t in result["succeeded"]],
+                                 ["Same [E].m4a", "Same [E] (103).m4a"])
+
     def test_interrupt_does_not_start_waiting_tracks(self):
         started = []
         ready = threading.Barrier(3, timeout=5)
