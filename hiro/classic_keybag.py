@@ -1,11 +1,10 @@
 """Pure-Python Classic subKeyBag import and account-field derivation.
 
 Decrypts a ``00080009`` subscription key bag using the per-session sbsync
-plaintext and account identifiers via pure-Python lifted implementations of
-the ``x16``, ``439570``, and ``408230`` transforms, then decodes its h3
-account fields (``x16``, ``C384``) via ``classic_sids``. Runtime dependencies
-are standard-library only; no native library, external sample, or
-expected-output file is read.
+plaintext and account identifiers via lifted implementations of the ``x16``,
+``439570``, and ``408230`` transforms, then decodes its h3 account fields
+(``x16``, ``C384``) via ``classic_sids``. No native library, external sample,
+or IR bundle is read.
 """
 from __future__ import annotations
 
@@ -14,6 +13,7 @@ import hmac as _hmac
 import struct as _struct
 
 from . import classic_sids as _cs
+from . import crypto as _crypto
 
 _U32X4 = _struct.Struct(">4I")
 _Table256 = tuple[int, ...]
@@ -51,11 +51,6 @@ def _E(data: bytes | bytearray) -> bytes:
 # Shared AES-128 Tables (computed once at import time from GF(2^8))
 # =============================================================================
 
-_RCON = (
-    0x01000000, 0x02000000, 0x04000000, 0x08000000, 0x10000000,
-    0x20000000, 0x40000000, 0x80000000, 0x1B000000, 0x36000000,
-)
-
 
 def _xtime(a: int) -> int:
     return ((a << 1) ^ 0x1B) & 0xFF if (a & 0x80) else (a << 1)
@@ -73,7 +68,6 @@ def _gmul(a: int, b: int) -> int:
 
 def _init_aes_tables() -> tuple[
     _Table256, _Table256,
-    _Table256, _Table256, _Table256, _Table256,
     _Table256, _Table256, _Table256, _Table256,
     _Table256, _Table256, _Table256, _Table256,
 ]:
@@ -109,10 +103,6 @@ def _init_aes_tables() -> tuple[
     td1: list[int] = []
     td2: list[int] = []
     td3: list[int] = []
-    imc0: list[int] = []
-    imc1: list[int] = []
-    imc2: list[int] = []
-    imc3: list[int] = []
 
     for i in range(256):
         s = sbox[i]
@@ -130,25 +120,26 @@ def _init_aes_tables() -> tuple[
         td2.append((d << 24) | (b << 16) | (e << 8) | n)
         td3.append((n << 24) | (d << 16) | (b << 8) | e)
 
-        e, n, d, b = _gmul(i, 0x0E), _gmul(i, 0x09), _gmul(i, 0x0D), _gmul(i, 0x0B)
-        imc0.append((e << 24) | (n << 16) | (d << 8) | b)
-        imc1.append((b << 24) | (e << 16) | (n << 8) | d)
-        imc2.append((d << 24) | (b << 16) | (e << 8) | n)
-        imc3.append((n << 24) | (d << 16) | (b << 8) | e)
-
     return (
         tuple(sbox), tuple(isbox),
         tuple(te0), tuple(te1), tuple(te2), tuple(te3),
         tuple(td0), tuple(td1), tuple(td2), tuple(td3),
-        tuple(imc0), tuple(imc1), tuple(imc2), tuple(imc3),
     )
+
+
+def _inv_mix_column_word(word: int) -> int:
+    b0, b1, b2, b3 = (word >> 24) & 0xFF, (word >> 16) & 0xFF, (word >> 8) & 0xFF, word & 0xFF
+    r0 = _gmul(b0, 0x0E) ^ _gmul(b1, 0x0B) ^ _gmul(b2, 0x0D) ^ _gmul(b3, 0x09)
+    r1 = _gmul(b0, 0x09) ^ _gmul(b1, 0x0E) ^ _gmul(b2, 0x0B) ^ _gmul(b3, 0x0D)
+    r2 = _gmul(b0, 0x0D) ^ _gmul(b1, 0x09) ^ _gmul(b2, 0x0E) ^ _gmul(b3, 0x0B)
+    r3 = _gmul(b0, 0x0B) ^ _gmul(b1, 0x0D) ^ _gmul(b2, 0x09) ^ _gmul(b3, 0x0E)
+    return (r0 << 24) | (r1 << 16) | (r2 << 8) | r3
 
 
 (
     _SBOX, _ISBOX,
     _TE0, _TE1, _TE2, _TE3,
     _TD0, _TD1, _TD2, _TD3,
-    _IMC0, _IMC1, _IMC2, _IMC3,
 ) = _init_aes_tables()
 
 
@@ -270,26 +261,6 @@ _X439_OUT_TAB = (
 )
 
 
-def _expand_aes128_enc_words(key16: bytes) -> tuple[int, ...]:
-    w = list(_unpack_u32x4(key16))
-    sb = _SBOX
-    for r in range(10):
-        t = w[-1]
-        sub = (
-            (sb[(t >> 16) & 0xFF] << 24)
-            | (sb[(t >> 8) & 0xFF] << 16)
-            | (sb[t & 0xFF] << 8)
-            | sb[t >> 24]
-        ) ^ _RCON[r]
-        w0 = w[-4] ^ sub
-        w1 = w[-3] ^ w0
-        w2 = w[-2] ^ w1
-        w3 = w[-1] ^ w2
-        w.extend((w0, w1, w2, w3))
-    return tuple(w)
-
-
-_X439_RK1 = _expand_aes128_enc_words(_X439_KEY1)
 _X439_RK2 = tuple(word for rk in _X439_RKS2_BYTES for word in _unpack_u32x4(rk))
 
 
@@ -318,64 +289,32 @@ def _aes128_enc_words(
 # Lifted x408: White-Box Key-Derived AES-128-CBC Decryption
 # =============================================================================
 
-_X408_H0 = bytes.fromhex(
-    "317f8fbcde889864365291736a0bb0ec30d128eb4ee35ad87e6d1c00c0cf0d4b"
-    "09a5f995d6ba11743a1a678216e7c36c4571f266a6fd5efb9637a325a10f6ec5"
-    "657a68ef86b3619bbb55beac2cc213415bda6f338ef4ce22e1dfc13fdcb804d3"
-    "e269d54d5c350acbb9e98d7c7090b7ed9a858097485605183cab27b5bf762f17"
-    "20aff3f8f14fc42675847b12ea29f0ad429439bdddff210134a9771d99e89e63"
-    "f72e3e58152ba42a5392a810e447cdee1f8b4643d908aa14604a5d9f59c71b40"
-    "49fab2b4a28c3878323d0302f68344790e8106d09d896bc61972d2b62d875123"
-    "c9e6a0e51e0757cacca7504cfe628a24930cfcdbf5aed7d4b15f3b7dc8e0549c"
-)
-_X408_H1 = bytes.fromhex(
-    "b80388e33ac85fe0d964b4990e2440dfb72b8e28593ef8de9656b386d8a731a8"
-    "84499890ee1c85084d3c5597268ff5f79fdd0bd1b07f4f635c9454d7f238875d"
-    "cc89eca111be80bfa3b50cfc43d251bb75d6ebdbd010ca2af017a99ccd00e933"
-    "ae9afd254be69d7641cb3016c929a0e43634132c7469aafa9baf37570518f9ff"
-    "aded32d5a56f0dba2d4e198366f6097e611465a47ce7fe4cbdf367efdc27b662"
-    "02917d1e6ac3501ab95afbda0f81156c12a677c1427039718ab13b44c7f1c05b"
-    "c26058c69379e8786d82072122e1ac3546b27b8c0a8bd32e476bab2f20920672"
-    "04c45ebc956e1f7ae2ea1be58dc545d44a9ea2ce23531d73cf52683d013ff448"
-)
-_X408_H2 = bytes.fromhex(
-    "a0db835ea22f92cc428c0a07ca5c34dc44135bad8409aa108b30b8ba43d23d40"
-    "33d04bea88be1b5078c856d372826b1dc6bc0f7077f293474afce8227ce316d1"
-    "741a4c80f4462a3f520223087dee62fec306f975a34dc755df1220177f31ec2b"
-    "48e1a8da6fc1514fe986ab2ccb590597b7f8aea72dd5283b613e795d5ac03969"
-    "9f9e76d60bd76df7d88f67415fa68d6399f3b66ed438ef0187e7fbebffbb8e36"
-    "b0de650e5804bdfd3711a1730d7160954e19d9963a8918a9f529c964b5a41f85"
-    "81e498b435e566682654c49490cf272ee2c26a499a0345578afa7a329ddde625"
-    "af21c5f09ca57bed00b2e09b24acb1b91c3c91bfcdf67e0c1eb3f153ce15146c"
-)
-_X408_H3 = bytes.fromhex(
-    "df663ab7c61218e0b09716ad3e58675729b62dbc72c1030f0ef6bb0943648aa5"
-    "aa813719f0d5a3b8cbd8338d10e1ce1cda41a738fec991711f307a905d00b283"
-    "20fd8fcf3cee5cb9b376a092dd5aa8685bac77bef2c3402608e8862b1af55e2e"
-    "4e351b7f244fa9ec63ab310cc0fa533d59492f87858bca9925286c886abac704"
-    "f83902af460bb5e3d9fbf1e7f3bfe91570e4d3ae82622256dc349ea67d84d6fc"
-    "01ed420a894aef6bc494989da47473807c138e3f6d9660b1076593e261e68c4d"
-    "521e79c5ccc80605d7ea9ad2d43647d0326e234b506fd1ebb4f71df97b480da2"
-    "541745f42c9f7eff9bdebd115fc251a1784ccd75552144db2a276995e59c143b"
-)
 
-_X408_C_PRE = _unpack_u32x4(bytes.fromhex("1e93797000000000ba7a4052149671f0"))
+def _invert_byte_table(table: bytes) -> bytes:
+    inv = bytearray(256)
+    for idx, value in enumerate(table):
+        inv[value] = idx
+    return bytes(inv)
 
+
+_X408_H0, _X408_H1, _X408_H2, _X408_H3 = (
+    _invert_byte_table(_X439_OUT_TAB[3]),
+    _invert_byte_table(_X439_OUT_TAB[2]),
+    _invert_byte_table(_X439_OUT_TAB[1]),
+    _invert_byte_table(_X439_OUT_TAB[0]),
+)
+_X408_C_PRE: tuple[int, int, int, int] = (
+    _X439_RK2[40], _X439_RK2[41], _X439_RK2[42], _X439_RK2[43],
+)
 _X408_RK_B: tuple[tuple[int, int, int, int], ...] = tuple(
-    _unpack_u32x4(bytes.fromhex(h))
-    for h in (
-        "b3f7d0b0e9e4b1ed3d1cfeb91061d422",
-        "54a3b12ae79a811462f08897f1d3fcdb",
-        "69ee732a00b474b477351537d287118d",
-        "3b974112eed1f35ac6e0ff46cdcae525",
-        "5aaae6b4e19ca76251da92f89a135ec6",
-        "b45ebcf65e23c0a8eebc951e3e0df6df",
-        "6c46f4eaceb5828b2d40bae59b89c300",
-        "71936cee3cf4e7a05acf32c331b965cc",
-        "fbbbb041b826a9ecabd58da487d7c6cb",
-        "31b29b5c9d67686d41c5537617db1fdf",
+    (
+        _inv_mix_column_word(_X439_RK2[r]),
+        _inv_mix_column_word(_X439_RK2[r + 1]),
+        _inv_mix_column_word(_X439_RK2[r + 2]),
+        _inv_mix_column_word(_X439_RK2[r + 3]),
     )
-)
+    for r in range(36, 0, -4)
+) + ((_X439_RK2[0], _X439_RK2[1], _X439_RK2[2], _X439_RK2[3]),)
 
 
 def _x408_derive_eff_key_words(key: bytes) -> tuple[int, int, int, int]:
@@ -406,40 +345,6 @@ def _x408_derive_eff_key_words(key: bytes) -> tuple[int, int, int, int]:
     y2 = ((isb[s2 >> 24] << 24) | (isb[(s1 >> 16) & 0xFF] << 16) | (isb[(s0 >> 8) & 0xFF] << 8) | isb[s3 & 0xFF]) ^ rk2
     y3 = ((isb[s3 >> 24] << 24) | (isb[(s2 >> 16) & 0xFF] << 16) | (isb[(s1 >> 8) & 0xFF] << 8) | isb[s0 & 0xFF]) ^ rk3
     return y0, y1 ^ y2 ^ y3, y0 ^ y2 ^ y3, y0 ^ y1 ^ y2
-
-
-def _expand_aes128_dec_rks(
-    k0: int, k1: int, k2: int, k3: int
-) -> list[tuple[int, int, int, int]]:
-    sb = _SBOX
-    w = [k0, k1, k2, k3]
-    for r in range(10):
-        t = w[-1]
-        sub = (
-            (sb[(t >> 16) & 0xFF] << 24)
-            | (sb[(t >> 8) & 0xFF] << 16)
-            | (sb[t & 0xFF] << 8)
-            | sb[t >> 24]
-        ) ^ _RCON[r]
-        w0 = w[-4] ^ sub
-        w1 = w[-3] ^ w0
-        w2 = w[-2] ^ w1
-        w3 = w[-1] ^ w2
-        w.extend((w0, w1, w2, w3))
-
-    imc0, imc1, imc2, imc3 = _IMC0, _IMC1, _IMC2, _IMC3
-    rks: list[tuple[int, int, int, int]] = [(w[40], w[41], w[42], w[43])]
-    for r in range(9, 0, -1):
-        base = r * 4
-        x0, x1, x2, x3 = w[base], w[base + 1], w[base + 2], w[base + 3]
-        rks.append((
-            imc0[x0 >> 24] ^ imc1[(x0 >> 16) & 0xFF] ^ imc2[(x0 >> 8) & 0xFF] ^ imc3[x0 & 0xFF],
-            imc0[x1 >> 24] ^ imc1[(x1 >> 16) & 0xFF] ^ imc2[(x1 >> 8) & 0xFF] ^ imc3[x1 & 0xFF],
-            imc0[x2 >> 24] ^ imc1[(x2 >> 16) & 0xFF] ^ imc2[(x2 >> 8) & 0xFF] ^ imc3[x2 & 0xFF],
-            imc0[x3 >> 24] ^ imc1[(x3 >> 16) & 0xFF] ^ imc2[(x3 >> 8) & 0xFF] ^ imc3[x3 & 0xFF],
-        ))
-    rks.append((w[0], w[1], w[2], w[3]))
-    return rks
 
 
 def parse_sbsync_tlvs(sbsync_plain: bytes) -> list[bytes]:
@@ -537,8 +442,7 @@ def x16_from_traw(traw: bytes) -> bytes:
     l0 = C[A[102] & 0x3F]
     C[14] = (C[14] ^ maj(C[12], (l0 * l0) & 0xFF, ((~C[24] & 0x3C) | (C[24] & 0x6B)))) & 0xFF
 
-    m_c33 = maj(C[33], B[5], 0x3B) ^ 0x65
-    B[59] = (B[59] - (((m_c33 & 0x11) ^ 0x01) | (B[27] & ((m_c33 | 0x11) ^ 0x64)))) & 0xFF
+    B[59] = (B[59] - maj(maj(C[33], B[5], 0x3B), B[27], 0x11)) & 0xFF
 
     l1 = B[A[152] & 0x3F]
     l2 = T[A[38] & 0x3F]
@@ -580,15 +484,10 @@ def x16_from_traw(traw: bytes) -> bytes:
     B[2] = (((l13 & 0x37) | (A[155] & 0xC8)) * ror8z(0x61, l12)) & 0xFF
 
     l14 = T[A[26] & 0x3F]
-    l14_x = l14 ^ 0x42
-    C[54] = (
-        C[54]
-        ^ (((((l14_x & 0xB4) | (((l14_x | 0xB4) ^ 0x42) & B[42])) | (A[199] & 0xF6)) ^ 0x46) | 0x08)
-        ^ 0x46
-    ) & 0xFF
+    C[54] = (C[54] ^ (maj(l14, B[42], 0xB4) | (A[199] & 0xF6) | 0x08)) & 0xFF
 
     l15 = B[A[36] & 0x3F]
-    C[58] = (-((l15 ^ 0x99) | 0xF9) + 0x61) & 0xFF
+    C[58] = (((l15 ^ 0x06) & 0x06) + 0x62) & 0xFF
 
     l16 = B[A[21] & 0x3F]
     A[115] = (A[115] ^ l16) & 0xFF
@@ -608,10 +507,7 @@ def x16_from_traw(traw: bytes) -> bytes:
     A[234] = (A[234] - maj((l20 & 0x50) | (C[15] & 0xAF), maj(m218, B[16], l6 ^ 0xE1), 0xDC)) & 0xFF
 
     l21 = C[A[215] & 0x3F]
-    B[42] = (
-        B[42]
-        ^ ((((l21 & 0x74) ^ 0x89) & B[15]) | ((((l21 & 0x74) ^ 0x82) & 0x5C) ^ 0x09) | (B[15] & 0x54))
-    ) & 0xFF
+    B[42] = (B[42] ^ ((maj(l21 | 0x80, B[15], 0x54) & 0xF4) | 0x09)) & 0xFF
 
     l22 = C[A[16] & 0x3F]
     C[0] = 0x3C
@@ -654,12 +550,7 @@ def x16_from_traw(traw: bytes) -> bytes:
     l37 = T[A[229] & 0x3F]
     l38 = C[(C[15] ^ 0x0F) & 0x0F]
 
-    r27 = rol8(l27, 5) ^ 0xF3
-    t_s10 = (
-        ((((l28 * 3) & 0xFF) ^ 0x66) & 0x82) ^ 0x02
-        | ((r27 & 0x15) | ((r27 & 0x68) ^ 0x60))
-        ^ 0x11
-    )
+    t_s10 = ((l28 * 3) & 0x82) | (rol8(l27, 5) & 0x7D)
 
     S = [
         ((l6 ^ 0xE1) + 0x97) & 0xFF,
@@ -673,7 +564,7 @@ def x16_from_traw(traw: bytes) -> bytes:
         (maj((l38 << 1) & 0xFF, m8, 0xC0) + (((A[229] ^ 0xFF) // 5) ^ 0x59) + (l25 & 0x46) + 0x78) & 0xFF,
         (m29 + 0x04 + m8) & 0xFF,
         (0x22 - t_s10) & 0xFF,
-        (((((l37 ^ 0x42) & 0xB9) | (rol8z(0xEF, m218) & 0x46)) ^ 0x3C) + 0x21) & 0xFF,
+        ((((l37 & 0xB9) | (rol8z(0xEF, m218) & 0x46)) ^ 0x3C) + 0x21) & 0xFF,
         0x5D,
         (0x04 + (~C[15] & 0xCF)) & 0xFF,
         0x5D,
@@ -701,7 +592,7 @@ def run439(inr: bytes) -> bytes:
         raise ValueError("inr must be 16 bytes")
 
     # Stage 1: AES-128 under _X439_KEY1
-    w0, w1, w2, w3 = _aes128_enc_words(*_unpack_u32x4(data), _X439_RK1)
+    w0, w1, w2, w3 = _unpack_u32x4(_crypto.ecb_encrypt(_X439_KEY1, data))
 
     # Stage 2: 4-column linear bridge
     b0 = w0
@@ -755,43 +646,8 @@ def decrypt_408(ciphertext: bytes, key_y: bytes) -> bytes:
     if not buf:
         return b""
 
-    k0, k1, k2, k3 = _x408_derive_eff_key_words(key)
-    rks = _expand_aes128_dec_rks(k0, k1, k2, k3)
-    rk_in0, rk_in1, rk_in2, rk_in3 = rks[0]
-    rk_mid = rks[1:10]
-    rk_out0, rk_out1, rk_out2, rk_out3 = rks[10]
-
-    td0, td1, td2, td3 = _TD0, _TD1, _TD2, _TD3
-    isb = _ISBOX
-    unpack_from = _U32X4.unpack_from
-    pack_into = _U32X4.pack_into
-
-    p0, p1, p2, p3 = unpack_from(_X_IV, 0)
-    out = bytearray(len(buf))
-
-    for off in range(0, len(buf), 16):
-        c0, c1, c2, c3 = unpack_from(buf, off)
-        s0 = c0 ^ rk_in0
-        s1 = c1 ^ rk_in1
-        s2 = c2 ^ rk_in2
-        s3 = c3 ^ rk_in3
-
-        for r0, r1, r2, r3 in rk_mid:
-            t0 = td0[s0 >> 24] ^ td1[(s3 >> 16) & 0xFF] ^ td2[(s2 >> 8) & 0xFF] ^ td3[s1 & 0xFF] ^ r0
-            t1 = td0[s1 >> 24] ^ td1[(s0 >> 16) & 0xFF] ^ td2[(s3 >> 8) & 0xFF] ^ td3[s2 & 0xFF] ^ r1
-            t2 = td0[s2 >> 24] ^ td1[(s1 >> 16) & 0xFF] ^ td2[(s0 >> 8) & 0xFF] ^ td3[s3 & 0xFF] ^ r2
-            t3 = td0[s3 >> 24] ^ td1[(s2 >> 16) & 0xFF] ^ td2[(s1 >> 8) & 0xFF] ^ td3[s0 & 0xFF] ^ r3
-            s0, s1, s2, s3 = t0, t1, t2, t3
-
-        o0 = ((isb[s0 >> 24] << 24) | (isb[(s3 >> 16) & 0xFF] << 16) | (isb[(s2 >> 8) & 0xFF] << 8) | isb[s1 & 0xFF]) ^ rk_out0 ^ p0
-        o1 = ((isb[s1 >> 24] << 24) | (isb[(s0 >> 16) & 0xFF] << 16) | (isb[(s3 >> 8) & 0xFF] << 8) | isb[s2 & 0xFF]) ^ rk_out1 ^ p1
-        o2 = ((isb[s2 >> 24] << 24) | (isb[(s1 >> 16) & 0xFF] << 16) | (isb[(s0 >> 8) & 0xFF] << 8) | isb[s3 & 0xFF]) ^ rk_out2 ^ p2
-        o3 = ((isb[s3 >> 24] << 24) | (isb[(s2 >> 16) & 0xFF] << 16) | (isb[(s1 >> 8) & 0xFF] << 8) | isb[s0 & 0xFF]) ^ rk_out3 ^ p3
-
-        pack_into(out, off, o0, o1, o2, o3)
-        p0, p1, p2, p3 = c0, c1, c2, c3
-
-    return bytes(out)
+    eff_key = _U32X4.pack(*_x408_derive_eff_key_words(key))
+    return _crypto.cbc_decrypt(eff_key, _X_IV, buf)
 
 
 def decrypt_subkeybag(
