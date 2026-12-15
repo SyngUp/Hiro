@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from hiro import cli, live, media_pipeline, net
 from hiro.config import load_config
-from hiro.errors import ConfigError, FpsError
+from hiro.errors import ConfigError, FpsError, PlaylistError
 from hiro.live import CatalogCollection, CatalogTrack, render_lyrics
 from hiro.runtime import Runtime, _write_cover_sidecar, _write_lyrics_sidecar
 from hiro.urls import StoreLink
@@ -316,6 +316,59 @@ class CollectionConcurrencyTests(unittest.TestCase):
              ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(prepare, self.ids[:4])), ["embedded"] * 4)
         self.assertEqual(len(refreshes), 1)
+
+    def test_concurrent_relogin_runs_once_and_reuses_refreshed_session(self):
+        from types import SimpleNamespace
+
+        old_session = SimpleNamespace(guid="g1", token="old")
+        new_session = SimpleNamespace(guid="g1", token="new")
+        self.runtime.state_dir = self.out
+        ctx = {
+            "session": old_session,
+            "store_profile": SimpleNamespace(guid="g1"),
+            "store_state": self.out,
+            "session_path": None,
+            "relogin_lock": threading.Lock(),
+            "lyrics_init_lock": threading.Lock(),
+            "relogin_options": {
+                "enabled": True,
+                "email": "user@example.com",
+                "password_file": None,
+                "password_provider": lambda: "secret",
+                "two_factor": None,
+            },
+        }
+        ready = threading.Barrier(2, timeout=5)
+        logged_in = threading.Event()
+        logins = []
+
+        def fake_login(*_args, **_kwargs):
+            logins.append(True)
+            logged_in.set()
+
+        def handle(delayed):
+            if delayed:
+                self.assertTrue(logged_in.wait(timeout=5))
+            else:
+                ready.wait()
+            return self.runtime._handle_session_expired(
+                ctx, {"expired": True, "reason": "401"}, failed_session=old_session,
+            )
+
+        with patch("hiro.runtime.inspect_relogin_readiness", return_value={"can_auto_relogin": True, "command": "hiro login"}), \
+             patch.object(self.runtime, "login", side_effect=fake_login), \
+             patch.object(self.runtime, "store_session", return_value=new_session), \
+             ThreadPoolExecutor(max_workers=3) as pool:
+            self.assertEqual(list(pool.map(handle, (False, False, True))), [True, True, True])
+        self.assertEqual(len(logins), 1)
+        self.assertIs(ctx["session"], new_session)
+
+        with patch("hiro.runtime.inspect_relogin_readiness", return_value={"can_auto_relogin": True, "command": "hiro login"}), \
+             self.assertRaises(PlaylistError) as err:
+            self.runtime._handle_session_expired(
+                ctx, {"expired": True, "reason": "401"}, failed_session=new_session,
+            )
+        self.assertTrue(err.exception.detail.get("relogin_exhausted"))
 
     def test_invalid_concurrency_rejected_before_inspection(self):
         for mode in ([], ["--dry-run"], ["--list-variants"]):

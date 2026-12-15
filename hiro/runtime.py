@@ -724,6 +724,7 @@ class Runtime:
             'meta_lock': threading.Lock(),
             'lyrics_init_lock': threading.Lock(),
             'cover_write_lock': threading.Lock(),
+            'relogin_lock': threading.Lock(),
             'quality_priority': (),
             'save_playlist': False,
             'muxer': 'none',
@@ -943,100 +944,106 @@ class Runtime:
         failure_info: dict,
         *,
         source_error: Exception | None = None,
+        failed_session: Any = None,
     ) -> bool:
-        opts = ctx.get('relogin_options') or {}
-        relogin_enabled = bool(opts.get('enabled'))
-        readiness = inspect_relogin_readiness(
-            state=self.state_dir,
-            store_state=ctx.get('store_state'),
-            session_path=ctx.get('session_path'),
-            email=opts.get('email'),
-            password_file=opts.get('password_file'),
-            has_password_provider=callable(opts.get('password_provider')),
-        )
-        err_cls = type(source_error) if isinstance(source_error, (PlaylistError, FpsError)) else PlaylistError
-        if not relogin_enabled:
-            guidance = format_session_expired_guidance(
-                failure_info, readiness, relogin_requested=False,
-            )
-            _log.error('{}', guidance)
-            detail = dict(getattr(source_error, 'detail', None) or {})
-            detail['session_expired'] = True
-            raise err_cls(guidance, **detail) from source_error
-
-        if ctx.get('relogin_attempted'):
-            reason = str(failure_info.get('reason') or 'session expired')
-            msg = (
-                f'Session was still rejected by the server after automatic relogin ({reason}). '
-                f'Next: verify your account/device state and run `{readiness["command"]}` manually.'
-            )
-            _log.error('{}', msg)
-            raise err_cls(msg, session_expired=True, relogin_exhausted=True) from source_error
-
-        if not readiness.get('can_auto_relogin'):
-            guidance = format_session_expired_guidance(
-                failure_info, readiness, relogin_requested=True,
-            )
-            _log.error('{}', guidance)
-            raise ConfigError(
-                guidance,
-                session_expired=True,
-                missing=readiness.get('missing', []),
-            ) from source_error
-
-        _log.warning(
-            'session expired ({}); attempting automatic relogin',
-            failure_info.get('reason') or 'expired',
-        )
-        provider = opts.get('password_provider')
-        pw_file = opts.get('password_file')
-        password = ''
-        try:
-            if callable(provider):
-                password = str(provider()).strip()
-            elif pw_file is not None:
-                password = Path(pw_file).expanduser().read_text(encoding='utf-8').strip()
-            if not password:
-                raise ConfigError(
-                    'Password for automatic relogin is empty. Next: check --password-file or enter the password interactively.',
-                    session_expired=True,
-                )
-            target_session = (
-                Path(ctx['session_path']).expanduser()
-                if ctx.get('session_path') is not None
-                else session_path_for(self._path('store.json'))
-            )
-            self.login(
-                str(opts['email']).strip(),
-                password,
-                two_factor=opts.get('two_factor'),
+        with _run_lock(ctx, 'relogin_lock'):
+            if failed_session is not None and ctx.get('session') is not failed_session:
+                _log.info('relogin: reusing refreshed session; retrying playback request')
+                return True
+            opts = ctx.get('relogin_options') or {}
+            relogin_enabled = bool(opts.get('enabled'))
+            readiness = inspect_relogin_readiness(
+                state=self.state_dir,
                 store_state=ctx.get('store_state'),
-                session_out=target_session,
+                session_path=ctx.get('session_path'),
+                email=opts.get('email'),
+                password_file=opts.get('password_file'),
+                has_password_provider=callable(opts.get('password_provider')),
             )
-        finally:
-            password = ''
+            err_cls = type(source_error) if isinstance(source_error, (PlaylistError, FpsError)) else PlaylistError
+            if not relogin_enabled:
+                guidance = format_session_expired_guidance(
+                    failure_info, readiness, relogin_requested=False,
+                )
+                _log.error('{}', guidance)
+                detail = dict(getattr(source_error, 'detail', None) or {})
+                detail['session_expired'] = True
+                raise err_cls(guidance, **detail) from source_error
 
-        new_session = (
-            load_store_session(Path(ctx['session_path']).expanduser())
-            if ctx.get('session_path') is not None
-            else self.store_session()
-        )
-        store_profile = ctx['store_profile']
-        if not new_session.guid and getattr(store_profile, 'guid', None):
-            new_session.guid = store_profile.guid
-        ctx['session'] = new_session
-        ctx['developer_token'] = None
-        ctx['api_token'] = None
-        ctx['media_user_token'] = None
-        ctx['media_user_token_source'] = None
-        ctx['amp_token_attempted'] = False
-        ctx['amp_token_error'] = None
-        if target_session.is_file():
-            ctx['session_file_path'] = target_session
-        ctx['relogin_attempted'] = True
-        ctx['relogged_in'] = True
-        _log.info('relogin: session refreshed; retrying playback request')
-        return True
+            if ctx.get('relogin_attempted'):
+                reason = str(failure_info.get('reason') or 'session expired')
+                msg = (
+                    f'Session was still rejected by the server after automatic relogin ({reason}). '
+                    f'Next: verify your account/device state and run `{readiness["command"]}` manually.'
+                )
+                _log.error('{}', msg)
+                raise err_cls(msg, session_expired=True, relogin_exhausted=True) from source_error
+
+            if not readiness.get('can_auto_relogin'):
+                guidance = format_session_expired_guidance(
+                    failure_info, readiness, relogin_requested=True,
+                )
+                _log.error('{}', guidance)
+                raise ConfigError(
+                    guidance,
+                    session_expired=True,
+                    missing=readiness.get('missing', []),
+                ) from source_error
+
+            _log.warning(
+                'session expired ({}); attempting automatic relogin',
+                failure_info.get('reason') or 'expired',
+            )
+            provider = opts.get('password_provider')
+            pw_file = opts.get('password_file')
+            password = ''
+            try:
+                if callable(provider):
+                    password = str(provider()).strip()
+                elif pw_file is not None:
+                    password = Path(pw_file).expanduser().read_text(encoding='utf-8').strip()
+                if not password:
+                    raise ConfigError(
+                        'Password for automatic relogin is empty. Next: check --password-file or enter the password interactively.',
+                        session_expired=True,
+                    )
+                target_session = (
+                    Path(ctx['session_path']).expanduser()
+                    if ctx.get('session_path') is not None
+                    else session_path_for(self._path('store.json'))
+                )
+                ctx['relogin_attempted'] = True
+                self.login(
+                    str(opts['email']).strip(),
+                    password,
+                    two_factor=opts.get('two_factor'),
+                    store_state=ctx.get('store_state'),
+                    session_out=target_session,
+                )
+            finally:
+                password = ''
+
+            new_session = (
+                load_store_session(Path(ctx['session_path']).expanduser())
+                if ctx.get('session_path') is not None
+                else self.store_session()
+            )
+            store_profile = ctx['store_profile']
+            if not new_session.guid and getattr(store_profile, 'guid', None):
+                new_session.guid = store_profile.guid
+            ctx['session'] = new_session
+            with _run_lock(ctx, 'lyrics_init_lock'):
+                ctx['developer_token'] = None
+                ctx['api_token'] = None
+                ctx['media_user_token'] = None
+                ctx['media_user_token_source'] = None
+                ctx['amp_token_attempted'] = False
+                ctx['amp_token_error'] = None
+            if target_session.is_file():
+                ctx['session_file_path'] = target_session
+            ctx['relogged_in'] = True
+            _log.info('relogin: session refreshed; retrying playback request')
+            return True
 
     def _ensure_run_certificate(self, ctx: dict) -> tuple[bytes, dict]:
         if ctx['certificate'] is None:
@@ -1621,7 +1628,7 @@ class Runtime:
                 except (PlaylistError, FpsError) as exc:
                     failure_info = classify_session_failure(error=exc)
                     if failure_info is not None:
-                        if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                        if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                             continue
                     raise
                 hls_url = dispatch_hls_playlist_url(doc)
@@ -1655,7 +1662,7 @@ class Runtime:
                 except PlaylistError as error:
                     failure_info = classify_session_failure(doc=doc)
                     if failure_info is not None:
-                        if self._handle_session_expired(ctx, failure_info, source_error=error):
+                        if self._handle_session_expired(ctx, failure_info, source_error=error, failed_session=session):
                             continue
                     default_msg = str(error.args[0]) if error.args else 'subPlaybackDispatch returned no playlist URL'
                     msg, detail = format_dispatch_failure(doc, default_message=default_msg)
@@ -1708,7 +1715,7 @@ class Runtime:
                     except FpsError as exc:
                         failure_info = classify_session_failure(error=exc)
                         if failure_info is not None:
-                            if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                            if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                                 relogin_retry = True
                                 break
                         raise
@@ -1812,7 +1819,7 @@ class Runtime:
             except (FpsError, PlaylistError) as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None:
-                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                         continue
                 raise
             variant, variant_url = select_variant(traced_http, master_url, quality)
@@ -1838,7 +1845,7 @@ class Runtime:
             except FpsError as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None:
-                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                         continue
                 raise
             _log.info('ckc: acquired 1 content key(s)')
