@@ -587,6 +587,76 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
         self.assertEqual(args.playlist_dir_template, 'lists/{playlist}')
         self.assertEqual(args.disc_dir_template, 'CD{disc}')
 
+    def test_codec_and_quality_template_tags_and_stream_derivation(self) -> None:
+        from hiro.classic import ClassicAsset
+        from hiro.m3u8 import Variant
+        from hiro.urls import stream_template_tags, template_uses_stream_fields
+
+        cases = [
+            (Variant('a.m3u8', 1781673, 'alac', 'audio-alac-stereo-44100-24', average_bandwidth=1652980), ('ALAC', '24-bit 44.1kHz')),
+            (Variant('a.m3u8', 950000, 'alac', 'audio-alac-stereo-44100-16'), ('ALAC', '16-bit 44.1kHz')),
+            (Variant('a.m3u8', 3200000, 'alac', 'audio-alac-stereo-96000-24'), ('ALAC', '24-bit 96kHz')),
+            (Variant('a.m3u8', 9000000, 'alac', 'audio-alac-stereo-192000-24'), ('ALAC', '24-bit 192kHz')),
+            (Variant('a.m3u8', 770124, 'ec-3', 'audio-atmos-2768', average_bandwidth=770125), ('Atmos', '768kbps')),
+            (Variant('a.m3u8', 450124, 'ec-3', 'audio-atmos-2448', average_bandwidth=450125), ('Atmos', '448kbps')),
+            (Variant('a.m3u8', 768000, 'ec-3', 'audio-atmos-16'), ('Atmos', '768kbps')),
+            (Variant('a.m3u8', 384000, 'ac-3', 'audio-ac3-384'), ('AC-3', '384kbps')),
+            (Variant('a.m3u8', 266256, 'mp4a.40.2', 'audio-stereo-256', average_bandwidth=255747), ('AAC', '256kbps')),
+            (Variant('a.m3u8', 262897, 'mp4a.40.2', 'audio-stereo-256-binaural'), ('AAC-Binaural', '256kbps')),
+            (Variant('a.m3u8', 263846, 'mp4a.40.2', 'audio-stereo-256-downmix'), ('AAC-Downmix', '256kbps')),
+            (Variant('a.m3u8', 74841, 'mp4a.40.5', 'audio-HE-stereo-64'), ('HE-AAC', '64kbps')),
+            (Variant('a.m3u8', 77182, 'mp4a.40.5', 'audio-HE-stereo-64-binaural'), ('HE-AAC-Binaural', '64kbps')),
+            (Variant('v.m3u8', 5200000, 'hvc1.2.20000000.L123.B0', 'audio-stereo-256', resolution='1920x1080'), ('HEVC', '1080p')),
+        ]
+        for variant, expected in cases:
+            with self.subTest(audio=variant.audio, codecs=variant.codecs):
+                self.assertEqual(stream_template_tags(variant), expected)
+
+        classic_mv = ClassicAsset('1080p', 'https://cdn/mv.m4v', 1000, 'm4v', 'music-video', '', (), None, {})
+        classic_audio = ClassicAsset('28:plus256', 'https://cdn/a.m4a', 1000, 'm4a', 'song', '', (), None, {'bitRate': 256})
+        self.assertEqual(stream_template_tags(classic_asset=classic_mv), ('AVC', '1080p'))
+        self.assertEqual(stream_template_tags(classic_asset=classic_audio), ('AAC', '256kbps'))
+
+        self.assertTrue(template_uses_stream_fields('{album_artist}/{album} [{codec}]'))
+        self.assertTrue(template_uses_stream_fields('{album_artist}/{album} [{quality}]'))
+        self.assertFalse(template_uses_stream_fields('{album_artist}/{album}'))
+        self.assertFalse(template_uses_stream_fields('{{codec}}/{album}'))
+
+        track = CatalogTrack(
+            adam_id='1001', title='Song One', artist='Band X',
+            album='Best Album', album_artist='Band X', track_number=1, disc_number=1,
+        )
+        self.assertEqual(
+            validate_dir_template('{codec}/{album_artist}/{album} [{quality}]'),
+            '{codec}/{album_artist}/{album} [{quality}]',
+        )
+        self.assertEqual(
+            format_dir_name(
+                track,
+                template='{album_artist}/{album} [{codec} {quality}]',
+                codec='ALAC',
+                quality='24-bit 96kHz',
+            ),
+            'Band X/Best Album [ALAC 24-bit 96kHz]',
+        )
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), track, 'album', is_default=True,
+                dir_template='{codec}/{album_artist}/{album} [{quality}]',
+                codec='Atmos', quality='768kbps',
+            ),
+            Path('downloads') / 'Atmos' / 'Band X' / 'Best Album [768kbps]',
+        )
+        self.assertEqual(
+            _resolve_single_output(
+                None, '1001', 'song', track=track,
+                name_template='{disc}-{track:02d} {title} [{codec}]',
+                dir_template='{album_artist}/{album} [{quality}]',
+                codec='AAC', quality='256kbps',
+            ),
+            Path('downloads') / 'Band X' / 'Best Album [256kbps]' / '1-01 Song One [AAC].m4a',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

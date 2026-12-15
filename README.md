@@ -157,10 +157,11 @@ Video radio episodes/streams that publish an HLS `SUBTITLES` rendition also save
 
 ### Output Naming and Metadata
 
-For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields: `artist`, `title`, `album`, `track`, `disc`, `year`, `adam_id`. Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.
+For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields include `artist`, `title`, `album`, `album_artist`, `track`, `disc`, `year`, `adam_id`, `codec` (e.g. `ALAC`, `Atmos`, `AAC`), and `quality` (e.g. `24-bit 96kHz`, `16-bit 44.1kHz`, `256kbps`). Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`, also supporting `{codec}` and `{quality}` resolved from the selected stream); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
+hiro run "<ALBUM_URL>" --dir-template "{album_artist}/{album} [{codec} {quality}]"
 hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {title}"
 ```
 

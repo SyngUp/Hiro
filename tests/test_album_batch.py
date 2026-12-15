@@ -523,6 +523,85 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 rt.run('https://music.apple.com/jp/album/demo/9000', 'alac', str(existing))
 
+    @with_fixed_spc(SPCK, SEED)
+    def test_dir_template_codec_quality_deferred_resolution_single_album_and_fallback(self) -> None:
+        world = BatchMockWorld()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt = self._make_runtime(root, world)
+            out_dir = root / 'out'
+
+            # Album download resolves {codec} and {quality} from the actual HLS variant.
+            album_res = rt.run(
+                'https://music.apple.com/jp/album/demo/9000',
+                quality='alac',
+                out=str(out_dir),
+                tracks='1-2',
+                dir_template='{album} [{codec} {quality}]',
+                embed_metadata=False,
+                embed_artwork=False,
+                fetch_lyrics=False,
+                faststart=False,
+                alac_repair=False,
+                skip_precheck=True,
+                song_concurrency=2,
+            )
+            self.assertEqual(album_res['succeeded_count'], 2)
+            expected_dir = out_dir / 'Demo Album [ALAC 16-bit 44.1kHz]'
+            self.assertEqual(Path(album_res['output_dir']), expected_dir)
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ['Demo Album [ALAC 16-bit 44.1kHz]'])
+            for item in album_res['succeeded']:
+                self.assertEqual(Path(item['output']).parent, expected_dir)
+                self.assertTrue(Path(item['output']).is_file())
+
+            # Quality fallback (hi-res unavailable -> falls back to aac) lands in the actual AAC folder.
+            world.master = '\n'.join([
+                '#EXTM3U',
+                '#EXT-X-STREAM-INF:BANDWIDTH=266256,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"',
+                'v.m3u8',
+            ])
+            fallback_out = root / 'fallback'
+            single_res = rt.run(
+                'https://music.apple.com/jp/album/demo/9000?i=1001',
+                quality='hi-res',
+                quality_priority=('hi-res', 'aac'),
+                out=str(fallback_out) + '/',
+                dir_template='{codec}/{quality}',
+                embed_metadata=False,
+                embed_artwork=False,
+                fetch_lyrics=False,
+                faststart=False,
+                alac_repair=False,
+                skip_precheck=True,
+            )
+            self.assertEqual(
+                Path(single_res['output']),
+                fallback_out / 'AAC' / '256kbps' / '1001.m4a',
+            )
+            self.assertTrue(Path(single_res['output']).is_file())
+            self.assertEqual(sorted(p.name for p in fallback_out.iterdir()), ['AAC'])
+
+            # Batch download resolves {codec}/{quality} for playlists without creating empty placeholder dirs.
+            batch_out = root / 'batch'
+            batch_res = rt.run_batch(
+                ['https://music.apple.com/jp/playlist/pl.demo1'],
+                quality='aac',
+                out=str(batch_out),
+                playlist_dir_template='playlists/{playlist} [{codec} {quality}]',
+                embed_metadata=False,
+                embed_artwork=False,
+                fetch_lyrics=False,
+                faststart=False,
+                alac_repair=False,
+                skip_precheck=True,
+            )
+            self.assertEqual(batch_res['succeeded_count'], 3)
+            expected_pl_dir = batch_out / 'playlists' / 'Demo Playlist [AAC 256kbps]'
+            self.assertEqual(sorted(p.name for p in (batch_out / 'playlists').iterdir()), ['Demo Playlist [AAC 256kbps]'])
+            for item in batch_res['succeeded']:
+                self.assertEqual(Path(item['output']).parent, expected_pl_dir)
+                self.assertTrue(Path(item['output']).is_file())
+
 
 class CliBatchAndNetOptionsTests(unittest.TestCase):
     def test_parser_supports_batch_tracks_timeout_retries(self) -> None:

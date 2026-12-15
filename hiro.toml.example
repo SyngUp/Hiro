@@ -56,11 +56,14 @@ video_quality = "best"
 #   {playlist}        Playlist title (playlists/stations)
 #   {playlist_artist} Playlist curator (playlists/stations)
 #   {playlist_index}  1-based position in playlist (filename templates only)
+#   {codec}           Selected stream codec (e.g. ALAC, Atmos, AC-3, AAC, HE-AAC)
+#   {quality}         Selected stream quality (e.g. 24-bit 96kHz, 16-bit 44.1kHz, 768kbps, 256kbps)
 
 # Subdirectory template for albums, artists, and single tracks (relative to `out`):
 # Examples:
 #   "{album_artist}/{album}"
 #   "{album_artist}/{year} - {album}"
+#   "{album_artist}/{year} - {album} [{codec} {quality}]"
 #   "{album_artist}/{year} - {album} [{label}]"
 dir_template = "{album_artist}/{album}"
 

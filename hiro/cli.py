@@ -50,6 +50,7 @@ from .runtime import (
     _is_collection_link,
     _is_directory_output,
     _merge_catalog_tracks,
+    _quality_candidates,
     _track_filename,
     _track_output_dir,
     _summarize_station_prechecks,
@@ -77,10 +78,12 @@ from .urls import (
     parse_track_selection,
     read_batch_file,
     select_tracks,
+    stream_template_tags,
     validate_dir_template,
     validate_disc_dir_template,
     validate_name_template,
     validate_quality,
+    validate_quality_priority,
     validate_video_quality,
 )
 
@@ -378,6 +381,8 @@ def _plan_single_output_path(
     dir_template: str | None = None,
     disc_dir_template: str | None = None,
     default_dir_layout: bool | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
 ) -> Path:
     """Compute single-track output path without creating directories on disk."""
     is_default = (out is None) if default_dir_layout is None else bool(default_dir_layout)
@@ -385,10 +390,11 @@ def _plan_single_output_path(
     def _apply_single_subdir(base: Path) -> Path:
         if kind in ('music-video', 'music-videos'):
             return base / 'music-videos' if is_default else base
-        if dir_template is not None and track is not None:
-            sub = format_dir_name(track, template=dir_template)
+        if dir_template is not None and (track is not None or codec or quality):
+            target_track = track if track is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+            sub = format_dir_name(target_track, template=dir_template, codec=codec, quality=quality)
             target_dir = base / sub if sub else base
-            if disc_dir_template:
+            if disc_dir_template and track is not None:
                 disc_sub = format_disc_dir_name(track, template=disc_dir_template)
                 if disc_sub:
                     target_dir = target_dir / disc_sub
@@ -397,13 +403,17 @@ def _plan_single_output_path(
 
     if out is None:
         base = _apply_single_subdir(Path('downloads'))
-        return base / _track_filename(adam_id, kind, track=track, name_template=name_template)
+        return base / _track_filename(
+            adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
+        )
     raw = str(out)
     path = Path(raw).expanduser()
     as_dir = _is_directory_output(out) or (bool(default_dir_layout) and not path.suffix)
     if as_dir:
         target_dir = _apply_single_subdir(path)
-        return target_dir / _track_filename(adam_id, kind, track=track, name_template=name_template)
+        return target_dir / _track_filename(
+            adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
+        )
     return path
 
 
@@ -500,6 +510,7 @@ def _run_inspect(
 ) -> int:
     """Execute `hiro run --dry-run` or `--list-variants` without media segment or key downloads."""
     quality = validate_quality(args.quality)
+    quality_priority = validate_quality_priority(kwargs.get('quality_priority'))
     video_quality = validate_video_quality(getattr(args, 'video_quality', 'best') or 'best')
     tracks_spec = kwargs.get('tracks')
     if tracks_spec is not None:
@@ -738,6 +749,7 @@ def _run_inspect(
                         'selected_video_quality': video_quality, 'variants': serialized,
                     })
                 else:
+                    codec_tag, quality_tag = stream_template_tags(classic_asset=chosen_asset)
                     if is_collection_or_batch:
                         naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
                         assert out_dir is not None
@@ -755,12 +767,14 @@ def _run_inspect(
                             playlist_dir_template=playlist_dir_template,
                             disc_dir_template=disc_dir_template,
                             playlist_name=item_playlist_name,
+                            codec=codec_tag, quality=quality_tag,
                         )
                         planned_dirs.append(item_dir)
                         target = _unique_batch_target(
                             item_dir, naming_track, item_template, used_names,
                             playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
                             playlist_name=item_playlist_name,
+                            codec=codec_tag, quality=quality_tag,
                         )
                     else:
                         out_is_dir = _is_directory_output(args.out) or (
@@ -773,6 +787,7 @@ def _run_inspect(
                             dir_template=dir_template,
                             disc_dir_template=disc_dir_template,
                             default_dir_layout=default_dir_layout,
+                            codec=codec_tag, quality=quality_tag,
                         )
                     chosen_desc = describe_classic_asset(chosen_asset)
                     _log.info(
@@ -830,9 +845,24 @@ def _run_inspect(
                     'variants': serialized,
                 })
             else:
-                selected_variant = master.by_quality(quality)
+                selected_variant = None
+                effective_quality = quality
+                last_variant_err: PlaylistError | None = None
+                for candidate_q in _quality_candidates(quality, quality_priority):
+                    try:
+                        candidate_variant = master.by_quality(candidate_q)
+                    except PlaylistError as exc:
+                        last_variant_err = exc
+                        continue
+                    if candidate_variant is not None:
+                        selected_variant = candidate_variant
+                        effective_quality = candidate_q
+                        break
                 if selected_variant is None:
+                    if last_variant_err is not None:
+                        raise last_variant_err
                     raise PlaylistError('no variant matches the requested quality', quality=quality)
+                codec_tag, quality_tag = stream_template_tags(selected_variant)
                 if is_collection_or_batch:
                     naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
                     assert out_dir is not None
@@ -850,12 +880,14 @@ def _run_inspect(
                         playlist_dir_template=playlist_dir_template,
                         disc_dir_template=disc_dir_template,
                         playlist_name=item_playlist_name,
+                        codec=codec_tag, quality=quality_tag,
                     )
                     planned_dirs.append(item_dir)
                     target = _unique_batch_target(
                         item_dir, naming_track, item_template, used_names,
                         playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
                         playlist_name=item_playlist_name,
+                        codec=codec_tag, quality=quality_tag,
                     )
                 else:
                     out_is_dir = _is_directory_output(args.out) or (
@@ -871,6 +903,8 @@ def _run_inspect(
                         dir_template=dir_template,
                         disc_dir_template=disc_dir_template,
                         default_dir_layout=default_dir_layout,
+                        codec=codec_tag,
+                        quality=quality_tag,
                     )
                 _log.info(
                     'dry-run: {}/{} id={}{} quality={} ({}, {} kbps) -> {}',
@@ -878,7 +912,7 @@ def _run_inspect(
                     len(queue),
                     adam_id,
                     f' title={title!r}' if title else '',
-                    quality,
+                    effective_quality,
                     selected_variant.audio or selected_variant.codecs,
                     int(selected_variant.bandwidth // 1000),
                     target,
@@ -895,7 +929,7 @@ def _run_inspect(
                     'disc_number': merged.disc_number if merged is not None else None,
                     'duration_ms': merged.duration_ms if merged is not None else None,
                     'output': str(target),
-                    'quality': quality,
+                    'quality': effective_quality,
                     'selected_variant': _serialize_variant(selected_variant),
                 })
         except Exception as exc:

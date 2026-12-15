@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from string import Formatter
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from .errors import ConfigError, LinkError
@@ -25,6 +26,7 @@ NAME_TEMPLATE_FIELDS = frozenset({
     'year', 'release_date', 'id', 'adam_id', 'album_id', 'artist_id',
     'genre', 'label', 'record_label', 'publisher', 'copyright', 'upc', 'isrc',
     'playlist_index', 'playlist', 'playlist_artist',
+    'codec', 'quality',
 })
 DIR_TEMPLATE_FIELDS = frozenset({
     'title', 'artist', 'album', 'album_artist',
@@ -32,7 +34,9 @@ DIR_TEMPLATE_FIELDS = frozenset({
     'year', 'release_date', 'id', 'adam_id', 'album_id', 'artist_id',
     'genre', 'label', 'record_label', 'publisher', 'copyright', 'upc', 'isrc',
     'playlist', 'playlist_artist',
+    'codec', 'quality',
 })
+STREAM_TEMPLATE_FIELDS = frozenset({'codec', 'quality'})
 DISC_DIR_TEMPLATE_FIELDS = frozenset({'disc', 'disc_total'})
 _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WHITESPACE_RE = re.compile(r'\s+')
@@ -365,12 +369,141 @@ def sanitize_filename(value: str, *, max_length: int = 180) -> str:
     return cleaned
 
 
+def template_uses_stream_fields(template: str | None) -> bool:
+    """Return True when a directory or filename template references ``{codec}`` or ``{quality}``."""
+    if not isinstance(template, str) or not template:
+        return False
+    try:
+        return any(
+            field_name in STREAM_TEMPLATE_FIELDS
+            for _literal, field_name, _format_spec, _conv in Formatter().parse(template)
+        )
+    except ValueError:
+        return False
+
+
+def _format_sample_rate_khz(sample_rate: int) -> str:
+    if sample_rate % 1000 == 0:
+        return f'{sample_rate // 1000}kHz'
+    khz = f'{sample_rate / 1000.0:.1f}'.rstrip('0').rstrip('.')
+    return f'{khz}kHz'
+
+
+def _variant_bitrate_kbps(variant: Any) -> int:
+    audio = str(getattr(variant, 'audio', '') or '')
+    avg_bw = int(getattr(variant, 'average_bandwidth', 0) or 0)
+    bw = int(getattr(variant, 'bandwidth', 0) or 0)
+    bw_kbps = round((avg_bw or bw) / 1000.0) if (avg_bw or bw) > 0 else 0
+    is_atmos = bool(getattr(variant, 'is_atmos', False))
+    for token in reversed([tok for tok in audio.split('-') if tok]):
+        if not token.isdigit():
+            continue
+        num = int(token)
+        if 32 <= num <= 1536:
+            return num
+        # Apple Atmos groups carry a leading digit (e.g. audio-atmos-2768 -> 768 kbps,
+        # audio-atmos-2448 -> 448 kbps); confirm the 3-digit suffix against declared bandwidth.
+        if is_atmos and 2000 <= num < 3000:
+            candidate = num % 1000
+            if 128 <= candidate <= 999 and (
+                bw_kbps <= 0 or abs(candidate - bw_kbps) <= max(32, int(candidate * 0.15))
+            ):
+                return candidate
+    return bw_kbps
+
+
+def _variant_codec_label(variant: Any) -> str:
+    if getattr(variant, 'is_video', False):
+        if getattr(variant, 'is_hevc', False):
+            return 'HEVC'
+        if getattr(variant, 'is_avc', False):
+            return 'AVC'
+    if getattr(variant, 'is_alac', False):
+        return 'ALAC'
+    if getattr(variant, 'is_atmos', False):
+        return 'Atmos'
+    if getattr(variant, 'is_ac3', False):
+        return 'AC-3'
+    codecs = str(getattr(variant, 'codecs', '') or '').lower()
+    audio_tokens = set(str(getattr(variant, 'audio', '') or '').lower().split('-'))
+    if getattr(variant, 'is_aac', False):
+        is_he = (
+            'mp4a.40.5' in codecs
+            or 'mp4a.40.29' in codecs
+            or bool(audio_tokens & {'he', 'he2', 'heaac'})
+        )
+        base = 'HE-AAC' if is_he else 'AAC'
+        if getattr(variant, 'is_binaural', False):
+            return f'{base}-Binaural'
+        if getattr(variant, 'is_downmix', False):
+            return f'{base}-Downmix'
+        return base
+    primary = str(getattr(variant, 'codecs', '') or '').split(',')[0].strip()
+    return primary.upper() if primary else ''
+
+
+def _variant_quality_label(variant: Any) -> str:
+    if getattr(variant, 'is_video', False):
+        height = int(getattr(variant, 'height', 0) or 0)
+        if height > 0:
+            return f'{height}p'
+        bw = int(getattr(variant, 'average_bandwidth', 0) or getattr(variant, 'bandwidth', 0) or 0)
+        return f'{round(bw / 1000.0)}kbps' if bw > 0 else ''
+    if getattr(variant, 'is_alac', False):
+        bit_depth = int(getattr(variant, 'bit_depth', 0) or 0)
+        sample_rate = int(getattr(variant, 'sample_rate', 0) or 0)
+        if bit_depth > 0 and sample_rate > 0:
+            return f'{bit_depth}-bit {_format_sample_rate_khz(sample_rate)}'
+        if sample_rate > 0:
+            return _format_sample_rate_khz(sample_rate)
+    kbps = _variant_bitrate_kbps(variant)
+    if kbps > 0:
+        return f'{kbps}kbps'
+    return ''
+
+
+def _classic_codec_quality_labels(asset: Any) -> tuple[str, str]:
+    from .classic import describe_classic_asset
+    is_video = bool(getattr(asset, 'is_video', False))
+    desc = describe_classic_asset(asset)
+    if is_video:
+        tier = str(desc.get('quality_tier') or getattr(asset, 'flavor', '') or '').strip()
+        return 'AVC', tier
+    meta = getattr(asset, 'metadata', None)
+    bit_rate = meta.get('bitRate') if isinstance(meta, dict) else None
+    quality = ''
+    if isinstance(bit_rate, int) and not isinstance(bit_rate, bool) and bit_rate > 0:
+        kbps = round(bit_rate / 1000.0) if bit_rate >= 1000 else bit_rate
+        quality = f'{kbps}kbps'
+    else:
+        flavor = str(getattr(asset, 'flavor', '') or '').strip()
+        for raw_num in reversed(re.findall(r'\d+', flavor)):
+            num = int(raw_num)
+            if 32 <= num <= 1536:
+                quality = f'{num}kbps'
+                break
+        if not quality:
+            quality = flavor
+    return 'AAC', quality
+
+
+def stream_template_tags(variant: Any = None, *, classic_asset: Any = None) -> tuple[str, str]:
+    """Derive human-readable ``(codec, quality)`` template tags from a selected stream."""
+    if classic_asset is not None:
+        return _classic_codec_quality_labels(classic_asset)
+    if variant is not None:
+        return _variant_codec_label(variant), _variant_quality_label(variant)
+    return '', ''
+
+
 def _extract_template_values(
     track,
     *,
     playlist_index: int | None = None,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
 ) -> dict:
     def _get(name: str, default=''):
         if name == 'playlist_index' and playlist_index is not None:
@@ -379,6 +512,10 @@ def _extract_template_values(
             return playlist_name
         if name == 'playlist_artist' and playlist_artist is not None:
             return playlist_artist
+        if name == 'codec' and codec is not None:
+            return codec
+        if name == 'quality' and quality is not None:
+            return quality
         if isinstance(track, dict):
             return track.get(name, default)
         return getattr(track, name, default)
@@ -405,6 +542,8 @@ def _extract_template_values(
     playlist = str(_get('playlist', '') or _get('playlistName', '') or '').strip()
     playlist_artist_val = str(_get('playlist_artist', '') or _get('playlistCuratorName', '') or '').strip()
     adam_id = str(_get('adam_id', '') or _get('id', '') or '').strip()
+    codec_val = str(_get('codec', '') or '').strip()
+    quality_val = str(_get('quality', '') or '').strip()
     return {
         'title': title,
         'artist': artist,
@@ -430,6 +569,8 @@ def _extract_template_values(
         'playlist': playlist,
         'playlist_artist': playlist_artist_val,
         'playlist_index': _get('playlist_index', None),
+        'codec': codec_val,
+        'quality': quality_val,
         '_album_fallback_playlist': playlist or album,
     }
 
@@ -482,6 +623,8 @@ def format_dir_name(
     template: str = DEFAULT_DIR_TEMPLATE,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
 ) -> str:
     """Render a sanitized relative directory path from metadata and a --dir-template pattern."""
     tmpl = validate_dir_template(template)
@@ -489,6 +632,8 @@ def format_dir_name(
         track,
         playlist_name=playlist_name,
         playlist_artist=playlist_artist,
+        codec=codec,
+        quality=quality,
     )
     values['playlist'] = values['_album_fallback_playlist']
     pieces: list[str] = []
@@ -538,6 +683,8 @@ def format_track_filename(
     playlist_index: int | None = None,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
 ) -> str:
     """Render a safe track filename from metadata and a --name-template pattern."""
     tmpl = validate_name_template(template)
@@ -546,6 +693,8 @@ def format_track_filename(
         playlist_index=playlist_index,
         playlist_name=playlist_name,
         playlist_artist=playlist_artist,
+        codec=codec,
+        quality=quality,
     )
     adam_id = values['adam_id']
     kind = str((track.get('kind', 'songs') if isinstance(track, dict) else getattr(track, 'kind', 'songs')) or 'songs')

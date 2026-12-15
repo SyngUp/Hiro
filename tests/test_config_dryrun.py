@@ -612,6 +612,45 @@ class DryRunAndListVariantsTests(unittest.TestCase):
         self.assertEqual(variants[0]["quality_tier"], "aac")
         self.assertIs(variants[0]["selected"], False)
 
+    def test_dry_run_resolves_codec_and_quality_in_dir_template(self) -> None:
+        aac_only_master = "\n".join([
+            "#EXTM3U",
+            '#EXT-X-STREAM-INF:BANDWIDTH=266256,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"',
+            "aac.m3u8",
+        ])
+        cases = [
+            ("hi-res", None, MULTI_VARIANT_MASTER, "Demo Artist/Demo Album [ALAC 24-bit 96kHz]/1-01 First Song.m4a"),
+            ("atmos", None, MULTI_VARIANT_MASTER, "Demo Artist/Demo Album [Atmos 768kbps]/1-01 First Song.m4a"),
+            ("alac", "alac,aac", aac_only_master, "Demo Artist/Demo Album [AAC 256kbps]/1-01 First Song.m4a"),
+        ]
+        for quality, priority, master_text, expected_rel in cases:
+            with self.subTest(quality=quality, priority=priority), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_dir = root / "state"
+                out_dir = root / "out"
+                state_dir.mkdir()
+                world = _InspectWorld(master_text=master_text)
+                stub_rt = _make_fake_runtime(state_dir, world)
+                out_buf = io.StringIO()
+                argv = [
+                    "run",
+                    "https://music.apple.com/us/album/demo/999",
+                    "--tracks", "1",
+                    "-o", str(out_dir),
+                    "--state", str(state_dir),
+                    "--quality", quality,
+                    "--dir-template", "{album_artist}/{album} [{codec} {quality}]",
+                    "--dry-run",
+                ]
+                if priority is not None:
+                    argv.extend(["--quality-priority", priority])
+                with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 0)
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(Path(payload["tracks"][0]["output"]), out_dir / Path(expected_rel))
+                self.assertFalse(out_dir.exists())
+
     def test_print_json_survives_non_utf8_legacy_stdout(self) -> None:
         raw = io.BytesIO()
         wrapped = io.TextIOWrapper(raw, encoding="gbk", errors="strict")
