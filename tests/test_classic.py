@@ -117,6 +117,10 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         last_iv = bytes(range(16, 32))
         blob = _make_fake_sinf2(last_iv, b"A" * 16, b"B" * 320, extra_iv=first_iv)
         self.assertEqual(classic.iv_from_sinf2(blob), last_iv)
+        # Spurious 04 10 inside encrypted payload or trailing signature must not override the real IV.
+        spurious_body = b"\x04\x10" + bytes(range(100, 116)) + b"B" * 302
+        blob_spurious = _make_fake_sinf2(last_iv, b"A" * 16, spurious_body) + b"\x04\x10" + bytes(range(200, 216))
+        self.assertEqual(classic.iv_from_sinf2(blob_spurious), last_iv)
         with self.assertRaises(MediaError):
             classic.iv_from_sinf2(b"no-iv-marker")
         with self.assertRaises(MediaError):
@@ -179,11 +183,35 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         recovered = classic._decode_audio_rk88(rk88)
         self.assertEqual(recovered, key_expected)
 
-    def test_video_vm_executes_from_bundled_tables(self) -> None:
-        # Smoke-check that the bundled video VM executes cleanly on synthetic 16B/320B buffers.
-        d98, steps = classic._run_video_vm(bytes(range(16)), bytes(320))
-        self.assertEqual(len(d98), 320)
+    def test_video_vm_uses_explicit_synthetic_seed(self) -> None:
+        sinf_iv = bytes((i * 3 + 1) & 0xFF for i in range(16))
+        sinf_body = bytes((i * 7 + 11) & 0xFF for i in range(320))
+        seed_a = bytes((0x30 + i) & 0xFF for i in range(384))
+        seed_b = bytes((0x60 + i) & 0xFF for i in range(384))
+        d98_a, steps = classic._run_video_vm(sinf_iv, sinf_body, seed=seed_a)
+        d98_b, _steps_b = classic._run_video_vm(sinf_iv, sinf_body, seed=seed_b)
         self.assertGreater(steps, 100_000)
+        self.assertEqual(len(d98_a), 320)
+        self.assertEqual(len(d98_b), 320)
+        self.assertNotEqual(d98_a, d98_b)
+        with mock.patch.object(classic, "_MEDIA_D80", None):
+            with self.assertRaises(MediaError):
+                classic._run_video_vm(sinf_iv, sinf_body)
+
+    def test_audio_vm_uses_explicit_synthetic_seed(self) -> None:
+        sinf_iv = bytes((i * 5 + 2) & 0xFF for i in range(16))
+        sinf_body = bytes((i * 3 + 29) & 0xFF for i in range(320))
+        seed_a = bytes((0x30 + i) & 0xFF for i in range(384))
+        seed_b = bytes((0x60 + i) & 0xFF for i in range(384))
+        rk88_a, steps = classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_a)
+        rk88_b, _steps_b = classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_b)
+        self.assertGreater(steps, 100_000)
+        self.assertEqual(len(rk88_a), 88)
+        self.assertEqual(len(rk88_b), 88)
+        self.assertNotEqual(rk88_a, rk88_b)
+        with mock.patch.object(classic, "_MEDIA_D80", None):
+            with self.assertRaises(MediaError):
+                classic._run_audio_vm(sinf_iv, sinf_body)
 
     def test_text_rk88_algebraic_decoder_roundtrip(self) -> None:
         key_expected = bytes.fromhex("5b28ad9268039fbfe4d3406a2d44e7a1")
@@ -281,7 +309,17 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
             # Explicit text/clcp aliases must route to text VM #3.
             k_c, _iv_c, _st_c = classic.derive_track_key_iv(b_txt, track="clcp")
             self.assertEqual(k_c, b"T" * 16)
+            with self.assertRaises(MediaError):
+                classic.derive_track_key_iv(b_aud, track="video")
+            with self.assertRaises(MediaError):
+                classic.derive_track_key_iv(b_vid, track="audio")
+            with self.assertRaises(MediaError):
+                classic.derive_track_key_iv(b_txt, track="video")
         self.assertEqual(calls, [("video", 0x25), ("text", 0x23), ("audio", 0x24), ("text", 0x23), ("text", 0x23)])
+        with self.assertRaises(MediaError):
+            classic.derive_video_key_iv(b_aud)
+        with self.assertRaises(MediaError):
+            classic.derive_audio_key_iv(b_vid)
 
     def test_bundle_contains_vm3_text_runtime(self) -> None:
         vreg, segs, run_vm = classic._get_text_runtime()
@@ -294,6 +332,8 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         needed = [sample_dir / f"480p_id{i}.sinf2" for i in (1, 2, 3)]
         if not all(p.is_file() for p in needed):
             self.skipTest("local B1-sinfs regression samples not present")
+        if classic.media_d80() is None:
+            self.skipTest("requires an explicit per-account media_d80 seed")
         sinfs = [(i, (sample_dir / f"480p_id{i}.sinf2").read_bytes()) for i in (1, 2, 3)]
         res = classic.derive_asset_keys(sinfs, is_video=True, include_subtitles=True)
         self.assertEqual(res["video"].key.hex(), "ff5eab6e462f465c3f42a5a3b73af639")
