@@ -167,18 +167,20 @@ def _prehash_byte_kernel(state319: bytes, table64: bytes, pad64: bytes) -> tuple
     sc_1 = ((0x24 - state319[232]) & 0xFF)
     lk_7 = _PREHASH_FIXED_TABLE[(state319[35] & 0x3F)]
     pad[55] = (lk_7 ^ pad64[55])
-    lk_8 = pad[(((((lk_1 * state319[146]) * (lk_1 * state319[146])) * (lk_1 * state319[146])) + 7) & 0x3F)]
+    lk_1_prod = lk_1 * state319[146]
+    lk_8 = pad[(((lk_1_prod ** 3) + 7) & 0x3F)]
     tab[50] = ((table64[50] + (((((lk_8 & table64[47]) & 0x0C) ^ 0xB3) ^ (lk_8 & 0x0C)) ^ (table64[47] & 0x91))) & 0xFF)
     tab[13] = ((state319[133] + (table64[13] + 0x0A)) & 0xFF)
     lk_9 = pad[(state319[69] & 0x3F)]
     lk_10 = pad[(state319[144] & 0x3F)]
-    sc_2 = ((0x81 - (((pad64[36] ^ 0xFF) & ((0x91 >> ((-lk_10) & 7)) ^ ((0x91 << (lk_10 & 7)) & 0xFF))) | ((((pad64[36] & pad64[53]) & state319[82]) ^ ((pad64[36] & pad64[53]) & 0x54)) ^ ((pad64[36] & state319[82]) & 0x54)))) & 0xFF)
+    sc_2 = (0x81 - _mux(pad64[36], _maj(pad64[53], state319[82], 0x54), _rol8(0x91, lk_10 & 7) if (lk_10 & 7) else 0)) & 0xFF
     tab[40] = pad64[12]
     lk_11 = _PREHASH_FIXED_TABLE[(state319[144] & 0x3F)]
     lk_12 = _PREHASH_FIXED_TABLE[(state319[149] & 0x3F)]
     st[253] = ((state319[253] + (-(((lk_11 >> 1) & 0x55) ^ ((lk_12 * lk_12) & 0x28)))) & 0xFF)
     lk_13 = pad[((sc_0 + 0x0D) & 0x3F)]
-    tab[30] = (((((((table64[7] & 0xCE) & ((lk_13 + 0x38) & 0xFF)) | (((((((lk_13 + 0xEAFB1F6F) + 0x49) & 0x70) - ((((lk_13 + 0xEAFB1F6F) + 0x49) & 0x40) * 2)) + 0xC8) ^ 0xC8) | (table64[7] & 0x40))) - (((((((-(((((table64[7] & 0xCE) ^ 0x10048000) & ((lk_13 + 0xEAFB2038) & 0xFFFFFFFF)) + (((table64[7] & 0xCE) ^ 0x10048000) & ((lk_13 + 0xEAFB2038) & 0xFFFFFFFF))) & 0x502293F0)) + (((table64[7] & 0xCE) ^ 0x10048000) & ((lk_13 + 0xEAFB2038) & 0xFFFFFFFF))) + 0x2C1149F8) ^ 0xF8) | ((((((((lk_13 + 0xEAFB1F6F) & 0xFFFFFFFF) + 0x49) & 0x70) - ((((lk_13 + 0xEAFB1F6F) + 0x49) & 0x40) + (((lk_13 + 0xEAFB1F6F) + 0x49) & 0x40))) + 0x4CB9EBC8) ^ 0xC8) | (table64[7] & 0x40))) & 0x55) * 2)) + 0xD5) & 0xFF) ^ 0xD5)
+    u_13 = (lk_13 + 0x38) & 0xFF
+    tab[30] = ((table64[7] & u_13) & 0x8E) | (u_13 & 0x70) | (table64[7] & 0x40)
     lk_14 = pad[(state319[55] & 0x3F)]
     tab[11] = ((table64[11] + ((((lk_14 ^ 0x0C) & (pad64[12] ^ 0x0C)) ^ 0x0C) // 5)) & 0xFF)
     tab[28] = ((table64[28] + 0x5E) & 0xFF)
@@ -198,15 +200,15 @@ def _prehash_byte_kernel(state319: bytes, table64: bytes, pad64: bytes) -> tuple
     lk_22 = _PREHASH_FIXED_TABLE[(lk_21 & 0x3F)]
     pad[16] = ((pad64[16] + (((lk_22 ^ 0x56) & (pad64[32] ^ 0x56)) ^ 0x56)) & 0xFF)
     lk_23 = tab[(state319[6] & 0x3F)]
-    pad[53] = (((pad64[47] * pad64[47]) & 0xFF) ^ ((((lk_23 & tab[11]) ^ (lk_23 & 0xAA)) ^ pad64[53]) ^ (tab[11] & 0xAA)))
+    pad[53] = ((pad64[47] * pad64[47]) & 0xFF) ^ pad64[53] ^ _maj(lk_23, tab[11], 0xAA)
     lk_24 = pad[(state319[38] & 0x3F)]
-    pad[20] = ((pad64[20] + (-(((((lk_24 & table64[12]) & table64[20]) ^ ((lk_24 & table64[12]) & 0xA2)) ^ ((table64[12] & table64[20]) & 0xA2)) | (((((((((lk_24 & table64[12]) & table64[20]) ^ ((lk_24 & table64[12]) & 0xA2)) ^ (lk_24 & table64[20])) ^ ((table64[12] & table64[20]) & 0xA2)) ^ (lk_24 & 0xA2)) ^ table64[12]) ^ (table64[20] & 0xA2)) & pad64[33])))) & 0xFF)
+    pad[20] = (pad64[20] - _maj(table64[12], _maj(lk_24, table64[20], 0xA2), pad64[33])) & 0xFF
     st[30] = ((state319[60] + 0x7F) & 0xFF)
     lk_25 = tab[(state319[145] & 0x3F)]
     lk_26 = tab[(state319[119] & 0x3F)]
-    st[36] = (((lk_26 & 2) + (state319[36] + (((((((((lk_25 * 0x31) + 0x8E) - ((lk_25 << 1) & 0x12)) + 0x7B) & 0xFD) ^ 0x91) - ((lk_25 << 1) & 2)) + 3) ^ 0x9B))) & 0xFF)
-    sc_3 = (((((((((((((sc_0 + 0x8D) & 0x8A) - (((sc_0 + 0x8D) << 1) & 0x10)) + 0x1D) << 1) & 0x44) ^ 0x57) + ((((((sc_0 + 0x8D) & 0x8A) - (((sc_0 + 0x8D) << 1) & 0x10)) + 0x1D) & 0xAB) ^ 0x5D)) + 0x78) & 0xFF) ^ 0x77) // 3) ^ 0x16)
-    lk_27 = tab[(((((((((((((sc_0 + 0x8D) & 0x8A) - (((sc_0 + 0x8D) << 1) & 0x10)) + 0x1D) << 1) & 0x44) ^ 0x57) + ((((((sc_0 + 0x8D) & 0x8A) - (((sc_0 + 0x8D) << 1) & 0x10)) + 0x1D) & 0xAB) ^ 0x5D)) + 0x78) & 0xFF) ^ 0x77) // 3) & 0x3F)]
+    st[36] = (state319[36] + (lk_26 & 2) + ((lk_25 * 0x31) & 0xFD)) & 0xFF
+    sc_3 = ((((sc_0 + 0x8D) & 0x8A) | 0x54) // 3) ^ 0x16
+    lk_27 = tab[(sc_3 ^ 0x16) & 0x3F]
     sc_4 = ((((_mux(table64[29], lk_27, state319[244]) & pad[0]) | ((pad[0] ^ 0xFF) & ((state319[12] + 2) & 0xFF))) + 0xD7) & 0xFF)
     lk_28 = pad[((sc_1 + 0x0B) & 0x3F)]
     lk_29 = tab[(state319[142] & 0x3F)]
@@ -216,10 +218,16 @@ def _prehash_byte_kernel(state319: bytes, table64: bytes, pad64: bytes) -> tuple
     lk_32 = tab[((sc_0 + 0x0D) & 0x3F)]
     lk_33 = tab[(state319[127] & 0x3F)]
     pad[38] = (((-lk_33) + pad64[38]) & 0xFF)
-    st[200] = ((state319[200] + (((((((table64[10] & (((-lk_9) + state319[248]) & 0xFF)) + (-(((table64[10] & ((((((((state319[248] + 0x679A) & 0xFFFFFFFF) + (lk_9 ^ 0xBBB1)) & 0xFFFFFFFF) - (((lk_9 & 0x4E) + (lk_9 & 0x4E)) & 0xFFFFFFFF)) & 0xFFFFFFFF) + 0xDCB5) & 0xFFFFFFFF)) << 1) & 0x44))) + 0xA2) ^ (((((lk_1 * state319[146]) * (lk_1 * state319[146])) * (lk_1 * state319[146])) + 7) ^ 7)) & 0x91) ^ 0xDE) + 0xDB)) & 0xFF)
-    lk_34 = tab[((((state319[125] + (_maj(lk_31, lk_32, table64[51]) + 0x67)) - ((((state319[125] * 2) + ((_maj(lk_31, lk_32, table64[51]) * 2) + 0xCE)) + 2) & 0x0E)) & 0x3F) ^ 0x27)]
+    st[200] = (
+        state319[200]
+        + ((((table64[10] & ((state319[248] - lk_9) & 0xFF)) ^ ((lk_1_prod ** 3 + 7) ^ 7)) & 0x91) ^ 0x5E)
+        + 0xDB
+    ) & 0xFF
+    maj_31 = _maj(lk_31, lk_32, table64[51])
+    idx_34 = (state319[125] + maj_31) & 0x3F
+    lk_34 = tab[idx_34]
     tab[5] = (lk_34 ^ table64[5])
-    lk_35 = _PREHASH_FIXED_TABLE[((((state319[125] + (_maj(lk_31, lk_32, table64[51]) + 0x67)) - ((((state319[125] * 2) + ((_maj(lk_31, lk_32, table64[51]) * 2) + 0xCE)) + 2) & 0x0E)) & 0x3F) ^ 0x27)]
+    lk_35 = _PREHASH_FIXED_TABLE[idx_34]
     pad[20] = (pad[20] ^ (((table64[0] ^ 0xFF) & _mux(table64[37], state319[72], table64[47])) | (table64[0] & (((0x67 << (lk_35 & 7)) & 0xFF) ^ (0x67 >> ((-lk_35) & 7))))))
     lk_36 = pad[((sc_4 + 0x29) & 0x3F)]
     tab[3] = (((-lk_36) + table64[3]) & 0xFF)
@@ -229,7 +237,7 @@ def _prehash_byte_kernel(state319: bytes, table64: bytes, pad64: bytes) -> tuple
     pad[43] = (((lk_38 * 0x33) & 0xFF) ^ (pad[43] ^ state319[219]))
     st[28] = ((state319[28] + (((((sc_3 & table64[51]) & 0x15) ^ 4) ^ (sc_3 & 5)) ^ (table64[51] & 0x11))) & 0xFF)
     lk_39 = _PREHASH_FIXED_TABLE[(state319[165] & 0x3F)]
-    lk_40 = _PREHASH_FIXED_TABLE[((((lk_39 >> ((sc_0 & 7) ^ 3)) & 0x3F) ^ (((((lk_39 << ((sc_0 + 5) & 7)) + (-(((lk_39 << ((sc_0 + 5) & 7)) + (lk_39 << ((sc_0 + 5) & 7))) & 6))) + 0x23) ^ 0x31) & 0x3F)) ^ 0x12)]
+    lk_40 = _PREHASH_FIXED_TABLE[((lk_39 >> ((sc_0 & 7) ^ 3)) ^ (lk_39 << ((sc_0 + 5) & 7))) & 0x3F]
     sc_5 = (((lk_40 * 0x17) + 0x62) & 0xFF)
     sc_6 = ((((state319[116] & 0x8B) | 4) // 3) ^ 0xFA)
     sc_7 = (((((state319[116] & 0x8B) | 4) // 3) << 1) & 0x0A)
@@ -240,9 +248,9 @@ def _prehash_byte_kernel(state319: bytes, table64: bytes, pad64: bytes) -> tuple
     pad[34] = (pad64[34] ^ _maj((lk_43 // 3), pad64[49], state319[27]))
     tab[7] = 0
     lk_44 = pad[(((((lk_19 & 0xAF) | 0x10) * ((lk_19 & 0xAF) | 0x10)) & 0x3F) ^ 0x2F)]
-    st[221] = (((lk_44 & 0xEB) * ((pad[20] & ((state319[125] + _maj(lk_31, lk_32, table64[51])) & 0xFF)) | ((((-state319[125]) + (_maj(lk_31, lk_32, table64[51]) ^ 0xFF)) & 0xFF) & st[253]))) & 0xFF)
+    st[221] = ((lk_44 & 0xEB) * _mux((state319[125] + maj_31) & 0xFF, pad[20], st[253])) & 0xFF
     lk_45 = pad[(state319[70] & 0x3F)]
-    sc_9 = ((state319[125] + (_maj(lk_31, lk_32, table64[51]) + (0x7E - _maj(((state319[139] * state319[139]) * state319[139]), lk_45, 0x54)))) & 0xFF)
+    sc_9 = (state319[125] + maj_31 + (0x7E - _maj(state319[139] ** 3, lk_45, 0x54))) & 0xFF
     tab[12] = ((table64[12] + (table64[20] * table64[20])) & 0xFF)
     tab[37] = state319[20]
     pad[6] = ((pad64[6] + ((state319[183] & 0x25) | 0x50)) & 0xFF)
@@ -251,10 +259,10 @@ def _prehash_byte_kernel(state319: bytes, table64: bytes, pad64: bytes) -> tuple
     sc_11 = (((lk_46 ^ 0xEF) & ((((pad64[47] ^ 0x6F) + 0x91) + (state319[119] + 0xEF)) & 0xFF)) ^ 0xDF)
     sc_12 = ((((lk_46 ^ 0xEF) & ((((pad64[47] ^ 0x6F) + 0x91) + (state319[119] + 0xEF)) & 0xFF)) << 1) & 0xBE)
     lk_47 = _PREHASH_FIXED_TABLE[((sc_4 + 0x29) & 0x3F)]
-    st[244] = (((((((((((lk_47 * lk_47) & 0xFFFFFFFF) + 0x6FE7F3F7) & 0xFFFFFFFF) + 0x90180C09) & 0xFFFFFFFF) // 3) - (((((((((lk_47 * lk_47) & 0xFFFFFFFF) + 0x6FE7F3F7) & 0xFFFFFFFF) + 0x90180C09) & 0xFFFFFFFF) // 3) & 0x5A) * 2)) + 0xDA) & 0xFF) ^ 0xDA)
+    st[244] = ((lk_47 * lk_47) // 3) & 0xFF
     lk_48 = _PREHASH_FIXED_TABLE[((sc_8 + 0x3B) & 0x3F)]
     lk_49 = pad[(state319[226] & 0x3F)]
-    tab[45] = ((table64[45] + (((_maj((lk_49 * lk_49), lk_48, pad64[22]) - ((((lk_48 & (((lk_49 * lk_49) & 0xFFFFFFFF) ^ 0x29600000)) | ((lk_48 & pad64[22]) | (pad64[22] & (((lk_49 * lk_49) & 0xFFFFFFFF) ^ 0x29600000)))) << 1) & 0x44)) + 0x22) ^ 0x22)) & 0xFF)
+    tab[45] = (table64[45] + _maj(lk_49 * lk_49, lk_48, pad64[22])) & 0xFF
     lk_50 = _PREHASH_FIXED_TABLE[(state319[76] & 0x3F)]
     sc_13 = (lk_50 // 5)
     sc_14 = (((lk_50 // 5) * 0xFE) & 0xFF)

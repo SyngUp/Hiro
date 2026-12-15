@@ -21,6 +21,10 @@ def _maj(a, b, c):
     return (a & b) | (c & (a | b))
 
 
+def _mux(s, t, f):
+    return (s & t) | ((s ^ 0xFF) & f)
+
+
 def _rotl(value, count):
     value &= 0xFF
     count &= 7
@@ -40,7 +44,7 @@ def adjust_hardware_seed(state, output, parameters):
     result_tables = {}
     result_input = b""
     table_26_lookup = fixed[(initial[90] & 0x3F)]
-    working[26] = ((((((initial[75] * table_26_lookup) >> 1) - ((initial[75] * table_26_lookup) & 0xF2)) + 0x79) & 0xFF) ^ 0x79)
+    working[26] = ((initial[75] * table_26_lookup) >> 1) & 0xFF
     state[197] = ((initial[69] + initial[197]) & 0xFF)
     working[40] = (initial[231] ^ 0xF3)
     state[239] = ((initial[239] + 0xE1) & 0xFF)
@@ -60,13 +64,16 @@ def adjust_hardware_seed(state, output, parameters):
     table_45_lookup = working[(initial[59] & 0x3F)]
     shifted_lookup = ((((local[(initial[51] & 0x3F)] & 0x90) | 0x2A) >> ((table_22_shift & 2) | 1)) ^ ((table_22_shift << 5) & 0x40))
     local[22] = ((shifted_lookup + 0x62) & 0xFF)
-    working[45] = ((((-((table_45_lookup >> 1) & 0x1C)) + (0x14 - ((((table_45_lookup & 0x38) ^ 0x3C) + 0xFA) & 0xF2))) & 0xFF) ^ 0x79)
+    working[45] = (0x9B - ((table_45_lookup >> 1) & 0x1C)) & 0xFF
     working[53] = 0x5E
     local[12] = 0x84
     output_8_lookup = local[(initial[75] & 0x3F)]
     table_2_left = fixed[(initial[198] & 0x3F)]
     table_2_right = fixed[(initial[163] & 0x3F)]
-    working[2] = (((((((table_2_left & table_2_right) & 0xCC) ^ (initial[65] & 0x33)) ^ (table_2_left & 0xC8)) ^ (table_2_right & 0xC8)) + 0x7C) & 0xFF)
+    working[2] = (
+        (((table_2_left | table_2_right) & 0xC8) | ((table_2_left & table_2_right) & 0x04) | (initial[65] & 0x33))
+        + 0x7C
+    ) & 0xFF
     state[81] = (((state[239] * 2) + 0xA4) & 0xFF)
     difference_right = working[(initial[83] & 0x3F)]
     working[41] = ((((state[64] ^ 0xFF) * (initial[151] ^ 0x2D)) & 0xFF) ^ 0xA1)
@@ -93,7 +100,7 @@ def adjust_hardware_seed(state, output, parameters):
     state_77_left = fixed[(initial[180] & 0x3F)]
     state_77_right = fixed[(initial[194] & 0x3F)]
     state_77_bits = ((initial[23] | state_77_left) & 0xB9)
-    state[77] = ((((((initial[23] & state_77_bits) & state_77_left) ^ (initial[23] & state_77_left)) ^ state_77_bits) & (state_77_right * 3)) | (((((state_77_right * 3) + 0x80) | (initial[23] & state_77_left)) | state_77_bits) & 0x75))
+    state[77] = _maj((initial[23] & state_77_left) | state_77_bits, (state_77_right * 3) & 0xFF, 0x75)
     working[57] = ((lookup_difference + 0xBA) & 0xFF)
     local[53] = initial[238]
     local[41] = _cube((fixed[(lookup_bias & 0x3F)] & 0x63))
@@ -111,7 +118,10 @@ def adjust_hardware_seed(state, output, parameters):
     working[34] = ((working[((squared_lookup & 0x3F) ^ 0x0B)] + ((((initial[53] ^ 0x33) & (table_34_mask ^ 0x33)) ^ 0x33) + 0xD5)) & 0xFF)
     state_163_right = local[(initial[56] & 0x3F)]
     square_adjustment = (squared_lookup ^ 0xCB)
-    state[163] = ((initial[163] + (-(((working[(initial[143] & 0x3F)] * 3) & 0x26) | ((((square_adjustment & local[(initial[116] & 0x3F)]) & 0xD9) ^ ((square_adjustment & state_163_right) & 0xD9)) ^ (state_163_right & 0xD9))))) & 0xFF)
+    state[163] = (
+        initial[163]
+        - (((working[(initial[143] & 0x3F)] * 3) & 0x26) | (_mux(square_adjustment, local[(initial[116] & 0x3F)], state_163_right) & 0xD9))
+    ) & 0xFF
     local[8] = 0x2F
     table_7_lookup = fixed[(state[76] & 0x3F)]
     working[7] = ((0xA8 - _maj(working[51], table_7_lookup, 0x18)) & 0xFF)
@@ -120,10 +130,22 @@ def adjust_hardware_seed(state, output, parameters):
     output_0_lookup = fixed[(initial[130] & 0x3F)]
     table_11_left = local[(initial[32] & 0x3F)]
     table_11_right = fixed[(state[10] & 0x3F)]
-    working[11] = ((((initial[237] & table_11_left) & table_11_right) ^ ((initial[237] & table_11_left) & 0xDE)) ^ ((initial[237] & table_11_right) & 0xDE))
+    working[11] = initial[237] & _maj(table_11_left, table_11_right, 0xDE)
     state[32] = ((initial[32] + (-(((initial[111] // 5) & (folded_bits ^ 0x3E)) | (working[51] & 0x19)))) & 0xFF)
     output_delta = ((initial[180] & 0xC3) | 0x10)
-    adjustments = [((0xE7 - (((output_0_lookup & 0x88) | 0x17) * ((output_0_lookup & 0x88) | 0x17))) & 0xFF), 0x78, 0xDD, 0x6F, 0x79, 0xB2, ((0xB3 - lookup_difference) & 0xFF), 0x88, (((shifted_constant & 0x92) + (0x1D - ((((output_8_lookup + 0xCF) & output_delta) | (((output_8_lookup ^ 0x40) + 0x0F) & 0x2D)) | (output_delta & 0x2D)))) & 0xFF), (((fixed[(initial[127] & 0x3F)] << ((output_9_shift + 6) & 7)) & 0xFF) ^ (fixed[(initial[127] & 0x3F)] >> ((2 - output_9_shift) & 7))), 0xA7, square_adjustment, 0x3F, 0x41, 0xB9, 6, 0xE0, 0xBB, working[51], 0xB1, 0x63, ((fixed[(initial[187] & 0x3F)] + ((output_21_lookup & 0x61) + 0xC8)) & 0xFF), 0xC3, 0x3B, 0x7D, ((shifted_lookup + 0x62) & 0xFF), 0xC3, 0xD3, 0xA5, 0x93, 0x94, 0xDE]
+    adjustments = [
+        (0xE7 - (((output_0_lookup & 0x88) | 0x17) * ((output_0_lookup & 0x88) | 0x17))) & 0xFF,
+        0x78, 0xDD, 0x6F, 0x79, 0xB2,
+        (0xB3 - lookup_difference) & 0xFF,
+        0x88,
+        ((shifted_constant & 0x92) + (0x1D - _maj((output_8_lookup + 0xCF) & 0xFF, output_delta, 0x2D))) & 0xFF,
+        ((fixed[(initial[127] & 0x3F)] << ((output_9_shift + 6) & 7)) & 0xFF) ^ (fixed[(initial[127] & 0x3F)] >> ((2 - output_9_shift) & 7)),
+        0xA7, square_adjustment, 0x3F, 0x41, 0xB9, 6, 0xE0, 0xBB, working[51], 0xB1, 0x63,
+        (fixed[(initial[187] & 0x3F)] + ((output_21_lookup & 0x61) + 0xC8)) & 0xFF,
+        0xC3, 0x3B, 0x7D,
+        (shifted_lookup + 0x62) & 0xFF,
+        0xC3, 0xD3, 0xA5, 0x93, 0x94, 0xDE,
+    ]
     for index in range(len(adjustments)):
         slot = index % len(output)
         output[slot] = (output[slot] + adjustments[index]) & 0xFF
@@ -157,7 +179,7 @@ def adjust_hardware_mixer(state, output, parameters):
     rotation_source = fixed[(initial[191] & 0x3F)]
     table_2_left = working[(initial[103] & 0x3F)]
     table_2_right = working[(initial[24] & 0x3F)]
-    working[2] = (((((initial[80] * table_2_left) & 0xFF) & ((table_2_right * 0x9A) & 0xFF)) | ((table_2_right * 0x9A) & 0x76)) | ((initial[80] * table_2_left) & 0x76))
+    working[2] = _maj((initial[80] * table_2_left) & 0xFF, (table_2_right * 0x9A) & 0xFF, 0x76)
     state[199] = ((initial[199] + ((-(initial[178] & 0xA5)) + (-((initial[114] * 3) & 0x5A)))) & 0xFF)
     working[38] = ((fixed[(initial[29] & 0x3F)] + 0x41) & 0xFF)
     state[95] = ((initial[95] + (-local[(initial[5] & 0x3F)])) & 0xFF)
@@ -194,7 +216,7 @@ def adjust_hardware_mixer(state, output, parameters):
     state[23] = (state_23_bits ^ 2)
     shifted_lookup = (((fixed[8] << ((-initial[120]) & 7)) & 0xFF) ^ (fixed[8] >> (initial[120] & 7)))
     scaled_bits = ((((rotated_bits * 3) & 0x3D) + rotated_bits) & 0xFF)
-    state[235] = ((((scaled_bits & shifted_lookup) ^ initial[235]) ^ (scaled_bits & 0xDE)) ^ (shifted_lookup & 0xDE))
+    state[235] = initial[235] ^ _maj(scaled_bits, shifted_lookup, 0xDE)
     working[15] = ((working[15] + 0x32) & 0xFF)
     working[53] = ((((working[38] & 0x1C) ^ 0x1C) | (((0 - cubed_bits) + 0x96) & working[38])) ^ 0x13)
     state[126] = (initial[126] ^ (((local[(initial[74] & 0x3F)] * 3) + 0xB1) & 0xFF))
@@ -223,7 +245,22 @@ def adjust_hardware_mixer(state, output, parameters):
     table_32_lookup = fixed[(initial[181] & 0x3F)]
     working[32] = (((((local[(initial[130] & 0x3F)] & 0x32) | (fixed[(initial[213] & 0x3F)] & 0xCD)) & (((local[8] ^ 0xBA) & (table_32_lookup ^ 0xBA)) ^ 0xBA)) + 0xE8) & 0xFF)
     local[1] = (local[(initial[35] & 0x3F)] ^ 0x3C)
-    adjustments = [(lookup_index ^ 0xE7), 0x46, (((((fixed[(initial[254] & 0x3F)] * 3) & 0xFF) << (output_2_shift & 7)) & 0xFF) ^ (((fixed[(initial[254] & 0x3F)] * 3) & 0xFF) >> ((-output_2_shift) & 7))), 0xFA, 0x0F, 0x2C, 0x0C, ((output_7_lookup // 5) ^ 0x74), 0x26, ((fixed[(initial[136] & 0x3F)] + 0x25) & 0xFF), 0xBC, 0x6B, 0x48, state_95_bits, 0x48, 0xA1, 0xD0, scaled_bits, (((working[(initial[165] & 0x3F)] << 1) & 0xA0) ^ (local[(initial[85] & 0x3F)] & 0x5E)), 0x3A, table_bits, 0x7B, 0x6B, ((0x96 - cubed_bits) & 0xFF), 0xEE, 0x42, 0x77, initial[105], 0xFA, 2, ((((output_30_left & output_30_right) & 0xD6) ^ (output_30_left & 0x56)) ^ (output_30_right & 0x56)), 0x67]
+    adjustments = [
+        lookup_index ^ 0xE7,
+        0x46,
+        ((((fixed[(initial[254] & 0x3F)] * 3) & 0xFF) << (output_2_shift & 7)) & 0xFF) ^ (((fixed[(initial[254] & 0x3F)] * 3) & 0xFF) >> ((-output_2_shift) & 7)),
+        0xFA, 0x0F, 0x2C, 0x0C,
+        (output_7_lookup // 5) ^ 0x74,
+        0x26,
+        (fixed[(initial[136] & 0x3F)] + 0x25) & 0xFF,
+        0xBC, 0x6B, 0x48, state_95_bits, 0x48, 0xA1, 0xD0, scaled_bits,
+        ((working[(initial[165] & 0x3F)] << 1) & 0xA0) ^ (local[(initial[85] & 0x3F)] & 0x5E),
+        0x3A, table_bits, 0x7B, 0x6B,
+        (0x96 - cubed_bits) & 0xFF,
+        0xEE, 0x42, 0x77, initial[105], 0xFA, 2,
+        ((output_30_left & output_30_right) & 0x80) | ((output_30_left | output_30_right) & 0x56),
+        0x67,
+    ]
     for index in range(len(adjustments)):
         slot = index % len(output)
         output[slot] = (output[slot] + adjustments[index]) & 0xFF

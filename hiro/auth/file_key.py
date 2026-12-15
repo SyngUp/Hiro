@@ -43,6 +43,10 @@ def _maj(a: int, b: int, c: int) -> int:
     return (a & b) | (c & (a | b))
 
 
+def _mux(s: int, t: int, f: int) -> int:
+    return (s & t) | ((s ^ 0xFF) & f)
+
+
 def _wrapped(step: int, offset: int, size: int) -> int:
     """Index arithmetic that matches the reference's unsigned wrap-around."""
     return ((step - offset) & 0xFFFFFFFF) % size
@@ -216,8 +220,7 @@ def mutate_file_key_state(initial, tables) -> tuple[bytearray, list[int], bytear
     out[54] = (((out[((state_39_bits + 0x26) & 0x3F)] & FILE_KEY_FIXED_TABLE[(initial[33] & 0x3F)]) ^ src[54]) ^ (out[((state_39_bits + 0x26) & 0x3F)] & 0x47))
     table_52_left = out[((initial[239] & 0x3F) + 0x40)]
     bias_9_lookup = out[((initial[105] & 0x3F) + 0x40)]
-    table_122_bits = (((((((src[20] & src[35]) & initial[221]) & 0x80) ^ ((src[20] & src[35]) & 0x7F)) ^ (src[35] & initial[221])) ^ (src[20] & 0x7F)) ^ (src[35] & 0x80))
-    out[122] = ((initial[142] & 0x80) | (table_122_bits & 0x7F))
+    out[122] = (initial[142] & 0x80) | (_mux(src[35], initial[221], src[20]) & 0x7F)
     st[44] = (initial[44] ^ (((out[(initial[171] & 0x3F)] // 5) + initial[24]) & 0xFF))
     out[104] = (((initial[137] >> 1) & 0x5F) ^ ((src[10] & 0x20) ^ out[104]))
     out[25] = (src[25] ^ ((((st[67] & 0x4F) | 0x20) * 3) & 0xFF))
@@ -227,7 +230,10 @@ def mutate_file_key_state(initial, tables) -> tuple[bytearray, list[int], bytear
     table_38_lookup = FILE_KEY_FIXED_TABLE[(initial[193] & 0x3F)]
     out[38] = ((src[38] + (-_maj(initial[61], src[84], (table_38_lookup ^ 0x47)))) & 0xFF)
     table_52_right = out[(initial[159] & 0x3F)]
-    out[52] = (src[52] ^ ((((((((((initial[148] & table_52_left) & table_52_right) & 6) ^ 0x20) ^ ((initial[148] & table_52_left) & 2)) ^ ((initial[148] & table_52_right) & 6)) ^ ((table_52_left & table_52_right) & 6)) ^ (initial[148] & 2)) ^ (table_52_left & 2)) ^ (table_52_right & 0x17)))
+    table_52_or = initial[148] | table_52_left
+    out[52] = src[52] ^ (
+        0x20 | ((table_52_or | table_52_right) & 2) | (table_52_right & (((table_52_or ^ 0xFF) & 4) | 0x11))
+    )
     state_39_bias = ((state_39_bits + 0x66) & 0xFF)
     table_28_bits = _maj(src[97], initial[116], src[30])
     shifted_bias = (state_39_bias >> 1)
@@ -242,7 +248,21 @@ def mutate_file_key_state(initial, tables) -> tuple[bytearray, list[int], bytear
     out[42] = ((src[42] + (src[3] + (0xF6 - (src[125] & 0x25)))) & 0xFF)
     bias_bits = _maj(src[81], src[73], bias_0_lookup)
     shifted_constant = (((0x37 << (src[3] & 7)) & 0xFF) ^ (0x37 >> ((-src[3]) & 7)))
-    reduced = _reduction_input(((((src[117] ^ 0x4F) & (bias_bits ^ 0x4F)) ^ 0x4F), (bias_1_lookup // 5), ((initial[125] & 0xC9) ^ (((bias_2_lookup + 2) & 0xFF) ^ 0xFD)), (cubed_bits ^ 0x80), ((bias_4_lookup + 0x1A) & 0xFF), ((scaled_lookup + 0x6F) & 0xFF), ((((src[68] & 0x9F) ^ 0x3E) & (bias_6_lookup * bias_6_lookup)) ^ 0x4B), (((src[82] ^ 0x2D) & (shifted_constant ^ 0x2D)) ^ 0x2D), state_39_bias, ((((((initial[148] & table_52_left) & 0xC6) ^ 0x24) ^ (initial[148] & 0xC6)) ^ (bias_9_lookup & 0x20)) ^ (table_52_left & 0xC6)), (FILE_KEY_FIXED_TABLE[(initial[239] & 0x3F)] ^ 0x73), ((((initial[69] & 0x55) | 0x22) * (bias_11_lookup ^ 0xFF)) & 0xFF), (bias_12_lookup ^ 0x73)))
+    reduced = _reduction_input((
+        ((src[117] ^ 0x4F) & (bias_bits ^ 0x4F)) ^ 0x4F,
+        bias_1_lookup // 5,
+        (initial[125] & 0xC9) ^ (((bias_2_lookup + 2) & 0xFF) ^ 0xFD),
+        cubed_bits ^ 0x80,
+        (bias_4_lookup + 0x1A) & 0xFF,
+        (scaled_lookup + 0x6F) & 0xFF,
+        (((src[68] & 0x9F) ^ 0x3E) & (bias_6_lookup * bias_6_lookup)) ^ 0x4B,
+        ((src[82] ^ 0x2D) & (shifted_constant ^ 0x2D)) ^ 0x2D,
+        state_39_bias,
+        (((initial[148] | table_52_left) & 0xC6) ^ 0x24) ^ (bias_9_lookup & 0x20),
+        FILE_KEY_FIXED_TABLE[(initial[239] & 0x3F)] ^ 0x73,
+        (((initial[69] & 0x55) | 0x22) * (bias_11_lookup ^ 0xFF)) & 0xFF,
+        bias_12_lookup ^ 0x73,
+    ))
     return st, out, reduced
 
 
