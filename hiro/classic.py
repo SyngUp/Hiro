@@ -1460,50 +1460,264 @@ def derive_text_key_iv(sinf2_bytes: bytes, *, max_steps: int = 10_000_000) -> tu
     return key, iv, steps
 
 
+# ---- Audio VM #2 (lifted pure-Python sinf2 -> RK88 -> K0) ----
+_AUD_SEED_MASK384: bytes = bytes.fromhex("162649bc88d3892d31fdaaa5167aad20") + _VID_K0_FLAT
+_AUD_DRK_SPECS396: bytes = bytes.fromhex(
+    "996e497b9a83a230a646ca514805cd6b47bc53923a12a7ed6b8f3d1f4a0482f4"
+    "00a99f4935a0eed30bf66c041033dcecac5a0c2ecfbb029d1ad5ea2da18b2127"
+    "f362a47ad4ea358e35ee4cd07bb66d848aa83ce65c8b46932c79129cfe31ea0d"
+    "a58b26fef2a6c138ede88f6b1e6ad4d3cbf56c8414cea676e879a29a0e33cde8"
+    "0699b94894c18717e644d2374ea7c99635c2d1d09bef6c849fca6286ba29825b"
+    "1fa27900ed203252268f616ff2cac17854ec3586358a72d27bb66e8433d6c222"
+    "f2446009afac419d62317ac99b0b7a01145d51d5022800520cc8e18a686c6c18"
+    "9c4624a512f90a5a22bc4ea512336ac19b0b2a859696b91a0ce608b94ff68ed9"
+    "98f165112883d01ef1b220962f9b869c8630ea0d610517fdf216c078e0e8b590"
+    "3e585521b849290b6a46b6a4a2590b1a19bc03ee1d22abc05c864fea7c76e9c6"
+    "250ebab8096a98d07bf16c0424ccecd129f5e22f9c56299dbe33cac49b8b864d"
+    "b7da184852ed8d67355496d5dbe96c846446d6a4b2b5029a1dbcb09c1e33fac8"
+    "9b0bac05f32ac128e0a8ae6b"
+)
+_AUD_DRK_C0_176: bytes = bytes.fromhex(
+    "000000007884e35b0000000000000000b6fa5396000000008cdfb8ff2d9c46f0"
+    "9f00d52c000000008d56ffafb9eb8fd8a2698002000000000000000000000000"
+    "1aba39970000000000000000aed35618952ab244000000009239b38c00000000"
+    "000000001e64cdb66d5e909000000000000000000000000033fa694aff43786c"
+    "0000000026b02d220000000000000000fcc2d946000000005169ff6f00000000"
+    "5c1a380369fdcefadeba9c78d717714a"
+)
+_AUD_PERM304_PACKED: bytes = bytes.fromhex(
+    "b05ea270e9e553b9603f762d2cb4281915295b388969d1c4cc256f900e1219f4"
+    "b3dfb88b23352089144859c5506a5c9530128e0e3327274aee538472c598376d"
+    "30866459e40c1a92ab104293d92e830a895032a50ce1898f9b9b4a48d432e9c3"
+    "a3c32933d944b891e81c104177fe7dcbf9c4123630361a959267ed820471c208"
+    "12ab372cca9c691a454284804adfa10eda54d1a3f10c4f1e9d2f2c18ace1f35e"
+    "4240bc2c4e8ca14b8e966cfce26c68388bc91238588e8d3071654d409e8e6046"
+    "8bd72dc92f5cee286242678e02ce0902c358f1b763e0368e328af5aaf6055817"
+    "4aad7208c1c721c8a414b73cf43104af278e4da7b864b467ec9aa987051975d4"
+    "94aa922f72887289e8412de69f933040bd03c88dcc90329df47cb0f5688fa82a"
+    "205d344b372a1f3859a4d645b45361190b106958f9d1619321bb8d2d8fbca299"
+    "858734422b9da993f451e13c5a7562a99c81a1e64e64"
+)
+_AUD_CA: tuple[int, ...] = (0x0E, 0x42, 0x8E, 0x7B, 0x30, 0xFD, 0xA2, 0x2A)
+_AUD_CB: tuple[int, ...] = (0x92, 0x86, 0xAA, 0x37, 0xFE, 0xCE, 0x50, 0xEE)
+_AUD_GROUPS11: tuple[tuple[int, int, int, int, bytes, int, int], ...] = (
+    ( 8, 14,  1, 12, bytes.fromhex("49343ddc6f3cc07056126475a8a8f146"), 0xB270F23F, 0xB42AD747),
+    ( 1, 10,  2, 13, bytes.fromhex("9ce4528c7ae1fab60c332082c765c2a4"), 0x855BF259, 0x1CB3E9F8),
+    ( 4, 16,  3, 14, bytes.fromhex("63480bb7706afa98b4713acc10f8bb85"), 0xABB6622A, 0x6A4BB27C),
+    (13, 18,  4, 15, bytes.fromhex("cc2b06a8c85e129c585e3ed3387c9f42"), 0x3EB83F97, 0x6C9EC8B0),
+    ( 5, 11,  5, 19, bytes.fromhex("39c270d4ba75759f1ae89d7cdd28a479"), 0x6C4F8F07, 0xF424B8EE),
+    ( 0,  3,  6, 19, bytes.fromhex("27fee6baef13bab9273fc5c0a7d36d77"), 0xB5C7C656, 0xD8B4C2B5),
+    ( 6,  9,  7, 19, bytes.fromhex("78f727d00dbc7de4eb667371562e04d0"), 0x01F4D384, 0x45755B7A),
+    (12, 20,  8, 19, bytes.fromhex("49e71b2e9e12deecbd210c2fff5acd8f"), 0x3D3125FE, 0x089DD893),
+    (15, 21,  9, 19, bytes.fromhex("012fa146645b104c6975939ebb75cfdf"), 0x18BC3CF9, 0x127EE91E),
+    (17, 19, 10, 16, bytes.fromhex("ecce9c892b686356281c04b47a481574"), 0x9DAC511C, 0x0F348948),
+    ( 2,  7, 11, 17, bytes.fromhex("33d8eeaaa01e57017ac4f08bfab985fa"), 0x2E58AB9D, 0x311DB130),
+)
+
+
+def _aud_unpack_9bit(blob: bytes, count: int) -> tuple[int, ...]:
+    vals: list[int] = []
+    acc = 0
+    nbits = 0
+    pos = 0
+    for _ in range(count):
+        while nbits < 9:
+            acc |= blob[pos] << nbits
+            pos += 1
+            nbits += 8
+        vals.append(acc & 0x1FF)
+        acc >>= 9
+        nbits -= 9
+    return tuple(vals)
+
+
+_AUD_DRK_IDX352: tuple[int, ...] = _aud_unpack_9bit(_AUD_DRK_SPECS396, 352)
+_AUD_DRK_UNPACKED: tuple[tuple[int, int, bytes, int], ...] = tuple(
+    (_AUD_DRK_IDX352[2 * i], _AUD_DRK_IDX352[2 * i + 1], _TEXT_M_INV_LUTS[i & 7], _AUD_DRK_C0_176[i])
+    for i in range(176)
+)
+_AUD_PERM304: tuple[int, ...] = _aud_unpack_9bit(_AUD_PERM304_PACKED, 304)
+_AUD_RK_CACHE: dict[bytes, tuple[tuple[int, int, int, int], ...]] = {}
+
+
+def _aud_decrypt_seed384(seed384: bytes) -> bytes:
+    sbox = _VID_SPN_SBOX
+    mask = _AUD_SEED_MASK384
+    b0 = seed384[0] ^ mask[0]
+    s = [b0] + [seed384[j] ^ b0 ^ mask[j] for j in range(1, 16)]
+    out = bytearray(384)
+    out[:16] = bytes(s)
+
+    for blk in range(23):
+        off = 16 + (blk << 4)
+        cw = [seed384[off + j] ^ mask[off + j] for j in range(16)]
+        a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 = cw
+        k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15 = s
+
+        for _ in range(7):
+            n0 = sbox[a0 ^ a4 ^ a8] ^ k0
+            n1 = sbox[a4 ^ a12] ^ k1
+            n2 = sbox[a8 ^ a12] ^ k2
+            n3 = sbox[a12] ^ k3
+
+            n4 = sbox[a1 ^ a5 ^ a9] ^ k4
+            n5 = sbox[a5 ^ a13] ^ k5
+            n6 = sbox[a9 ^ a13] ^ k6
+            n7 = sbox[a13] ^ k7
+
+            n8 = sbox[a2 ^ a6 ^ a10] ^ k8
+            n9 = sbox[a6 ^ a14] ^ k9
+            n10 = sbox[a10 ^ a14] ^ k10
+            n11 = sbox[a14] ^ k11
+
+            n12 = sbox[a3 ^ a7 ^ a11] ^ k12
+            n13 = sbox[a7 ^ a15] ^ k13
+            n14 = sbox[a11 ^ a15] ^ k14
+            n15 = sbox[a15] ^ k15
+
+            a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15 = (
+                n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15
+            )
+            k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15 = (
+                ((k7 ^ k10) + k6 - k3) & 0xFF,
+                ((k8 ^ k11) + k7 - k4) & 0xFF,
+                ((k9 ^ k12) + k8 - k5) & 0xFF,
+                ((k10 ^ k13) + k9 - k6) & 0xFF,
+                ((k11 ^ k14) + k10 - k7) & 0xFF,
+                ((k12 ^ k15) + k11 - k8) & 0xFF,
+                ((k13 ^ k0) + k12 - k9) & 0xFF,
+                ((k14 ^ k1) + k13 - k10) & 0xFF,
+                ((k15 ^ k2) + k14 - k11) & 0xFF,
+                ((k0 ^ k3) + k15 - k12) & 0xFF,
+                ((k1 ^ k4) + k0 - k13) & 0xFF,
+                ((k2 ^ k5) + k1 - k14) & 0xFF,
+                ((k3 ^ k6) + k2 - k15) & 0xFF,
+                ((k4 ^ k7) + k3 - k0) & 0xFF,
+                ((k5 ^ k8) + k4 - k1) & 0xFF,
+                ((k6 ^ k9) + k5 - k2) & 0xFF,
+            )
+
+        out[off : off + 16] = bytes(
+            (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15)
+        )
+        s = cw
+
+    return bytes(out)
+
+
+def _aud_derive_eq_rks(seed384: bytes) -> tuple[tuple[int, int, int, int], ...]:
+    cached = _AUD_RK_CACHE.get(seed384)
+    if cached is not None:
+        return cached
+    d80_384 = _aud_decrypt_seed384(seed384)
+    b = [c0 ^ tbl[d80_384[k0] ^ d80_384[k1]] for k0, k1, tbl, c0 in _AUD_DRK_UNPACKED]
+    rks: list[tuple[int, int, int, int]] = []
+    for r in range(11):
+        base = r << 4
+        rks.append((
+            (b[base] << 24) | (b[base + 1] << 16) | (b[base + 2] << 8) | b[base + 3],
+            (b[base + 4] << 24) | (b[base + 5] << 16) | (b[base + 6] << 8) | b[base + 7],
+            (b[base + 8] << 24) | (b[base + 9] << 16) | (b[base + 10] << 8) | b[base + 11],
+            (b[base + 12] << 24) | (b[base + 13] << 16) | (b[base + 14] << 8) | b[base + 15],
+        ))
+    # Store in reversed order to reuse _vid_aes_cbc_decrypt (which applies rks[10]..rks[0]).
+    rk_tuple = tuple(reversed(rks))
+    if len(_AUD_RK_CACHE) < 64:
+        _AUD_RK_CACHE[seed384] = rk_tuple
+    return rk_tuple
+
+
+def _aud_prng_stream_304(hdr16: bytes) -> bytes:
+    x0, x1, x2, x3 = struct.unpack(">4I", hdr16)
+    x0 ^= 0xC7F83DFE
+    x1 ^= 0x1A090DCC
+    x2 ^= 0x6C96DFA0
+    x3 ^= 0x5703BA80
+    out = bytearray(304)
+    pack_into = struct.pack_into
+    m32 = _MASK32
+    for i in range(19):
+        a = x0 ^ 0x1728345F
+        b = x1 ^ 0x86692168
+        c = x2 & 0x6ED410DD
+        d = (x3 - 0xA4948C46) & m32
+        t = (((((d - b) & m32) ^ c ^ 0x8784A958) - 0xF3A082CB + a) & m32) * 0xD50C5A3D & m32
+        p = (b - t) & m32
+        q = (c + t) & m32
+        r = (b + 0x5FF19409 - q) & m32
+        u = t ^ a
+        x0 = ((r ^ u) * 0x19BC0307) & m32
+        x1 = (p - x0) & m32
+        x2 = (q - x0) & m32
+        x3 = u ^ x0
+        pack_into(">4I", out, i << 4, x0, x1, x2, x3)
+    return bytes(out)
+
+
+def _run_audio_vm(
+    sinf_iv: bytes,
+    sinf_body: bytes,
+    *,
+    d80: bytes = _D80_CONST,
+    max_steps: int = 5_000_000,
+) -> tuple[list[int], int]:
+    del max_steps
+    iv = bytes(sinf_iv)
+    body = bytes(sinf_body)
+    seed = bytes(d80)
+    if len(iv) != 16:
+        raise ValueError(f"sinf_iv must be 16 bytes, got {len(iv)}")
+    if len(body) < 320:
+        raise ValueError(f"sinf_body must be at least 320 bytes, got {len(body)}")
+    if len(seed) not in (384, 512):
+        raise ValueError(f"d80 must be 384 or 512 bytes, got {len(seed)}")
+
+    eq_rks = _aud_derive_eq_rks(seed[:384])
+    raw = _vid_aes_cbc_decrypt(iv, body[:320], eq_rks)
+
+    stm = _aud_prng_stream_304(raw[:16])
+    s = bytearray(320)
+    s[:16] = raw[:16]
+    perm = _AUD_PERM304
+    for i in range(304):
+        s[16 + i] = raw[perm[i]] ^ stm[i]
+
+    ca, cb = _AUD_CA, _AUD_CB
+    a_cols = [s[288 + j] ^ s[304 + j] ^ ca[j] for j in range(8)]
+    b_cols = [s[296 + j] ^ s[312 + j] ^ cb[j] for j in range(8)]
+    e_cols = [_mat8_apply(a_cols, b_cols[j]) for j in range(8)]
+    e_tbl = [0] * 256
+    for bit in range(8):
+        col = e_cols[bit]
+        step = 1 << bit
+        for base in range(0, 256, step << 1):
+            for k in range(base, base + step):
+                e_tbl[k + step] = e_tbl[k] ^ col
+
+    out = [0] * 88
+    for ga, gb, b1, b2, cs, ma, mb in _AUD_GROUPS11:
+        o1, o2 = b1 << 4, b2 << 4
+        ga4, gb4 = ga << 2, gb << 2
+        for w in range(4):
+            j = w << 2
+            word = (
+                (e_tbl[s[o1 + j] ^ s[o2 + j] ^ cs[j]] << 24)
+                | (e_tbl[s[o1 + j + 1] ^ s[o2 + j + 1] ^ cs[j + 1]] << 16)
+                | (e_tbl[s[o1 + j + 2] ^ s[o2 + j + 2] ^ cs[j + 2]] << 8)
+                | e_tbl[s[o1 + j + 3] ^ s[o2 + j + 3] ^ cs[j + 3]]
+            )
+            out[ga4 + w] = word ^ ma
+            out[gb4 + w] = word ^ mb
+
+    return out, 0
+
+
 def derive_audio_key_iv(sinf2_bytes: bytes, *, max_steps: int = 5_000_000) -> tuple[bytes, bytes, int]:
     """Derive (key16, iv16, block_steps) for a Classic audio (TT=0x24) or subtitle (TT=0x23) track from sinf2."""
     if sinf2_track_type(sinf2_bytes) == _TT_TEXT:
         return derive_text_key_iv(sinf2_bytes, max_steps=max(max_steps, 10_000_000))
     iv, sinf_iv, sinf_body = parse_audio_sinf2(sinf2_bytes)
-    vreg_init, img_segs, blocks, run_vm = _get_audio_runtime()
-    machine = _FastAudioVM(vreg_init, img_segs)
-    machine.slots["198"][:512] = sinf_iv + bytes(512 - len(sinf_iv))
-    machine.slots["548"][:512] = sinf_body + bytes(512 - len(sinf_body))
-    sd = _AUD_SLOTS["d80"]
-    slot_d80 = machine.slots["d80"]
-    for i in range(512):
-        slot_d80[i] = _D80_CONST[i] ^ (((-31 * (sd + i)) & 0xFF) ^ 0xBB)
-    machine.frame[0x340] = _AUD_VA
-    machine.frame[0x198] = _AUD_SLOTS["198"]
-    machine.frame[0x548] = _AUD_SLOTS["548"]
-    machine.frame[0xD80] = _AUD_SLOTS["d80"]
-    machine.frame[0x50] = _AUD_SLOTS["50"]
-    machine.regs["rbp"] = _AUD_RBP
-    machine.regs["rsp"] = _AUD_RBP - 0x6078
-    machine.regs["rax"] = 320 ^ _K_ENC
-    machine.regs["r13"] = 0x148680
-    machine.regs["r15"] = 1044
-    machine.regs["r12"] = 0xD66A911F
-
-    if run_vm is not None:
-        _, steps = run_vm(machine, entry=0x567683, max_steps=max_steps)
-    else:
-        rip = 0x567683
-        steps = 0
-        while steps < max_steps and len(machine.rk) < 88:
-            if rip == 0x5679C7:
-                machine.rk[machine.regs["rcx"]] = machine.rdmem(
-                    (machine.regs["rdx"] + machine.regs["rsi"] * 4) & _MASK64, 4
-                )
-            fn = blocks.get(rip)
-            if fn is None:
-                raise MediaError(f"audio VM reached unmapped block {rip:#x}", steps=steps)
-            rip = fn(machine)
-            steps += 1
-
-    if len(machine.rk) < 88:
-        raise MediaError("audio sinf2 VM did not emit 88 RK words", emitted=len(machine.rk), steps=steps)
-    rk = [machine.rk[i] for i in range(88)]
+    rk, steps = _run_audio_vm(sinf_iv, sinf_body, max_steps=max_steps)
     key = _decode_audio_rk88(rk)
     return key, iv, steps
 

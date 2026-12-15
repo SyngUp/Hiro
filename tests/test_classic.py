@@ -304,6 +304,21 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
             self.assertEqual(k_c, b"T" * 16)
         self.assertEqual(calls, [("video", 0x25), ("text", 0x23), ("audio", 0x24), ("text", 0x23), ("text", 0x23)])
 
+    def test_audio_vm_lifted_matches_reference_vector(self) -> None:
+        rk, steps = classic._run_audio_vm(bytes(range(16)), bytes(320))
+        self.assertEqual(len(rk), 88)
+        self.assertEqual(steps, 0)
+        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk))
+        digest = hashlib.sha256(b"".join(w.to_bytes(4, "little") for w in rk)).hexdigest()
+        self.assertEqual(digest, "1e6e2dc870de217eb93335fcea52f899459a60f51ff35dc214f4d3e21dd84463")
+        self.assertEqual(classic._run_audio_vm(bytes(range(16)), bytes(320))[0], rk)
+        custom_seed384 = bytes((i * 23 + 5) & 0xFF for i in range(384))
+        rk_384, s_384 = classic._run_audio_vm(bytes(range(16)), bytes(320), d80=custom_seed384)
+        rk_512, s_512 = classic._run_audio_vm(bytes(range(16)), bytes(320), d80=custom_seed384 + bytes(128))
+        self.assertEqual((len(rk_384), s_384, s_512), (88, 0, 0))
+        self.assertEqual(rk_384, rk_512)
+        self.assertNotEqual(rk_384, rk)
+
     def test_bundle_contains_vm3_text_runtime(self) -> None:
         rk, steps = classic._run_text_vm(bytes(range(16)), bytes(320))
         self.assertEqual(len(rk), 88)
