@@ -46,10 +46,13 @@ def _bootstrap_plain(*, tlv8: bytes | None = None) -> bytes:
 
 
 class ClassicKeybagModuleTests(unittest.TestCase):
-    def test_patched_sids_ir_contains_h3_blocks(self) -> None:
-        image = classic_sids._load_image()
-        for address in (0x641334, 0x64133A, 0x641F26, 0x641F2A, 0x641F3C):
-            self.assertIn(address, image.records)
+    def test_classic_sids_ir_archive_is_removed(self) -> None:
+        ir_path = (
+            Path(classic_sids.__file__).resolve().parent
+            / "data"
+            / "classic_sids_ir.xz"
+        )
+        self.assertFalse(ir_path.exists())
 
     def test_h3_record2_selection_and_partial_bag(self) -> None:
         field1 = (b"A" * 16, b"C" * 384)

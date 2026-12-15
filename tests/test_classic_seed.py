@@ -324,56 +324,56 @@ class AccountMaterialTests(unittest.TestCase):
                     self.assertFalse(rt.classic_seed_ctx.has_account_material)
                     self.assertIsNone(rt.classic_seed_ctx.fallback_seed)
 
-    def test_classic_sids_ir_is_lazy_loaded_and_cli_state_binds_sids(self) -> None:
+    def test_classic_sids_has_no_ir_and_cli_state_binds_sids(self) -> None:
         from hiro import classic_sids, cli
 
-        saved_image = classic_sids._IMAGE
-        classic_sids._IMAGE = None
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                mid = bytes(range(60))
-                state = _write_state(
-                    Path(tmp) / "state",
-                    sids=make_sids_blob(b"cli-sids"),
-                    device=make_device_state_doc(mid),
-                )
-                sinf_file = Path(tmp) / "sub.der"
-                sinf_file.write_bytes(_make_pkcs7_sinf2(fourcc=b"c608", track_type=0x23))
-                captured: list[object] = []
+        ir_path = (
+            Path(classic_sids.__file__).resolve().parent
+            / "data"
+            / "classic_sids_ir.xz"
+        )
+        self.assertFalse(ir_path.exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            mid = bytes(range(60))
+            state = _write_state(
+                Path(tmp) / "state",
+                sids=make_sids_blob(b"cli-sids"),
+                device=make_device_state_doc(mid),
+            )
+            sinf_file = Path(tmp) / "sub.der"
+            sinf_file.write_bytes(_make_pkcs7_sinf2(fourcc=b"c608", track_type=0x23))
+            captured: list[object] = []
 
-                def fake_derive(sinf2, track="audio", *, seed_context=None):
-                    captured.append(seed_context)
-                    return (b"K" * 16, b"I" * 16, 1)
+            def fake_derive(sinf2, track="audio", *, seed_context=None):
+                captured.append(seed_context)
+                return (b"K" * 16, b"I" * 16, 1)
 
-                with mock.patch.object(classic, "derive_track_key_iv", side_effect=fake_derive):
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        rc = cli.main([
-                            "classic", "derive", "--sinf2", str(sinf_file),
-                            "--track", "subtitle", "--state", str(state),
-                        ])
-                self.assertEqual(rc, 0)
-                self.assertIsNone(classic_sids._IMAGE)
-                self.assertEqual(len(captured), 1)
-                ctx = captured[0]
-                self.assertIsInstance(ctx, classic_seed.ClassicSeedContext)
-                self.assertTrue(ctx.has_account_material)
-                self.assertEqual(ctx.account_material[1], "0123456789abcdef")
-                self.assertEqual(ctx.account_material[2], mid)
-                self.assertFalse(classic_seed.account_material_bound())
-
-                # Corrupt dynamic account inputs in --state must be a visible error, not ignored.
-                bad_state = Path(tmp) / "bad-state"
-                bad_state.mkdir()
-                (bad_state / "IC-Info.sids").write_bytes(b"x")
-                (bad_state / "device.json").write_text("{}", encoding="utf-8")
-                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    bad_rc = cli.main([
+            with mock.patch.object(classic, "derive_track_key_iv", side_effect=fake_derive):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli.main([
                         "classic", "derive", "--sinf2", str(sinf_file),
-                        "--track", "subtitle", "--state", str(bad_state),
+                        "--track", "subtitle", "--state", str(state),
                     ])
-                self.assertNotEqual(bad_rc, 0)
-        finally:
-            classic_sids._IMAGE = saved_image
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured), 1)
+            ctx = captured[0]
+            self.assertIsInstance(ctx, classic_seed.ClassicSeedContext)
+            self.assertTrue(ctx.has_account_material)
+            self.assertEqual(ctx.account_material[1], "0123456789abcdef")
+            self.assertEqual(ctx.account_material[2], mid)
+            self.assertFalse(classic_seed.account_material_bound())
+
+            # Corrupt dynamic account inputs in --state must be a visible error, not ignored.
+            bad_state = Path(tmp) / "bad-state"
+            bad_state.mkdir()
+            (bad_state / "IC-Info.sids").write_bytes(b"x")
+            (bad_state / "device.json").write_text("{}", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                bad_rc = cli.main([
+                    "classic", "derive", "--sinf2", str(sinf_file),
+                    "--track", "subtitle", "--state", str(bad_state),
+                ])
+            self.assertNotEqual(bad_rc, 0)
 
 
 class ClassicSeedExpandTests(unittest.TestCase):
@@ -449,31 +449,159 @@ class ClassicSidsLiftedStagesTests(unittest.TestCase):
             classic_sids._derive_hmac_key(salt, s1_16).hex(),
             "797e6892525a2496274912fdd4c66ffc",
         )
-        pt = classic_sids._decrypt_sids_payload(salt, bytes(range(32)), h1)
+        pt = classic_sids._decrypt_sids_plaintext(bytes(range(32)), h1)
         self.assertEqual(
             hashlib.sha256(pt).hexdigest(),
-            "9670511040a6654b3ca16dd9000628bf08d33f78497f9227cfc2733935c34e78",
+            "6302eb0237f47299afd93de480726ff66ebe8cde43b2e981824a7c3aa126afbd",
         )
 
-    def test_sids_auth_failure_does_not_load_ir(self) -> None:
+    def test_pure_python_sids_end_to_end_records_and_h3(self) -> None:
+        import hmac as hmac_mod
+        from hiro import classic_sids, crypto
+
+        android_id = "0123456789abcdef"
+        salt = b"\x11\x22\x33\x44"
+        stride = 18
+        src18 = classic_sids._device_source(android_id)
+        ks = classic_sids._derive_parser_keystream(src18, salt, stride)
+        ks_len = len(ks)
+        div_ks = ks_len - 5
+        m32 = 0xFFFFFFFF
+
+        def ks_u32(offset: int) -> int:
+            p = offset % div_ks
+            return int.from_bytes(ks[p : p + 4], "big")
+
+        def hdr_size(pos: int) -> int:
+            return (
+                (4 + (ks[pos % ks_len] % 5))
+                + (ks[(0x137 * pos) % ks_len] % 13)
+                + 8
+                + ((ks[(0xD3 * pos) % ks_len] ^ 0x77) % 13)
+            )
+
+        def enc_tlv(pos: int, tag_id: int, body: bytes) -> bytes:
+            tag_len = 4 + (ks[pos % ks_len] % 5)
+            pad2 = ks[(0x137 * pos) % ks_len] % 13
+            pad3 = (ks[(0xD3 * pos) % ks_len] ^ 0x77) % 13
+            toff = tag_id + stride * (pos % (10 * stride))
+            mul_k = ks_u32(0x14) | 1
+            raw_len = (((len(body) ^ ks_u32(0x1BBC)) * mul_k) + ks_u32(0x226)) & m32
+            hdr8 = bytearray(b"\x00\x00\x00\x00" + raw_len.to_bytes(4, "big"))
+            for k in range(16):
+                a = ks[(k + 17) % ks_len] & 7
+                b = ks[(2 * k + 15) % ks_len] & 7
+                if a != b:
+                    hdr8[a], hdr8[b] = hdr8[b], hdr8[a]
+            return ks[toff : toff + tag_len] + bytes(pad2) + bytes(hdr8) + bytes(pad3) + body
+
+        def enc_affine(plain: bytes) -> bytes:
+            return bytes(((plain[i] * (2 * i + 1)) + i) & 0xFF for i in range(len(plain)))
+
+        def enc_rec_id(pos_body: int, rec_id: int) -> bytes:
+            mul_id = ks_u32(0x11E3) | 1
+            add_id = (ks_u32(0x2746) * ((2 * pos_body + 1) & m32)) & m32
+            xor_id = ks_u32(0x193D)
+            hi, lo = (rec_id >> 32) & m32, rec_id & m32
+            hi_in = (((hi ^ add_id) * mul_id) + xor_id) & m32
+            lo_in = (((lo ^ xor_id) * mul_id) + add_id) & m32
+            return hi_in.to_bytes(4, "big") + lo_in.to_bytes(4, "big")
+
+        def build_snapshot(spec: list[tuple[int | None, tuple[bytes, bytes] | None]]) -> bytes:
+            pt_base = 4 + len(salt) + 1
+            pad0 = ks[0] % 35
+            pos = pt_base + 12 + pad0
+            mul_c = ks_u32(0x0C) | 1
+            add_c = ks_u32(0x14A)
+            xor_c = ks_u32(0x9FC)
+            tlvs = bytearray()
+            for rid, fields in spec:
+                p = pos + hdr_size(pos)
+                rparts = bytearray()
+                if rid is not None:
+                    t1 = enc_tlv(p, 1, enc_rec_id(p + hdr_size(p), rid))
+                    rparts += t1
+                    p += len(t1)
+                if fields is not None:
+                    x16_raw, c384_raw = fields
+                    dp = p + hdr_size(p)
+                    clen_raw = (((384 ^ xor_c) * mul_c) + add_c) & m32
+                    t12 = enc_tlv(dp, 12, clen_raw.to_bytes(4, "big") + enc_affine(c384_raw))
+                    dp += len(t12)
+                    t13 = enc_tlv(dp, 13, enc_affine(x16_raw))
+                    td = enc_tlv(p, 2, t12 + t13)
+                    rparts += td
+                    p += len(td)
+                rec = enc_tlv(pos, 0, bytes(rparts))
+                tlvs += rec
+                pos += len(rec)
+            raw = bytearray(
+                bytes.fromhex("8a817f1c831a2b65")
+                + stride.to_bytes(4, "big")
+                + bytes(pad0)
+                + tlvs
+            )
+            pad_byte = 16 - (len(raw) % 16)
+            raw += bytes(pad_byte)
+            h1 = classic_sids._compute_h1(salt, src18)
+            h1_pre = bytes(a ^ b for a, b in zip(h1, classic_sids.PRE_CIPHER_XOR))
+            k_aes = crypto.ecb_encrypt(classic_sids._S3_K_ENC1, h1_pre)
+            ct = crypto.cbc_encrypt(k_aes, classic_sids._S3_CBC_IV, bytes(raw))
+            body = b"\x00\x0a\x00\x02" + bytes([len(salt) + 1]) + salt + ct + bytes([pad_byte])
+            mac = hmac_mod.digest(classic_sids._derive_hmac_key_from_h1(h1), body, "sha1")
+            return body + mac
+
+        x16_a = bytes(range(16))
+        c384_a = bytes((i * 7 + 3) & 0xFF for i in range(384))
+        x16_b = bytes(range(16, 32))
+        c384_b = bytes((i * 11 + 5) & 0xFF for i in range(384))
+
+        # Single-record snapshot round-trip.
+        sids_1 = build_snapshot([(101, (x16_a, c384_a))])
+        self.assertEqual(
+            classic_sids.derive_account_fields(sids_1, android_id),
+            (classic_sids.encode(x16_a), c384_a),
+        )
+        self.assertEqual(
+            classic_sids.derive_x16(sids_1, b"", android_id),
+            classic_sids.encode(x16_a),
+        )
+
+        # Two-record full h3: prepended in reverse wire order; record2 is index 1.
+        h3_full = build_snapshot([(101, (x16_a, c384_a)), (202, (x16_b, c384_b))])
+        self.assertEqual(
+            classic_sids.derive_account_records(h3_full, android_id),
+            [[(classic_sids.encode(x16_b), c384_b)], [(classic_sids.encode(x16_a), c384_a)]],
+        )
+        self.assertEqual(
+            classic_sids.derive_h3_account_fields(h3_full, android_id),
+            (classic_sids.encode(x16_a), c384_a),
+        )
+
+        # Two-record partial h3 where record2 (index 1, first on wire) is empty -> None.
+        h3_partial = build_snapshot([(101, None), (202, (x16_b, c384_b))])
+        self.assertIsNone(classic_sids.derive_h3_account_fields(h3_partial, android_id))
+
+        # Duplicate record ID across different offsets is deduplicated.
+        sids_dup = build_snapshot([(101, (x16_a, c384_a)), (101, (x16_b, c384_b))])
+        self.assertEqual(
+            classic_sids.derive_account_records(sids_dup, android_id),
+            [[(classic_sids.encode(x16_a), c384_a)]],
+        )
+
+    def test_sids_auth_failure_rejected(self) -> None:
         from hiro import classic_sids
 
-        saved_image = classic_sids._IMAGE
-        classic_sids._IMAGE = None
-        try:
-            sids = (
-                b"\x00\x0a\x00\x02"
-                + bytes([5])
-                + b"\x11\x22\x33\x44"
-                + bytes(32)
-                + bytes([1])
-                + bytes(20)
-            )
-            with self.assertRaisesRegex(ValueError, "authentication failed"):
-                classic_sids.derive_account_records(sids, "0123456789abcdef")
-            self.assertIsNone(classic_sids._IMAGE)
-        finally:
-            classic_sids._IMAGE = saved_image
+        sids = (
+            b"\x00\x0a\x00\x02"
+            + bytes([5])
+            + b"\x11\x22\x33\x44"
+            + bytes(32)
+            + bytes([1])
+            + bytes(20)
+        )
+        with self.assertRaisesRegex(ValueError, "authentication failed"):
+            classic_sids.derive_account_records(sids, "0123456789abcdef")
 
 
 if __name__ == "__main__":  # pragma: no cover
