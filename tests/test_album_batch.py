@@ -738,6 +738,160 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
                 self.assertEqual(Path(disp_res['succeeded'][0]['output']).name, expected_name)
                 self.assertTrue(Path(disp_res['succeeded'][0]['output']).is_file())
 
+    @with_fixed_spc(SPCK, SEED)
+    def test_mixed_quality_album_playlist_and_artist_do_not_split_folders(self) -> None:
+        masters_by_track = {
+            '1001': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS="alac",AUDIO="audio-alac-stereo-44100-24"\nv.m3u8',
+            '1002': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,CODECS="alac",AUDIO="audio-alac-stereo-48000-24"\nv.m3u8',
+            '1003': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="alac",AUDIO="audio-alac-stereo-44100-16"\nv.m3u8',
+            '2001': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS="alac",AUDIO="audio-alac-stereo-44100-24"\nv.m3u8',
+            '2002': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,CODECS="alac",AUDIO="audio-alac-stereo-48000-24"\nv.m3u8',
+            '2003': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="alac",AUDIO="audio-alac-stereo-44100-16"\nv.m3u8',
+            '3001': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="alac",AUDIO="audio-alac-stereo-44100-16"\nv.m3u8',
+            '3002': '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="alac",AUDIO="audio-alac-stereo-44100-16"\nv.m3u8',
+        }
+
+        class _MixedQualityWorld(BatchMockWorld):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dispatch_ids: list[str] = []
+
+            def __call__(self, url: str, body: bytes, headers: dict, method: str):
+                if '/v1/catalog/' in url and '/albums/9000' in url:
+                    payload = {
+                        'data': [{
+                            'id': '9000',
+                            'attributes': {
+                                'name': 'Mixed Album',
+                                'artistName': 'Demo Artist',
+                                'contentRating': 'explicit',
+                            },
+                            'relationships': {
+                                'tracks': {
+                                    'data': [
+                                        {'id': '1001', 'type': 'songs', 'attributes': {'name': 'One', 'trackNumber': 1, 'discNumber': 1}},
+                                        {'id': '1002', 'type': 'songs', 'attributes': {'name': 'Two', 'trackNumber': 2, 'discNumber': 1}},
+                                        {'id': '1003', 'type': 'songs', 'attributes': {'name': 'Three', 'trackNumber': 3, 'discNumber': 1}},
+                                    ],
+                                },
+                            },
+                        }],
+                    }
+                    return FakeResponse(200, json.dumps(payload).encode('utf-8'))
+                if '/v1/catalog/' in url and '/artists/555/albums' in url:
+                    payload = {
+                        'data': [
+                            {'id': '9000', 'type': 'albums', 'attributes': {'name': 'Mixed Album', 'artistName': 'Demo Artist'}},
+                            {'id': '9002', 'type': 'albums', 'attributes': {'name': 'CD Album', 'artistName': 'Demo Artist'}},
+                        ],
+                    }
+                    return FakeResponse(200, json.dumps(payload).encode('utf-8'))
+                if '/v1/catalog/' in url and '/artists/555' in url:
+                    payload = {'data': [{'id': '555', 'type': 'artists', 'attributes': {'name': 'Demo Artist'}}]}
+                    return FakeResponse(200, json.dumps(payload).encode('utf-8'))
+                if '/v1/catalog/' in url and '/albums/9002' in url:
+                    payload = {
+                        'data': [{
+                            'id': '9002',
+                            'attributes': {'name': 'CD Album', 'artistName': 'Demo Artist'},
+                            'relationships': {
+                                'tracks': {
+                                    'data': [
+                                        {'id': '3001', 'type': 'songs', 'attributes': {'name': 'Four', 'trackNumber': 1, 'discNumber': 1}},
+                                        {'id': '3002', 'type': 'songs', 'attributes': {'name': 'Five', 'trackNumber': 2, 'discNumber': 1}},
+                                    ],
+                                },
+                            },
+                        }],
+                    }
+                    return FakeResponse(200, json.dumps(payload).encode('utf-8'))
+                if url.endswith('/subPlaybackDispatch'):
+                    req_doc = plistlib.loads(body)
+                    self.dispatch_ids.append(str(req_doc.get('salableAdamId')))
+                if url.endswith('/master.m3u8'):
+                    adam_id = url.rstrip('/').split('/')[-2]
+                    if adam_id in masters_by_track:
+                        return FakeResponse(200, masters_by_track[adam_id].encode('utf-8'))
+                return super().__call__(url, body, headers, method)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            world = _MixedQualityWorld()
+            rt = self._make_runtime(root, world)
+
+            # 1) Mixed-quality album keeps ONE folder using the highest quality while preserving per-track filenames.
+            album_out = root / 'album_out'
+            album_res = rt.run(
+                'https://music.apple.com/jp/album/mixed/9000',
+                quality='alac',
+                out=str(album_out),
+                dir_template='{album} [{quality}] {tag}',
+                name_template='{disc}-{track:02d} {title} [{quality}]',
+                embed_metadata=False,
+                embed_artwork=False,
+                fetch_lyrics=False,
+                faststart=False,
+                alac_repair=False,
+                skip_precheck=True,
+                song_concurrency=3,
+            )
+            self.assertEqual(album_res['succeeded_count'], 3)
+            expected_album_dir = album_out / 'Mixed Album [24-bit 48kHz] [E]'
+            self.assertEqual(Path(album_res['output_dir']), expected_album_dir)
+            self.assertEqual([p.name for p in album_out.iterdir()], ['Mixed Album [24-bit 48kHz] [E]'])
+            self.assertEqual(
+                [Path(item['output']) for item in album_res['succeeded']],
+                [
+                    expected_album_dir / '1-01 One [24-bit 44.1kHz].m4a',
+                    expected_album_dir / '1-02 Two [24-bit 48kHz].m4a',
+                    expected_album_dir / '1-03 Three [16-bit 44.1kHz].m4a',
+                ],
+            )
+            # Prefetched dispatches are reused without re-dispatching each track.
+            self.assertEqual(sorted(world.dispatch_ids), ['1001', '1002', '1003'])
+
+            # 2) Playlist with {codec}/{quality} in playlist_dir_template also stays in one folder.
+            pl_out = root / 'pl_out'
+            pl_res = rt.run_batch(
+                ['https://music.apple.com/jp/playlist/pl.demo1'],
+                quality='alac',
+                out=str(pl_out),
+                playlist_dir_template='playlists/{playlist} [{codec} {quality}]',
+                embed_metadata=False,
+                embed_artwork=False,
+                fetch_lyrics=False,
+                faststart=False,
+                alac_repair=False,
+                skip_precheck=True,
+                song_concurrency=2,
+            )
+            self.assertEqual(pl_res['succeeded_count'], 3)
+            expected_pl_dir = pl_out / 'playlists' / 'Demo Playlist [ALAC 24-bit 48kHz]'
+            self.assertEqual([p.name for p in (pl_out / 'playlists').iterdir()], ['Demo Playlist [ALAC 24-bit 48kHz]'])
+            for item in pl_res['succeeded']:
+                self.assertEqual(Path(item['output']).parent, expected_pl_dir)
+
+            # 3) Artist collection isolates each album's folder quality independently.
+            artist_out = root / 'artist_out'
+            artist_res = rt.run(
+                'https://music.apple.com/jp/artist/demo/555',
+                quality='alac',
+                out=str(artist_out),
+                dir_template='{album} [{quality}]',
+                embed_metadata=False,
+                embed_artwork=False,
+                fetch_lyrics=False,
+                faststart=False,
+                alac_repair=False,
+                skip_precheck=True,
+                song_concurrency=2,
+            )
+            self.assertEqual(artist_res['succeeded_count'], 5)
+            self.assertEqual(
+                sorted(p.name for p in artist_out.iterdir()),
+                ['CD Album [16-bit 44.1kHz]', 'Mixed Album [24-bit 48kHz]'],
+            )
+
 
 class CliBatchAndNetOptionsTests(unittest.TestCase):
     def test_parser_supports_batch_tracks_timeout_retries(self) -> None:

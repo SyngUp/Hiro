@@ -48,6 +48,7 @@ from .runtime import (
     Runtime,
     _LoggingHttpProxy,
     _batch_naming_track,
+    _dir_group_key,
     _is_collection_link,
     _is_directory_output,
     _merge_catalog_tracks,
@@ -81,7 +82,9 @@ from .urls import (
     parse_link,
     parse_track_selection,
     read_batch_file,
+    select_collection_stream_tags,
     select_tracks,
+    stream_template_rank,
     stream_template_tags,
     validate_dir_template,
     validate_disc_dir_template,
@@ -608,6 +611,7 @@ def _run_inspect(
     queue_kinds: list[str] = []
     queue_playlists: list[str] = []
     queue_playlist_indices: list[int | None] = []
+    queue_collection_indices: list[int | None] = []
     station_links: list[StoreLink] = []
     is_collection_or_batch = batch_mode
 
@@ -631,6 +635,7 @@ def _run_inspect(
             collection = runtime._resolve_catalog(ctx, link)
             selected = select_tracks(collection.tracks, tracks_spec)
             collections.append({**collection.to_dict(), 'selected_tracks': len(selected)})
+            col_idx = len(collections) - 1
             for col_pos, track in enumerate(selected, 1):
                 track_link = StoreLink(
                     kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
@@ -643,6 +648,7 @@ def _run_inspect(
                 queue_kinds.append(collection.kind)
                 queue_playlists.append(collection.title if collection.kind == 'playlist' else '')
                 queue_playlist_indices.append(col_pos if collection.kind == 'playlist' else None)
+                queue_collection_indices.append(col_idx)
         else:
             adam_id = link.track_id or link.resource_id
             single_kind = 'music-video' if link.kind in ('music-video', 'music-videos') else 'song'
@@ -653,6 +659,7 @@ def _run_inspect(
             queue_kinds.append(single_kind)
             queue_playlists.append('')
             queue_playlist_indices.append(None)
+            queue_collection_indices.append(None)
     else:
         parsed_batch_links: list[StoreLink] = []
         for raw_url in url_list:
@@ -709,6 +716,7 @@ def _run_inspect(
                     })
                     continue
                 collections.append({**collection.to_dict(), 'selected_tracks': len(selected)})
+                col_idx = len(collections) - 1
                 for col_pos, track in enumerate(selected, 1):
                     track_link = StoreLink(
                         kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
@@ -721,6 +729,7 @@ def _run_inspect(
                     queue_kinds.append(collection.kind)
                     queue_playlists.append(collection.title if collection.kind == 'playlist' else '')
                     queue_playlist_indices.append(col_pos if collection.kind == 'playlist' else None)
+                    queue_collection_indices.append(col_idx)
             else:
                 adam_id = link.track_id or link.resource_id
                 single_kind = 'music-video' if link.kind in ('music-video', 'music-videos') else 'song'
@@ -729,6 +738,7 @@ def _run_inspect(
                 queue_kinds.append(single_kind)
                 queue_playlists.append('')
                 queue_playlist_indices.append(None)
+                queue_collection_indices.append(None)
 
     out_dir: Path | None = None
     if not list_variants and is_collection_or_batch:
@@ -742,6 +752,7 @@ def _run_inspect(
     entries: list[dict] = []
     used_names: set[str] = set()
     planned_dirs: list[Path] = []
+    pending_dry_run: list[dict[str, Any]] = []
     for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
         try:
             master_url, master, dispatch_meta = _resolve_master_for_track(runtime, ctx, adam_id)
@@ -785,63 +796,31 @@ def _run_inspect(
                     })
                 else:
                     codec_tag, quality_tag = stream_template_tags(classic_asset=chosen_asset)
-                    if is_collection_or_batch:
-                        naming_track = _batch_naming_track(merged, adam_id, kind)
-                        assert out_dir is not None
-                        item_kind = queue_kinds[pos - 1]
-                        item_playlist = item_kind == 'playlist'
-                        item_playlist_name = (queue_playlists[pos - 1] or None) if item_playlist else None
-                        item_template = (
-                            (playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE)
-                            if (item_playlist and name_template is None)
-                            else effective_template
-                        )
-                        item_dir = _track_output_dir(
-                            out_dir, naming_track, item_kind,
-                            is_default=is_default_layout, dir_template=dir_template,
-                            playlist_dir_template=playlist_dir_template,
-                            disc_dir_template=disc_dir_template,
-                            playlist_name=item_playlist_name,
-                            codec=codec_tag, quality=quality_tag,
-                            explicit_tag=explicit_tag, clean_tag=clean_tag,
-                            apple_master_tag=apple_master_tag,
-                        )
-                        planned_dirs.append(item_dir)
-                        target = _unique_batch_target(
-                            item_dir, naming_track, item_template, used_names,
-                            playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
-                            playlist_name=item_playlist_name,
-                            codec=codec_tag, quality=quality_tag,
-                            explicit_tag=explicit_tag, clean_tag=clean_tag,
-                            apple_master_tag=apple_master_tag,
-                        )
-                    else:
-                        out_is_dir = _is_directory_output(args.out) or (
-                            bool(default_dir_layout) and args.out is not None and not Path(str(args.out)).expanduser().suffix
-                        )
-                        use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
-                        target = _plan_single_output_path(
-                            args.out, adam_id, track_link.kind, track=merged,
-                            name_template=effective_template if use_name_template else None,
-                            dir_template=dir_template,
-                            disc_dir_template=disc_dir_template,
-                            default_dir_layout=default_dir_layout,
-                            codec=codec_tag, quality=quality_tag,
-                            explicit_tag=explicit_tag, clean_tag=clean_tag,
-                            apple_master_tag=apple_master_tag,
-                        )
-                    chosen_desc = describe_classic_asset(chosen_asset)
-                    _log.info(
-                        'dry-run: {}/{} id={}{} classic={} ({}) -> {}',
-                        pos, len(queue), adam_id,
-                        f' title={title!r}' if title else '',
-                        chosen_asset.flavor, ','.join(chosen_desc['tracks']), target,
+                    rank = stream_template_rank(classic_asset=chosen_asset, candidate_index=0)
+                    item_kind = queue_kinds[pos - 1]
+                    item_playlist_name = (queue_playlists[pos - 1] or None) if item_kind == 'playlist' else None
+                    group_key = _dir_group_key(
+                        merged,
+                        item_kind,
+                        collection_index=queue_collection_indices[pos - 1],
+                        playlist_name=item_playlist_name,
                     )
-                    entries.append({
-                        'index': pos, 'url': track_link.url, 'adam_id': adam_id, 'kind': kind,
-                        'protocol': 'classic', 'title': title, 'artist': artist, 'album': album,
-                        'output': str(target), 'video_quality': video_quality,
-                        'selected_asset': chosen_desc,
+                    pending_dry_run.append({
+                        'protocol': 'classic',
+                        'pos': pos,
+                        'track_link': track_link,
+                        'adam_id': adam_id,
+                        'kind': kind,
+                        'merged': merged,
+                        'title': title,
+                        'artist': artist,
+                        'album': album,
+                        'codec_tag': codec_tag,
+                        'quality_tag': quality_tag,
+                        'rank': rank,
+                        'group_key': group_key,
+                        'chosen_asset': chosen_asset,
+                        'chosen_desc': describe_classic_asset(chosen_asset),
                     })
             elif not isinstance(master, m3u8_mod.MasterPlaylist):
                 raise PlaylistError('unexpected master playlist object')
@@ -888,8 +867,9 @@ def _run_inspect(
             else:
                 selected_variant = None
                 effective_quality = quality
+                selected_cand_idx = 0
                 last_variant_err: PlaylistError | None = None
-                for candidate_q in _quality_candidates(quality, quality_priority):
+                for cand_idx, candidate_q in enumerate(_quality_candidates(quality, quality_priority)):
                     try:
                         candidate_variant = master.by_quality(candidate_q)
                     except PlaylistError as exc:
@@ -898,62 +878,146 @@ def _run_inspect(
                     if candidate_variant is not None:
                         selected_variant = candidate_variant
                         effective_quality = candidate_q
+                        selected_cand_idx = cand_idx
                         break
                 if selected_variant is None:
                     if last_variant_err is not None:
                         raise last_variant_err
                     raise PlaylistError('no variant matches the requested quality', quality=quality)
                 codec_tag, quality_tag = stream_template_tags(selected_variant)
-                if is_collection_or_batch:
-                    naming_track = _batch_naming_track(merged, adam_id, kind)
-                    assert out_dir is not None
-                    item_kind = queue_kinds[pos - 1]
-                    item_playlist = item_kind == 'playlist'
-                    item_playlist_name = (queue_playlists[pos - 1] or None) if item_playlist else None
-                    item_template = (
-                        (playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE)
-                        if (item_playlist and name_template is None)
-                        else effective_template
-                    )
-                    item_dir = _track_output_dir(
-                        out_dir, naming_track, item_kind,
-                        is_default=is_default_layout, dir_template=dir_template,
-                        playlist_dir_template=playlist_dir_template,
-                        disc_dir_template=disc_dir_template,
-                        playlist_name=item_playlist_name,
-                        codec=codec_tag, quality=quality_tag,
-                        explicit_tag=explicit_tag, clean_tag=clean_tag,
-                        apple_master_tag=apple_master_tag,
-                    )
-                    planned_dirs.append(item_dir)
-                    target = _unique_batch_target(
-                        item_dir, naming_track, item_template, used_names,
-                        playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
-                        playlist_name=item_playlist_name,
-                        codec=codec_tag, quality=quality_tag,
-                        explicit_tag=explicit_tag, clean_tag=clean_tag,
-                        apple_master_tag=apple_master_tag,
-                    )
-                else:
-                    out_is_dir = _is_directory_output(args.out) or (
-                        bool(default_dir_layout) and args.out is not None and not Path(str(args.out)).expanduser().suffix
-                    )
-                    use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
-                    target = _plan_single_output_path(
-                        args.out,
-                        adam_id,
-                        track_link.kind,
-                        track=merged,
-                        name_template=effective_template if use_name_template else None,
-                        dir_template=dir_template,
-                        disc_dir_template=disc_dir_template,
-                        default_dir_layout=default_dir_layout,
-                        codec=codec_tag,
-                        quality=quality_tag,
-                        explicit_tag=explicit_tag,
-                        clean_tag=clean_tag,
-                        apple_master_tag=apple_master_tag,
-                    )
+                rank = stream_template_rank(selected_variant, candidate_index=selected_cand_idx)
+                item_kind = queue_kinds[pos - 1]
+                item_playlist_name = (queue_playlists[pos - 1] or None) if item_kind == 'playlist' else None
+                group_key = _dir_group_key(
+                    merged,
+                    item_kind,
+                    collection_index=queue_collection_indices[pos - 1],
+                    playlist_name=item_playlist_name,
+                )
+                pending_dry_run.append({
+                    'protocol': 'hls',
+                    'pos': pos,
+                    'track_link': track_link,
+                    'adam_id': adam_id,
+                    'kind': kind,
+                    'merged': merged,
+                    'title': title,
+                    'artist': artist,
+                    'album': album,
+                    'codec_tag': codec_tag,
+                    'quality_tag': quality_tag,
+                    'rank': rank,
+                    'group_key': group_key,
+                    'effective_quality': effective_quality,
+                    'selected_variant': selected_variant,
+                })
+        except Exception as exc:
+            if not is_collection_or_batch:
+                raise
+            _log.error('track {}/{} inspect failed (id={}): {}', pos, len(queue), adam_id, exc)
+            failed.append({
+                'index': pos,
+                'url': track_link.url,
+                'adam_id': adam_id,
+                'title': track_meta.title if track_meta is not None else '',
+                'error_type': type(exc).__name__,
+                'error': str(exc),
+            })
+
+    if not list_variants and pending_dry_run:
+        dry_run_group_candidates: dict[tuple[Any, ...], list[tuple[tuple[int, ...], str, str]]] = {}
+        for item in pending_dry_run:
+            gkey = item['group_key']
+            if gkey is not None:
+                dry_run_group_candidates.setdefault(gkey, []).append(
+                    (item['rank'], item['codec_tag'], item['quality_tag'])
+                )
+        dry_run_dir_tags: dict[tuple[Any, ...], tuple[str, str]] = {}
+        for gkey, g_cands in dry_run_group_candidates.items():
+            chosen_tags = select_collection_stream_tags(g_cands)
+            if chosen_tags[0] or chosen_tags[1]:
+                dry_run_dir_tags[gkey] = chosen_tags
+
+        for item in pending_dry_run:
+            pos = item['pos']
+            track_link = item['track_link']
+            adam_id = item['adam_id']
+            kind = item['kind']
+            merged = item['merged']
+            title = item['title']
+            artist = item['artist']
+            album = item['album']
+            codec_tag = item['codec_tag']
+            quality_tag = item['quality_tag']
+            gkey = item['group_key']
+            dir_codec, dir_quality = (
+                dry_run_dir_tags.get(gkey, (codec_tag, quality_tag))
+                if gkey is not None
+                else (codec_tag, quality_tag)
+            )
+            if is_collection_or_batch:
+                naming_track = _batch_naming_track(merged, adam_id, kind)
+                assert out_dir is not None
+                item_kind = queue_kinds[pos - 1]
+                item_playlist = item_kind == 'playlist'
+                item_playlist_name = (queue_playlists[pos - 1] or None) if item_playlist else None
+                item_template = (
+                    (playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE)
+                    if (item_playlist and name_template is None)
+                    else effective_template
+                )
+                item_dir = _track_output_dir(
+                    out_dir, naming_track, item_kind,
+                    is_default=is_default_layout, dir_template=dir_template,
+                    playlist_dir_template=playlist_dir_template,
+                    disc_dir_template=disc_dir_template,
+                    playlist_name=item_playlist_name,
+                    codec=dir_codec, quality=dir_quality,
+                    explicit_tag=explicit_tag, clean_tag=clean_tag,
+                    apple_master_tag=apple_master_tag,
+                )
+                planned_dirs.append(item_dir)
+                target = _unique_batch_target(
+                    item_dir, naming_track, item_template, used_names,
+                    playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
+                    playlist_name=item_playlist_name,
+                    codec=codec_tag, quality=quality_tag,
+                    explicit_tag=explicit_tag, clean_tag=clean_tag,
+                    apple_master_tag=apple_master_tag,
+                )
+            else:
+                out_is_dir = _is_directory_output(args.out) or (
+                    bool(default_dir_layout) and args.out is not None and not Path(str(args.out)).expanduser().suffix
+                )
+                use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
+                target = _plan_single_output_path(
+                    args.out, adam_id, track_link.kind, track=merged,
+                    name_template=effective_template if use_name_template else None,
+                    dir_template=dir_template,
+                    disc_dir_template=disc_dir_template,
+                    default_dir_layout=default_dir_layout,
+                    codec=codec_tag, quality=quality_tag,
+                    explicit_tag=explicit_tag, clean_tag=clean_tag,
+                    apple_master_tag=apple_master_tag,
+                )
+            if item['protocol'] == 'classic':
+                chosen_asset = item['chosen_asset']
+                chosen_desc = item['chosen_desc']
+                _log.info(
+                    'dry-run: {}/{} id={}{} classic={} ({}) -> {}',
+                    pos, len(queue), adam_id,
+                    f' title={title!r}' if title else '',
+                    chosen_asset.flavor, ','.join(chosen_desc['tracks']), target,
+                )
+                entries.append({
+                    'index': pos, 'url': track_link.url, 'adam_id': adam_id, 'kind': kind,
+                    'protocol': 'classic', 'title': title, 'artist': artist, 'album': album,
+                    'output': str(target), 'video_quality': video_quality,
+                    'selected_asset': chosen_desc,
+                })
+            else:
+                effective_quality = item['effective_quality']
+                selected_variant = item['selected_variant']
                 _log.info(
                     'dry-run: {}/{} id={}{} quality={} ({}, {} kbps) -> {}',
                     pos,
@@ -980,18 +1044,6 @@ def _run_inspect(
                     'quality': effective_quality,
                     'selected_variant': _serialize_variant(selected_variant),
                 })
-        except Exception as exc:
-            if not is_collection_or_batch:
-                raise
-            _log.error('track {}/{} inspect failed (id={}): {}', pos, len(queue), adam_id, exc)
-            failed.append({
-                'index': pos,
-                'url': track_link.url,
-                'adam_id': adam_id,
-                'title': track_meta.title if track_meta is not None else '',
-                'error_type': type(exc).__name__,
-                'error': str(exc),
-            })
 
     station_prechecks: list[dict] = []
     for station_link in station_links:

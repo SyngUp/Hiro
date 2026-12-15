@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from string import Formatter
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import parse_qs, urlparse
 
 from .errors import ConfigError, LinkError
@@ -479,6 +479,44 @@ def _variant_quality_label(variant: Any) -> str:
     return ''
 
 
+_VIDEO_TIER_HEIGHTS: dict[str, int] = {
+    '2160p': 2160,
+    '4k': 2160,
+    '1080p': 1080,
+    'hdmv': 1080,
+    '720p': 720,
+    '480p': 480,
+    'sd': 480,
+    'sdmv': 480,
+}
+
+
+def _classic_audio_kbps(asset: Any) -> int:
+    meta = getattr(asset, 'metadata', None)
+    bit_rate = meta.get('bitRate') if isinstance(meta, dict) else None
+    if isinstance(bit_rate, int) and not isinstance(bit_rate, bool) and bit_rate > 0:
+        return round(bit_rate / 1000.0) if bit_rate >= 1000 else bit_rate
+    flavor = str(getattr(asset, 'flavor', '') or '').strip()
+    for raw_num in reversed(re.findall(r'\d+', flavor)):
+        num = int(raw_num)
+        if 32 <= num <= 1536:
+            return num
+    return 0
+
+
+def _classic_video_height(desc: dict[str, Any], asset: Any) -> int:
+    resolution = str(desc.get('resolution') or '')
+    if 'x' in resolution.lower():
+        _w, _, h = resolution.lower().partition('x')
+        if h.isdigit():
+            return int(h)
+    tier = str(desc.get('quality_tier') or getattr(asset, 'flavor', '') or '').strip().lower()
+    if tier in _VIDEO_TIER_HEIGHTS:
+        return _VIDEO_TIER_HEIGHTS[tier]
+    match = re.search(r'(\d{3,4})p', tier)
+    return int(match.group(1)) if match else 0
+
+
 def _classic_codec_quality_labels(asset: Any) -> tuple[str, str]:
     from .classic import describe_classic_asset
     is_video = bool(getattr(asset, 'is_video', False))
@@ -486,21 +524,11 @@ def _classic_codec_quality_labels(asset: Any) -> tuple[str, str]:
     if is_video:
         tier = str(desc.get('quality_tier') or getattr(asset, 'flavor', '') or '').strip()
         return 'AVC', tier
-    meta = getattr(asset, 'metadata', None)
-    bit_rate = meta.get('bitRate') if isinstance(meta, dict) else None
-    quality = ''
-    if isinstance(bit_rate, int) and not isinstance(bit_rate, bool) and bit_rate > 0:
-        kbps = round(bit_rate / 1000.0) if bit_rate >= 1000 else bit_rate
+    kbps = _classic_audio_kbps(asset)
+    if kbps > 0:
         quality = f'{kbps}kbps'
     else:
-        flavor = str(getattr(asset, 'flavor', '') or '').strip()
-        for raw_num in reversed(re.findall(r'\d+', flavor)):
-            num = int(raw_num)
-            if 32 <= num <= 1536:
-                quality = f'{num}kbps'
-                break
-        if not quality:
-            quality = flavor
+        quality = str(getattr(asset, 'flavor', '') or '').strip()
     return 'AAC', quality
 
 
@@ -511,6 +539,63 @@ def stream_template_tags(variant: Any = None, *, classic_asset: Any = None) -> t
     if variant is not None:
         return _variant_codec_label(variant), _variant_quality_label(variant)
     return '', ''
+
+
+def stream_template_rank(
+    variant: Any = None,
+    *,
+    classic_asset: Any = None,
+    candidate_index: int = 0,
+) -> tuple[int, ...]:
+    """Return a comparable rank tuple for picking a shared folder's ``(codec, quality)``."""
+    priority_score = -int(candidate_index)
+    if classic_asset is not None:
+        from .classic import describe_classic_asset
+        is_video = bool(getattr(classic_asset, 'is_video', False))
+        desc = describe_classic_asset(classic_asset)
+        if is_video:
+            height = _classic_video_height(desc, classic_asset)
+            size = int(getattr(classic_asset, 'file_size', 0) or 0)
+            return (0, priority_score, 1, height, 0, size)
+        return (1, priority_score, 2, 0, 0, _classic_audio_kbps(classic_asset))
+    if variant is not None:
+        if getattr(variant, 'is_video', False):
+            codec_tier = 2 if getattr(variant, 'is_hevc', False) else 1
+            height = int(getattr(variant, 'height', 0) or 0)
+            width = int(getattr(variant, 'width', 0) or 0)
+            bw = int(getattr(variant, 'average_bandwidth', 0) or getattr(variant, 'bandwidth', 0) or 0)
+            return (0, priority_score, codec_tier, height, width, bw)
+        if getattr(variant, 'is_alac', False):
+            codec_tier = 5
+        elif getattr(variant, 'is_atmos', False):
+            codec_tier = 4
+        elif getattr(variant, 'is_ac3', False):
+            codec_tier = 3
+        elif getattr(variant, 'is_aac', False):
+            codec_label = _variant_codec_label(variant)
+            codec_tier = 1 if codec_label.startswith('HE-AAC') else 2
+        else:
+            codec_tier = 0
+        sample_rate = int(getattr(variant, 'sample_rate', 0) or 0)
+        bit_depth = int(getattr(variant, 'bit_depth', 0) or 0)
+        kbps = _variant_bitrate_kbps(variant)
+        return (1, priority_score, codec_tier, sample_rate, bit_depth, kbps)
+    return (-1, priority_score, 0, 0, 0, 0)
+
+
+def select_collection_stream_tags(
+    candidates: Iterable[tuple[tuple[int, ...], str, str]],
+) -> tuple[str, str]:
+    """Select the highest-ranked ``(codec, quality)`` pair for a shared collection folder."""
+    best_rank: tuple[int, ...] | None = None
+    best_tags = ('', '')
+    for rank, codec_tag, quality_tag in candidates:
+        if not codec_tag and not quality_tag:
+            continue
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_tags = (codec_tag, quality_tag)
+    return best_tags
 
 
 def validate_template_tag(value: str, *, option: str = 'tag') -> str:
