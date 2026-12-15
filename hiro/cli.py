@@ -47,6 +47,7 @@ from .runtime import (
     MediaOutputs,
     Runtime,
     _LoggingHttpProxy,
+    _batch_naming_track,
     _is_collection_link,
     _is_directory_output,
     _merge_catalog_tracks,
@@ -65,7 +66,10 @@ from .subplayback import (
     playlist_url as dispatch_playlist_url,
 )
 from .urls import (
+    DEFAULT_APPLE_MASTER_TAG,
+    DEFAULT_CLEAN_TAG,
     DEFAULT_DIR_TEMPLATE,
+    DEFAULT_EXPLICIT_TAG,
     DEFAULT_NAME_TEMPLATE,
     DEFAULT_PLAYLIST_DIR_TEMPLATE,
     DEFAULT_PLAYLIST_NAME_TEMPLATE,
@@ -84,6 +88,7 @@ from .urls import (
     validate_name_template,
     validate_quality,
     validate_quality_priority,
+    validate_template_tag,
     validate_video_quality,
 )
 
@@ -105,6 +110,16 @@ def _artwork_format_arg(value: str) -> str:
         return validate_artwork_format(value)
     except ConfigError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _template_tag_arg(option: str):
+    """Build an argparse type adapter for template badge labels (--explicit-tag, etc.)."""
+    def _parse(value: str) -> str:
+        try:
+            return validate_template_tag(value, option=option)
+        except ConfigError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+    return _parse
 
 
 
@@ -383,6 +398,9 @@ def _plan_single_output_path(
     default_dir_layout: bool | None = None,
     codec: str | None = None,
     quality: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> Path:
     """Compute single-track output path without creating directories on disk."""
     is_default = (out is None) if default_dir_layout is None else bool(default_dir_layout)
@@ -392,7 +410,10 @@ def _plan_single_output_path(
             return base / 'music-videos' if is_default else base
         if dir_template is not None and (track is not None or codec or quality):
             target_track = track if track is not None else CatalogTrack(adam_id=adam_id, kind=kind)
-            sub = format_dir_name(target_track, template=dir_template, codec=codec, quality=quality)
+            sub = format_dir_name(
+                target_track, template=dir_template, codec=codec, quality=quality,
+                explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
+            )
             target_dir = base / sub if sub else base
             if disc_dir_template and track is not None:
                 disc_sub = format_disc_dir_name(track, template=disc_dir_template)
@@ -405,6 +426,7 @@ def _plan_single_output_path(
         base = _apply_single_subdir(Path('downloads'))
         return base / _track_filename(
             adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
+            explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
         )
     raw = str(out)
     path = Path(raw).expanduser()
@@ -413,6 +435,7 @@ def _plan_single_output_path(
         target_dir = _apply_single_subdir(path)
         return target_dir / _track_filename(
             adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
+            explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
         )
     return path
 
@@ -530,6 +553,18 @@ def _run_inspect(
     disc_dir_template = kwargs.get('disc_dir_template')
     if disc_dir_template is not None:
         disc_dir_template = validate_disc_dir_template(disc_dir_template)
+    explicit_tag = validate_template_tag(
+        DEFAULT_EXPLICIT_TAG if kwargs.get('explicit_tag') is None else kwargs['explicit_tag'],
+        option='explicit_tag',
+    )
+    clean_tag = validate_template_tag(
+        DEFAULT_CLEAN_TAG if kwargs.get('clean_tag') is None else kwargs['clean_tag'],
+        option='clean_tag',
+    )
+    apple_master_tag = validate_template_tag(
+        DEFAULT_APPLE_MASTER_TAG if kwargs.get('apple_master_tag') is None else kwargs['apple_master_tag'],
+        option='apple_master_tag',
+    )
     default_dir_layout = kwargs.get('default_dir_layout')
     is_default_layout = (args.out is None) if default_dir_layout is None else bool(default_dir_layout)
     effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
@@ -751,7 +786,7 @@ def _run_inspect(
                 else:
                     codec_tag, quality_tag = stream_template_tags(classic_asset=chosen_asset)
                     if is_collection_or_batch:
-                        naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                        naming_track = _batch_naming_track(merged, adam_id, kind)
                         assert out_dir is not None
                         item_kind = queue_kinds[pos - 1]
                         item_playlist = item_kind == 'playlist'
@@ -768,6 +803,8 @@ def _run_inspect(
                             disc_dir_template=disc_dir_template,
                             playlist_name=item_playlist_name,
                             codec=codec_tag, quality=quality_tag,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
                         )
                         planned_dirs.append(item_dir)
                         target = _unique_batch_target(
@@ -775,6 +812,8 @@ def _run_inspect(
                             playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
                             playlist_name=item_playlist_name,
                             codec=codec_tag, quality=quality_tag,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
                         )
                     else:
                         out_is_dir = _is_directory_output(args.out) or (
@@ -788,6 +827,8 @@ def _run_inspect(
                             disc_dir_template=disc_dir_template,
                             default_dir_layout=default_dir_layout,
                             codec=codec_tag, quality=quality_tag,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
                         )
                     chosen_desc = describe_classic_asset(chosen_asset)
                     _log.info(
@@ -864,7 +905,7 @@ def _run_inspect(
                     raise PlaylistError('no variant matches the requested quality', quality=quality)
                 codec_tag, quality_tag = stream_template_tags(selected_variant)
                 if is_collection_or_batch:
-                    naming_track = merged if merged is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                    naming_track = _batch_naming_track(merged, adam_id, kind)
                     assert out_dir is not None
                     item_kind = queue_kinds[pos - 1]
                     item_playlist = item_kind == 'playlist'
@@ -881,6 +922,8 @@ def _run_inspect(
                         disc_dir_template=disc_dir_template,
                         playlist_name=item_playlist_name,
                         codec=codec_tag, quality=quality_tag,
+                        explicit_tag=explicit_tag, clean_tag=clean_tag,
+                        apple_master_tag=apple_master_tag,
                     )
                     planned_dirs.append(item_dir)
                     target = _unique_batch_target(
@@ -888,6 +931,8 @@ def _run_inspect(
                         playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
                         playlist_name=item_playlist_name,
                         codec=codec_tag, quality=quality_tag,
+                        explicit_tag=explicit_tag, clean_tag=clean_tag,
+                        apple_master_tag=apple_master_tag,
                     )
                 else:
                     out_is_dir = _is_directory_output(args.out) or (
@@ -905,6 +950,9 @@ def _run_inspect(
                         default_dir_layout=default_dir_layout,
                         codec=codec_tag,
                         quality=quality_tag,
+                        explicit_tag=explicit_tag,
+                        clean_tag=clean_tag,
+                        apple_master_tag=apple_master_tag,
                     )
                 _log.info(
                     'dry-run: {}/{} id={}{} quality={} ({}, {} kbps) -> {}',
@@ -1070,6 +1118,12 @@ def _run(args) -> int:
         kwargs['playlist_dir_template'] = args.playlist_dir_template
     if getattr(args, 'disc_dir_template', None):
         kwargs['disc_dir_template'] = args.disc_dir_template
+    if getattr(args, 'explicit_tag', None) is not None:
+        kwargs['explicit_tag'] = args.explicit_tag
+    if getattr(args, 'clean_tag', None) is not None:
+        kwargs['clean_tag'] = args.clean_tag
+    if getattr(args, 'apple_master_tag', None) is not None:
+        kwargs['apple_master_tag'] = args.apple_master_tag
     if getattr(args, '_out_from_config', False) and args.out is not None:
         kwargs['default_dir_layout'] = True
     if getattr(args, 'no_metadata', False):
@@ -1240,6 +1294,12 @@ def _radio(args) -> int:
         kwargs['playlist_dir_template'] = args.playlist_dir_template
     if getattr(args, 'disc_dir_template', None):
         kwargs['disc_dir_template'] = args.disc_dir_template
+    if getattr(args, 'explicit_tag', None) is not None:
+        kwargs['explicit_tag'] = args.explicit_tag
+    if getattr(args, 'clean_tag', None) is not None:
+        kwargs['clean_tag'] = args.clean_tag
+    if getattr(args, 'apple_master_tag', None) is not None:
+        kwargs['apple_master_tag'] = args.apple_master_tag
     if getattr(args, '_out_from_config', False) and args.out is not None:
         kwargs['default_dir_layout'] = True
     if getattr(args, 'fetch_lyrics', True) is False:
@@ -1448,6 +1508,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist/single-track directory output (default: {DEFAULT_DIR_TEMPLATE}).")
     run.add_argument("--playlist-dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for playlist collections (default: {DEFAULT_PLAYLIST_DIR_TEMPLATE}).")
     run.add_argument("--disc-dir-template", type=validate_disc_dir_template, default=None, help="Optional multi-disc subfolder template inserted when disc_total > 1 (e.g. 'CD{disc}', 'Disc {disc}').")
+    run.add_argument("--explicit-tag", type=_template_tag_arg("--explicit-tag"), default=None, help=f"Badge text for Explicit releases/tracks in {{tag}} templates (default: {DEFAULT_EXPLICIT_TAG!r}; pass '' to disable).")
+    run.add_argument("--clean-tag", type=_template_tag_arg("--clean-tag"), default=None, help=f"Badge text for Clean releases/tracks in {{tag}} templates (default: {DEFAULT_CLEAN_TAG!r}; pass '' to disable).")
+    run.add_argument("--apple-master-tag", type=_template_tag_arg("--apple-master-tag"), default=None, help=f"Badge text for Apple Digital Master releases/tracks in {{tag}} templates (default: {DEFAULT_APPLE_MASTER_TAG!r}; pass '' to disable).")
     run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     run.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
@@ -1566,6 +1629,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for collection output (default: {DEFAULT_DIR_TEMPLATE}).")
     radio.add_argument("--playlist-dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for playlist-style station output (default: {DEFAULT_PLAYLIST_DIR_TEMPLATE}).")
     radio.add_argument("--disc-dir-template", type=validate_disc_dir_template, default=None, help="Optional multi-disc subfolder template inserted when disc_total > 1 (e.g. 'CD{disc}').")
+    radio.add_argument("--explicit-tag", type=_template_tag_arg("--explicit-tag"), default=None, help=f"Badge text for Explicit tracks in {{tag}} templates (default: {DEFAULT_EXPLICIT_TAG!r}; pass '' to disable).")
+    radio.add_argument("--clean-tag", type=_template_tag_arg("--clean-tag"), default=None, help=f"Badge text for Clean tracks in {{tag}} templates (default: {DEFAULT_CLEAN_TAG!r}; pass '' to disable).")
+    radio.add_argument("--apple-master-tag", type=_template_tag_arg("--apple-master-tag"), default=None, help=f"Badge text for Apple Digital Master tracks in {{tag}} templates (default: {DEFAULT_APPLE_MASTER_TAG!r}; pass '' to disable).")
     radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
     radio.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     radio.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Station cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")

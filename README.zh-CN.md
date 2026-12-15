@@ -156,7 +156,7 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 ### 输出命名与元数据
 
-批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`album_artist`、`track`、`disc`、`year`、`adam_id`，以及基于实际选中流解析的 `codec`（如 `ALAC`、`Atmos`、`AAC`）与 `quality`（如 `24-bit 96kHz`、`16-bit 44.1kHz`、`256kbps`）。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`，同样支持 `{codec}` 与 `{quality}`）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲直链保持 `downloads/` 平铺。
+批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`album_artist`、`track`、`disc`、`year`、`adam_id`、基于实际选中流解析的 `codec`（如 `ALAC`、`Atmos`、`AAC`）与 `quality`（如 `24-bit 96kHz`、`16-bit 44.1kHz`、`256kbps`），以及内容标记 `tag`（自动组合 Apple Digital Master / Explicit / Clean 徽标如 `[M] [E]`、`[E]`、`[C]`，可通过 `--explicit-tag`、`--clean-tag`、`--apple-master-tag` 自定义或置空关闭）。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`，同样支持 `{codec}`、`{quality}` 与专辑级 `{tag}`）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲直链保持 `downloads/` 平铺。
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
@@ -217,6 +217,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--disc-dir-template <tmpl>` | 多碟专辑（`disc_total > 1`）可选子目录模板（如 `CD{disc}`、`Disc {disc}`） |
 | `--name-template <tmpl>` | 专辑/艺人/单曲文件名模板（默认：`{disc}-{track:02d} {title}`） |
 | `--playlist-name-template <tmpl>` | 歌单曲目文件名模板（默认：`{playlist_index:02d}. {artist} - {title}`） |
+| `--explicit-tag <text>` / `--clean-tag <text>` / `--apple-master-tag <text>` | 自定义 `{tag}` 中的 Explicit（`[E]`）、Clean（`[C]`）与 Apple Digital Master（`[M]`）标记文本；传入 `""` 可单独禁用 |
 | `--overwrite` | 覆盖已存在的输出文件（默认拒绝覆盖） |
 | `--concurrency <N>` | 单曲分段下载并发数，取值范围 `1`–`8`（默认：`4`） |
 | `--song-concurrency <N>` | 单个专辑、歌单或艺人链接及多链接批量下载时的并发曲目数，取值范围 `1`–`8`（默认 `4`）。设为 `1` 时逐首下载，开启 `--lease` 时始终逐首下载。按 Ctrl+C 后不再启动新曲目，等待正在下载的曲目结束。 |

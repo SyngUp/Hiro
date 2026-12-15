@@ -157,7 +157,7 @@ Video radio episodes/streams that publish an HLS `SUBTITLES` rendition also save
 
 ### Output Naming and Metadata
 
-For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields include `artist`, `title`, `album`, `album_artist`, `track`, `disc`, `year`, `adam_id`, `codec` (e.g. `ALAC`, `Atmos`, `AAC`), and `quality` (e.g. `24-bit 96kHz`, `16-bit 44.1kHz`, `256kbps`). Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`, also supporting `{codec}` and `{quality}` resolved from the selected stream); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.
+For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields include `artist`, `title`, `album`, `album_artist`, `track`, `disc`, `year`, `adam_id`, `codec` (e.g. `ALAC`, `Atmos`, `AAC`), `quality` (e.g. `24-bit 96kHz`, `16-bit 44.1kHz`, `256kbps`), and `tag` (combined Apple Digital Master / Explicit / Clean badges such as `[M] [E]`, `[E]`, `[C]`, customizable via `--explicit-tag`, `--clean-tag`, `--apple-master-tag`). Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`, also supporting `{codec}`, `{quality}`, and album-level `{tag}`); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"
@@ -218,6 +218,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--disc-dir-template <tmpl>` | Optional multi-disc subfolder template when `disc_total > 1` (e.g. `CD{disc}`, `Disc {disc}`) |
 | `--name-template <tmpl>` | Filename template for album/artist/single-track output (default: `{disc}-{track:02d} {title}`) |
 | `--playlist-name-template <tmpl>` | Filename template for playlist tracks (default: `{playlist_index:02d}. {artist} - {title}`) |
+| `--explicit-tag <text>` / `--clean-tag <text>` / `--apple-master-tag <text>` | Customize `{tag}` badges for Explicit (`[E]`), Clean (`[C]`), and Apple Digital Master (`[M]`); pass `""` to disable any badge |
 | `--overwrite` | Overwrite existing output files (refused by default) |
 | `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
 | `--song-concurrency <N>` | Concurrent tracks for a single collection URL or a multi-URL batch, `1`–`8` (default: `4`). Use `1` for serial downloads. `--lease` always runs tracks serially. Ctrl+C stops scheduling new tracks and waits for active tracks to finish. |

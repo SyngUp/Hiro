@@ -68,6 +68,16 @@ class DirTemplateTests(unittest.TestCase):
     def test_dir_template_missing_fields_yield_empty(self) -> None:
         self.assertEqual(format_dir_name(CatalogTrack(adam_id='1')), '')
 
+    def test_empty_badge_only_removes_template_separators(self) -> None:
+        for name in ('-', '- (Deluxe)', 'X - - Y', 'X -'):
+            with self.subTest(name=name):
+                track = CatalogTrack(adam_id='1', artist='Band', album=name, title=name)
+                self.assertEqual(format_dir_name(track), f'Band/{name}')
+                self.assertEqual(format_dir_name(track, template='{artist}/{album} - {tag}'), f'Band/{name}')
+                self.assertEqual(format_dir_name(track, template='{artist}/- {tag}/{album}'), f'Band/{name}')
+                self.assertEqual(format_track_filename(track, template='{title}'), f'{name}.m4a')
+                self.assertEqual(format_track_filename(track, template='{tag} - {title}'), f'{name}.m4a')
+
     def test_validate_dir_template(self) -> None:
         self.assertEqual(validate_dir_template('{artist}/{album}'), '{artist}/{album}')
         for bad in ('../{album}', '/{album}', 'a\\b', '{unknown}', ''):
@@ -404,6 +414,9 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
         self.assertEqual(run_vals['dir_template'], '{album_artist}/{album}')
         self.assertEqual(run_vals['playlist_dir_template'], 'playlists/{playlist}')
         self.assertEqual(run_vals['disc_dir_template'], '')
+        self.assertEqual(run_vals['explicit_tag'], '[E]')
+        self.assertEqual(run_vals['clean_tag'], '[C]')
+        self.assertEqual(run_vals['apple_master_tag'], '[M]')
         self.assertEqual(run_vals['lyrics_format'], 'lrc')
         self.assertIs(run_vals['save_sidecars'], True)
 
@@ -656,6 +669,112 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
             ),
             Path('downloads') / 'Band X' / 'Best Album [256kbps]' / '1-01 Song One [AAC].m4a',
         )
+
+    def test_content_tag_placeholder_album_vs_track_and_config_overrides(self) -> None:
+        from hiro.urls import format_content_tag, format_track_filename, validate_template_tag
+
+        cases = [
+            ('explicit', False, '[E]', '[C]', '[M]', '[E]'),
+            ('clean', False, '[E]', '[C]', '[M]', '[C]'),
+            ('explicit', True, '[E]', '[C]', '[M]', '[M] [E]'),
+            ('clean', True, '[E]', '[C]', '[M]', '[M] [C]'),
+            ('', True, '[E]', '[C]', '[M]', '[M]'),
+            ('', False, '[E]', '[C]', '[M]', ''),
+            ('explicit', True, '(E)', '(C)', '', '(E)'),
+            ('explicit', False, '', '[C]', '[M]', ''),
+        ]
+        for rating, master, e_tag, c_tag, m_tag, expected in cases:
+            with self.subTest(rating=rating, master=master, e_tag=e_tag, m_tag=m_tag):
+                self.assertEqual(
+                    format_content_tag(
+                        content_rating=rating,
+                        is_apple_digital_master=master,
+                        explicit_tag=e_tag,
+                        clean_tag=c_tag,
+                        apple_master_tag=m_tag,
+                    ),
+                    expected,
+                )
+
+        for bad in ('a/b', 'a\\b', '..', '.', 'bad\nline'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                validate_template_tag(bad, option='explicit_tag')
+
+        # Album folder uses album-level rating/master so all tracks stay in one folder,
+        # while filenames use track-level rating/master and strip empty trailing spaces.
+        explicit_track = CatalogTrack(
+            adam_id='1', title='Wild Song', artist='Band X', album='Hot Album', album_artist='Band X',
+            track_number=1, disc_number=1, content_rating='explicit', is_apple_digital_master=True,
+            album_content_rating='explicit', album_is_apple_digital_master=True,
+        )
+        regular_track = CatalogTrack(
+            adam_id='2', title='Calm Interlude', artist='Band X', album='Hot Album', album_artist='Band X',
+            track_number=2, disc_number=1, content_rating='', is_apple_digital_master=False,
+            album_content_rating='explicit', album_is_apple_digital_master=True,
+        )
+        for tr in (explicit_track, regular_track):
+            self.assertEqual(
+                format_dir_name(tr, template='{album_artist}/{album} {tag}'),
+                'Band X/Hot Album [M] [E]',
+            )
+            self.assertEqual(
+                format_dir_name(tr, template='{album_artist}/{album} {tag}', apple_master_tag=''),
+                'Band X/Hot Album [E]',
+            )
+        self.assertEqual(
+            format_track_filename(explicit_track, template='{disc}-{track:02d} {title} {tag}'),
+            '1-01 Wild Song [M] [E].m4a',
+        )
+        self.assertEqual(
+            format_track_filename(regular_track, template='{disc}-{track:02d} {title} {tag}'),
+            '1-02 Calm Interlude.m4a',
+        )
+        # Empty {tag} strips dangling dash separators in folders and collapses duplicate dashes in filenames.
+        self.assertEqual(
+            format_dir_name(explicit_track, template='{album} - {tag}', explicit_tag='', apple_master_tag=''),
+            'Hot Album',
+        )
+        self.assertEqual(
+            format_track_filename(
+                explicit_track,
+                template='{album} - {tag} - {artist}',
+                explicit_tag='',
+                apple_master_tag='',
+            ),
+            'Hot Album - Band X.m4a',
+        )
+
+        # Playlist folders suppress {tag} so tracks with mixed ratings share one playlist folder.
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), explicit_track, 'playlist', is_default=True,
+                playlist_dir_template='playlists/{playlist} {tag}', playlist_name='Daily Mix',
+            ),
+            Path('downloads') / 'playlists' / 'Daily Mix',
+        )
+
+        # Config and CLI both accept empty string to disable individual badges.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'hiro.toml'
+            cfg.write_text(
+                '[run]\n'
+                'explicit_tag = "(Explicit)"\n'
+                'clean_tag = ""\n'
+                'apple-master-tag = ""\n',
+                encoding='utf-8',
+            )
+            vals = load_config(cfg).values_for(('run',))
+            self.assertEqual(vals['explicit_tag'], '(Explicit)')
+            self.assertEqual(vals['clean_tag'], '')
+            self.assertEqual(vals['apple_master_tag'], '')
+
+        args = cli.build_parser().parse_args([
+            'run', '--explicit-tag', '', '--clean-tag', '[Clean]', '--apple-master-tag', '',
+            'https://music.apple.com/jp/album/demo/1',
+        ])
+        self.assertEqual(args.explicit_tag, '')
+        self.assertEqual(args.clean_tag, '[Clean]')
+        self.assertEqual(args.apple_master_tag, '')
 
 
 if __name__ == '__main__':

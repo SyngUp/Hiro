@@ -20,6 +20,7 @@ from .urls import (
     validate_name_template,
     validate_quality,
     validate_quality_priority,
+    validate_template_tag,
     validate_video_quality,
 )
 
@@ -359,6 +360,11 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
         if key == "disc_dir_template":
             raw_disc_tmpl = _require_str(value, key=raw_key, path=path, allow_empty=True)
             parsed["disc_dir_template"] = validate_disc_dir_template(raw_disc_tmpl)
+            continue
+
+        if key in ("explicit_tag", "clean_tag", "apple_master_tag"):
+            raw_tag = _require_str(value, key=raw_key, path=path, allow_empty=True)
+            parsed[key] = validate_template_tag(raw_tag, option=raw_key)
             continue
 
         if key == "lyrics_format":
