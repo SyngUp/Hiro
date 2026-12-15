@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import base64
 from dataclasses import dataclass
 import hashlib
 import json
@@ -162,14 +163,6 @@ _TEXT_M_INV: dict[int, tuple[int, ...]] = {
     8:  (0x80, 0x88, 0xA4, 0x3D, 0x1C, 0x7E, 0x9F, 0xD3),
     0:  (0x3F, 0x1B, 0x83, 0x55, 0x6B, 0x26, 0xDA, 0x87),
 }
-_TEXT_VREG_LEN = 7845
-_TEXT_ENTRY = 0x56D33C
-_TEXT_GLOBALS: dict[int, int] = {
-    0x7110A8: 0x9FEDA765924170E1,
-    0x711068: 0x50000000,
-    0x711A90: 0,
-    0x711A98: 0x50000000 ^ 0x706EF8FBC44DB258,
-}
 
 # Audio VM address-space constants.
 _AUD_VA = 0x40200000
@@ -198,9 +191,6 @@ _AUDIO_VREG_CACHE: tuple[int, ...] | None = None
 _AUDIO_SEGS_CACHE: tuple[tuple[int, int, bytes], ...] | None = None
 _AUDIO_BLOCKS_CACHE: dict[int, Any] | None = None
 _AUDIO_RUN_VM_CACHE: Callable[..., tuple[int, int]] | None = None
-_TEXT_VREG_CACHE: tuple[int, ...] | None = None
-_TEXT_SEGS_CACHE: tuple[tuple[int, int, bytes], ...] | None = None
-_TEXT_RUN_VM_CACHE: Callable[..., tuple[int, int]] | None = None
 _RO_TUP_CACHE: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
 _RO_VIEW_CACHE: dict[tuple[int, int], tuple[tuple[int, ...], tuple[int, ...], int]] = {}
 _RO_ENTRIES_CACHE: dict[tuple[tuple[int, int], ...], tuple[tuple[int, int, bytes, array.array[int] | None], ...]] = {}
@@ -312,34 +302,6 @@ def _get_audio_runtime() -> tuple[tuple[int, ...], tuple[tuple[int, int, bytes],
         _AUDIO_BLOCKS_CACHE = mod.BLOCKS
         _AUDIO_RUN_VM_CACHE = getattr(mod, "run_vm", None)
     return _AUDIO_VREG_CACHE, _AUDIO_SEGS_CACHE, _AUDIO_BLOCKS_CACHE, _AUDIO_RUN_VM_CACHE
-
-
-def _get_text_runtime() -> tuple[tuple[int, ...], tuple[tuple[int, int, bytes], ...], Callable[..., tuple[int, int]]]:
-    global _TEXT_VREG_CACHE, _TEXT_SEGS_CACHE, _TEXT_RUN_VM_CACHE
-    bundle = _load_bundle()
-    if "r6_vm3_gen.py" not in bundle or "r6_text_vm_vreginit.bin" not in bundle:
-        raise MediaError("Classic text/subtitle VM #3 tables missing from bundle")
-    if _TEXT_VREG_CACHE is None:
-        raw_vreg = bundle["r6_text_vm_vreginit.bin"]
-        _TEXT_VREG_CACHE = struct.unpack(f"<{_TEXT_VREG_LEN}I", raw_vreg)
-    if _TEXT_SEGS_CACHE is None:
-        ro_specs = (
-            (0x10BCA0, "r6_text_vm_ro_10bca0.bin"),
-            (0x148680, "r6_text_vm_ro_148680.bin"),
-            (0x267F80, "r6_text_vm_ro_267f80.bin"),
-        )
-        _TEXT_SEGS_CACHE = tuple(
-            (base, base + len(bundle[name]), bundle[name]) for base, name in ro_specs
-        )
-    if _TEXT_RUN_VM_CACHE is None:
-        src = bundle["r6_vm3_gen.py"].decode("utf-8")
-        mod = types.ModuleType("hiro._classic_text_blocks")
-        exec(compile(src, "<hiro.classic_text_blocks>", "exec"), mod.__dict__)
-        run_vm = getattr(mod, "run_vm", None)
-        if not callable(run_vm):
-            raise MediaError("Classic text/subtitle VM #3 core missing run_vm entry")
-        _TEXT_RUN_VM_CACHE = run_vm
-    return _TEXT_VREG_CACHE, _TEXT_SEGS_CACHE, _TEXT_RUN_VM_CACHE
 
 
 # ---- AES-128 algebraic key-schedule helpers ----
@@ -958,9 +920,9 @@ def _build_ro_entries(
 
     def _prio(item: tuple[int, int, bytes, array.array[int] | None]) -> tuple[int, int]:
         b, _e, seg, _u = item
-        if b == 0xC0000 or b == 0x148680:
+        if b == 0xC0000:
             return (0, -len(seg))
-        if b == 0x0 or b == 0x10BCA0:
+        if b == 0x0:
             return (1, -len(seg))
         return (2, -len(seg))
 
@@ -1307,48 +1269,193 @@ def _decode_text_rk88(rk88: Sequence[int]) -> bytes:
     return _decode_rk88(rk88, _TEXT_M_INV)
 
 
+# ---- Subtitle/Text VM #3 (lifted pure-Python sinf2 -> RK88 -> K0) ----
+_TEXT_EQ_MAP = tuple(
+    struct.unpack_from("<HHB", raw, 5 * i)
+    for raw in (base64.b64decode("twCZAABPAdIAADkAFAEATAHCAADlAAgAJxQAYAAAXgExAAAdAcsAAE4BUwCCRgHiAJPeAF8BuC4APQCZeQElALIYAYEAQkcBSAEY1wB+AEJQAUAAAPsAfAEAYAGmAAAgAGkBAG4AMwAAOwFVAQDFAHABADwBdwEAAgFOARlaAUYBhAkB3gBaQwAuAEd5AScBaRgBVAHjRwFWAW7XABwB43oAdwAABgATAJ8yAG0BAIIAFQEAqAAeAQA5AWsBAGgAmgAAsgDyAAASAF0BAH8A3wAAKAFaAABNAJUAAL8A/gAAEwFpAACuANMAAOkAPwAAwAAeAABzAfUAANkAXAEAyAApAADOAFMBAB0APQEAJwDVAABmADoAAE4BdAHGRgEzAXfeAKIAtS4ADwF6FwB5AbD6ABgBGeMARwHVLQHXABnwAOEAAAEBNAAA2AD5AAAqAD8BAMoAMQEAoQA3AQDcACIAAH0ARAEAgAB5AABEADsAACMBMgEAwwA8AABvAHgAAHIAOAAAYgErAQAMAYQAADUARQGMegGcABdnAXUB/BEAZwCW1gBhAQCIAJ4AAAQASwCevABZAQBBAe4AAFgAUQEAlwBRAAD0ABAAAHkBigC3GAGqAMZHAS0AO9cApADGNQAMAMp6AREBkGcBYwE9EQBhAB34AJIAABoBIgEAqwCvAAAwAIkAAE4BUgGRRgHEAGLeABYAfS4AVAB1eQFLAXQYAWUAJkcBMAHp1wByASZPAHsBABsBYwAAGQEvAQBFAFAAAIMARgC1XgCpAD6xANAAeL4AeAH0hgDrAAAhAFYAAAgBUgAAFQBvAQD9AAoBAAUAswDFBwAAATshAfwAAKwAPgAAVQAEAQCbAEoBANQALAAARgBbAA+pADQBt9AAtQCeeAFkAPxOAfcAWEYBZAEA3gDmAFouAJ8A1nkB6gCVGAHdAJFHAVwAcNcAcQGRCQCNAOsmAJQAABcBDQBsSADgAAD2AMwAAHQApQAAfwEvAABwAK0AACkBTgHo7wBGAW9MAN4Aqw0BLgAyeQFbAbwYAQMBfEcBJAGi1wDPAHwqAbsAAGUB8wAAnQB2AQDJAA4BAGsARgB9tgCpAOcrANAAEHYAeAF+TgGwADNGAccAvd4AjwC1LgBYAfcQAQUBAGwBSgAANQECAF9sALoAAA=="),)
+    for i in range(176)
+)
+
+
+def _text_build_mat_luts() -> tuple[bytes, ...]:
+    raw = bytes.fromhex("7b6674e81fdc6c099a9b13be3879bccc2be6558b5bb08e0989950708ab51e47d3efa3ad87ec803ca0abf615a90a0dd5456613f34cefdd189a4feab5774e56926")
+    luts: list[bytes] = []
+    for m in range(8):
+        cols = raw[8 * m : 8 * (m + 1)]
+        lut = bytearray(256)
+        for x in range(256):
+            v = 0
+            for b in range(8):
+                if (x >> b) & 1:
+                    v ^= cols[b]
+            lut[x] = v
+        luts.append(bytes(lut))
+    return tuple(luts)
+
+
+_TEXT_M_INV_LUTS = _text_build_mat_luts()
+_TEXT_PERM = list(range(16)) + [v + 16 for v in struct.unpack("<304H", base64.b64decode("2wBrAAIBJQGBALQA6wBGAC8BswBdALEAEgB5APcA4QAlALoAygARAOAAwADoAFMALwCqACgBVADJALAAEAEeAc4ASQDQACYAXgAcAIcAZwCYALgAqwCFALIALQGXAMcAbQAAAYYACgFiAKgAPQAqAP0AUQDfAH8AVwAmAQ0BSwAdAf8AXwBVAD4AMgAAACsBIgCUAJ4AoACVAB0A0gAUANoADgCJAJkAwQCRACwABAEoABAAoQA3AOUAGQFxABUApQAhACMBzQAFAfYALgAHAEMAzAC+AFkAnADnAEgAWwA1AFwABAADAfIAywBgAI8ARQAFAPQAtgANAAkAnQATAEEAfgBjAM8AIgG5ABUBbAByAMQArADxAGkA6QAxAO8AJAFhACEB7QAwAK8AAQEuASkBtwAzAHoA2QAbAUoAQABEAFYAdQCCAN0ArQCLAH0AjQAqAfMAfAAOARwB2ACkABQBLAEPAWQAuwBvAAwAUABzANQAOwD6AGgAGwAHAW4A0QA/ALwA8AB4APUAwgAjABIBOQCEAKYACAADADQAvwAaAQoAogB7AE4ACAH5AMYAigAeAEcACwDIAFIATQDeAOwA6gCbAAEA/gDXACcAKQDcABgAwwACAJMATAAZAFoAGgBCAHYAvQCaAJ8AFwFPAKcALQAfAREBFgGWAHcA5ACQAJIANgBmADoAZQDuACsA5gDjAK4AIADiACQAWADVAHAAqQAPAGoAGAEGAHQAjAAnAdMAHwD4AI4AFgD7AIgAPACDAIAA1gAMAaMAEwEgAQYBCwHFABcACQH8ADgAtQA="))]
+_TEXT_K4 = bytes.fromhex("cd3880e71ba8c435e9df5d41d6011da5")
+_TEXT_CA = (0xD9, 0x8E, 0x7F, 0xA0, 0x4E, 0xFA, 0x87, 0x0B)
+_TEXT_CB = (0xD5, 0xBE, 0xD7, 0x0F, 0xCF, 0xA1, 0xFC, 0x92)
+_TEXT_S5_ROUNDS = (
+    (16,  192, 15,  5, 0x3B103322, 0x73F2346D, bytes.fromhex("d9ad5bb7b96e50021785cb642283ee72")),
+    (32,  208, 12,  9, 0x9D7B0953, 0x0080D01C, bytes.fromhex("e76605daed91e33feaad0939d018669c")),
+    (48,  224, 10, 11, 0xDB1214F7, 0xEE9417C0, bytes.fromhex("e64191c11f9debf2ee3c02051f66d845")),
+    (64,  240, 16,  4, 0x87A176D5, 0x83B21B50, bytes.fromhex("aa509b869aeb62681e269edf73c62f15")),
+    (80,  304, 17,  6, 0xFE5096F6, 0x6A1A3FF9, bytes.fromhex("a2046d4f0f0a2a7a55412eede95939a4")),
+    (96,  304,  0,  8, 0xD92B1193, 0xB15A86F3, bytes.fromhex("2c0c0b6e6d8af8e72fd10c61875d3e99")),
+    (112, 304, 20,  3, 0x3EFD6744, 0x36BC83E2, bytes.fromhex("f80a906059ba6aabe2818fef04cc2f9d")),
+    (128, 304,  2, 13, 0x3B93B446, 0x21174563, bytes.fromhex("679282950432e192b4f7901adaa9bb92")),
+    (144, 304,  1, 19, 0xC3A56E88, 0x192E7E71, bytes.fromhex("79564f8a91d1e1fdc78414db2a9734e0")),
+    (160, 256,  7, 18, 0xC358BE98, 0xA5557F44, bytes.fromhex("7ee900012174fd6d948354226b83a711")),
+    (176, 272, 21, 14, 0xC4DB5194, 0x11203308, bytes.fromhex("f09570b9240550a4cea4362d5ed07780")),
+)
+
+_TEXT_RK_CACHE: dict[bytes, tuple[tuple[int, int, int, int], ...]] = {}
+
+
+def _text_derive_eq_rks(seed384: bytes) -> tuple[tuple[int, int, int, int], ...]:
+    cached = _TEXT_RK_CACHE.get(seed384)
+    if cached is not None:
+        return cached
+
+    buf = bytearray(384)
+    p0 = seed384[0]
+    buf[0] = p0
+    c_init = _VID_C1
+    h = [p0 ^ c_init[0]] + [0] * 15
+    for i in range(1, 16):
+        v = p0 ^ seed384[i]
+        buf[i] = v
+        h[i] = v ^ c_init[i]
+
+    q = _VID_SPN_SBOX
+    k0_blocks = _VID_K0_BLOCKS
+    for k in range(1, 24):
+        cur = seed384[16 * k : 16 * (k + 1)]
+        rk = k0_blocks[k - 1]
+        x = [cur[i] ^ rk[i] for i in range(16)]
+        s = [0] * 16
+        for c in range(4):
+            a, b, cc, d = x[c], x[4 + c], x[8 + c], x[12 + c]
+            s[c] = q[a ^ b ^ cc]
+            s[4 + c] = q[b ^ d]
+            s[8 + c] = q[cc ^ d]
+            s[12 + c] = q[d]
+        hk = h
+        for _ in range(6):
+            t = [s[4 * c + r] ^ hk[4 * r + c] for r in range(4) for c in range(4)]
+            for c in range(4):
+                a, b, cc, d = t[c], t[4 + c], t[8 + c], t[12 + c]
+                s[c] = q[a ^ b ^ cc]
+                s[4 + c] = q[b ^ d]
+                s[8 + c] = q[cc ^ d]
+                s[12 + c] = q[d]
+            hk = [
+                (((hk[(i + 10) & 15] ^ hk[(i + 7) & 15]) + hk[(i + 6) & 15] - hk[(i + 3) & 15]) & 0xFF)
+                for i in range(16)
+            ]
+        off = 16 * k
+        for r in range(4):
+            for c in range(4):
+                buf[off + 4 * r + c] = s[4 * c + r] ^ hk[4 * r + c]
+        h = x
+
+    luts = _TEXT_M_INV_LUTS
+    eq_map = _TEXT_EQ_MAP
+    rks: list[tuple[int, int, int, int]] = []
+    idx = 0
+    for _ in range(11):
+        words: list[int] = []
+        for col in range(4):
+            base_lut = 0 if (col & 1) == 0 else 4
+            w = 0
+            for row in range(4):
+                a_i, b_i, c_i = eq_map[idx]
+                idx += 1
+                w = (w << 8) | luts[base_lut + row][buf[a_i] ^ buf[b_i] ^ c_i]
+            words.append(w)
+        rks.append((words[0], words[1], words[2], words[3]))
+
+    # Store in reversed order to reuse _vid_aes_cbc_decrypt (which applies rks[10]..rks[0]).
+    rk_tuple = tuple(reversed(rks))
+    if len(_TEXT_RK_CACHE) < 64:
+        _TEXT_RK_CACHE[seed384] = rk_tuple
+    return rk_tuple
+
+
+def _run_text_vm(
+    sinf_iv: bytes,
+    sinf_body: bytes,
+    *,
+    d80: bytes = _D80_CONST,
+    max_steps: int = 10_000_000,
+) -> tuple[list[int], int]:
+    del max_steps
+    iv = bytes(sinf_iv)
+    body = bytes(sinf_body)
+    seed = bytes(d80)
+    if len(iv) != 16:
+        raise ValueError(f"sinf_iv must be 16 bytes, got {len(iv)}")
+    if len(body) < 320:
+        raise ValueError(f"sinf_body must be at least 320 bytes, got {len(body)}")
+    if len(seed) not in (384, 512):
+        raise ValueError(f"d80 must be 384 or 512 bytes, got {len(seed)}")
+
+    eq_rks = _text_derive_eq_rks(seed[:384])
+    h2_pre = _vid_aes_cbc_decrypt(iv, body[:320], eq_rks)
+
+    h2 = bytearray(h2_pre[p] for p in _TEXT_PERM)
+    w0, w1, w2, w3 = struct.unpack(">4I", bytes(h2[i] ^ _TEXT_K4[i] for i in range(16)))
+    m32 = _MASK32
+    unpack_from = struct.unpack_from
+    pack_into = struct.pack_into
+    for blk in range(1, 20):
+        a0 = w0 & 0x84465EFF
+        a1 = w1 & 0x3F9909B2
+        a2 = w2 ^ 0x402EE900
+        a3 = w3 | 0xD0623C75
+        t1 = ((((a3 + a1) & m32) ^ 0xB851DB16) + 0xB0E02C5C) & m32
+        t2 = (a2 + t1) & m32
+        t3 = ((a0 ^ t2) + 0x33BFC7AF) & m32
+        d1 = (a1 - t3) & m32
+        d2 = (a2 - t3) & m32
+        u = (((d2 + (d1 ^ t3)) & m32) - 0x54B5BC05) & m32
+        v = a0 ^ t3
+        w0 = (v ^ u ^ 0x8EB846BE) & m32
+        w1 = (w0 + d1) & m32
+        w2 = (w0 + d2) & m32
+        w3 = (v ^ w0) & m32
+        off = 16 * blk
+        x0, x1, x2, x3 = unpack_from(">4I", h2, off)
+        pack_into(">4I", h2, off, x0 ^ w0, x1 ^ w1, x2 ^ w2, x3 ^ w3)
+
+    mat_a = [h2[288 + i] ^ h2[304 + i] ^ _TEXT_CA[i] for i in range(8)]
+    mat_b = [h2[296 + i] ^ h2[312 + i] ^ _TEXT_CB[i] for i in range(8)]
+    mat_c = [_mat8_apply(mat_a, b) for b in mat_b]
+    h1 = bytes(_mat8_apply(mat_c, x) for x in range(256))
+
+    rk = [0] * 88
+    for base, partner, ga, gb, ca, diff, kin in _TEXT_S5_ROUNDS:
+        cb = ca ^ diff
+        for j in range(4):
+            off = 4 * j
+            w = (
+                (h1[h2[base + off] ^ h2[partner + off] ^ kin[off]] << 24)
+                | (h1[h2[base + off + 1] ^ h2[partner + off + 1] ^ kin[off + 1]] << 16)
+                | (h1[h2[base + off + 2] ^ h2[partner + off + 2] ^ kin[off + 2]] << 8)
+                | h1[h2[base + off + 3] ^ h2[partner + off + 3] ^ kin[off + 3]]
+            )
+            rk[ga * 4 + j] = w ^ ca
+            rk[gb * 4 + j] = w ^ cb
+    return rk, 0
+
+
 def derive_text_key_iv(sinf2_bytes: bytes, *, max_steps: int = 10_000_000) -> tuple[bytes, bytes, int]:
-    """Derive (key16, iv16, block_steps) for a Classic text/subtitle track (TT=0x23) via VM #3."""
+    """Derive (key16, iv16, block_steps) for a Classic text/subtitle track (TT=0x23)."""
     iv, sinf_iv, sinf_body = parse_audio_sinf2(sinf2_bytes)
-    vreg_init, img_segs, run_vm = _get_text_runtime()
-    machine = _FastAudioVM(vreg_init, img_segs, globals_init=_TEXT_GLOBALS)
-    machine.slots["198"][:512] = sinf_iv + bytes(512 - len(sinf_iv))
-    machine.slots["548"][:512] = sinf_body + bytes(512 - len(sinf_body))
-    sd = _AUD_SLOTS["d80"]
-    slot_d80 = machine.slots["d80"]
-    for i in range(512):
-        slot_d80[i] = _D80_CONST[i] ^ (((-31 * (sd + i)) & 0xFF) ^ 0xBB)
-    rk_addr = machine.alloc(0x8000)
-    machine.frame[0x368] = _AUD_VA
-    machine.frame[0x198] = _AUD_SLOTS["198"]
-    machine.frame[0x548] = _AUD_SLOTS["548"]
-    machine.frame[0xD80] = _AUD_SLOTS["d80"]
-    machine.frame[0xEF0] = rk_addr
-    machine.frame[0x0D4] = 320 ^ _K_ENC
-    machine.regs.update(
-        {
-            "rax": _TEXT_ENTRY,
-            "rbx": 0x0,
-            "rcx": 0x148680,
-            "rdx": 0x8D442408,
-            "rsi": 0x41C3A3CA,
-            "rdi": 0x8BEF4FE0,
-            "rbp": _AUD_RBP,
-            "rsp": _AUD_RBP - 0x6078,
-            "r8": _K_ENC,
-            "r9": 0x5674D6,
-            "r10": 0x0,
-            "r11": 0x5C44D8A8,
-            "r12": 0x7A921D66,
-            "r13": 0x279,
-            "r14": _TEXT_VREG_LEN,
-            "r15": 0x27A,
-        }
-    )
-    _, steps = run_vm(machine, entry=_TEXT_ENTRY, max_steps=max_steps)
-    if len(machine.rk) < 88:
-        raise MediaError("text sinf2 VM did not emit 88 RK words", emitted=len(machine.rk), steps=steps)
-    rk = [machine.rk[i] for i in range(88)]
+    rk, steps = _run_text_vm(sinf_iv, sinf_body, max_steps=max_steps)
     key = _decode_text_rk88(rk)
     return key, iv, steps
 

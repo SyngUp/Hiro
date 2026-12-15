@@ -104,6 +104,11 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
             "r54_vm_vreginit.bin",
             "r54_vm_ro_14a630.bin",
             "r54_vm_ro_277890.bin",
+            "r6_text_vm_vreginit.bin",
+            "r6_text_vm_ro_10bca0.bin",
+            "r6_text_vm_ro_148680.bin",
+            "r6_text_vm_ro_267f80.bin",
+            "r6_vm3_gen.py",
         ):
             self.assertNotIn(removed, bundle)
         for name in (
@@ -111,11 +116,6 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
             "r5_dataimg.bin",
             "r5_dataimg.json",
             "r2_vm_gen.py",
-            "r6_text_vm_vreginit.bin",
-            "r6_text_vm_ro_10bca0.bin",
-            "r6_text_vm_ro_148680.bin",
-            "r6_text_vm_ro_267f80.bin",
-            "r6_vm3_gen.py",
         ):
             self.assertIn(name, bundle)
             self.assertGreater(len(bundle[name]), 0)
@@ -305,10 +305,19 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         self.assertEqual(calls, [("video", 0x25), ("text", 0x23), ("audio", 0x24), ("text", 0x23), ("text", 0x23)])
 
     def test_bundle_contains_vm3_text_runtime(self) -> None:
-        vreg, segs, run_vm = classic._get_text_runtime()
-        self.assertEqual(len(vreg), classic._TEXT_VREG_LEN)
-        self.assertEqual(len(segs), 3)
-        self.assertTrue(callable(run_vm))
+        rk, steps = classic._run_text_vm(bytes(range(16)), bytes(320))
+        self.assertEqual(len(rk), 88)
+        self.assertEqual(steps, 0)
+        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk))
+        digest = hashlib.sha256(b"".join(w.to_bytes(4, "little") for w in rk)).hexdigest()
+        self.assertEqual(digest, "e21668f1199d41de518489b4df6fcacbacedc4f07f874f55e7dde0779bcc2719")
+        self.assertEqual(classic._run_text_vm(bytes(range(16)), bytes(320))[0], rk)
+        custom_seed384 = bytes((i * 19 + 7) & 0xFF for i in range(384))
+        rk_384, s_384 = classic._run_text_vm(bytes(range(16)), bytes(320), d80=custom_seed384)
+        rk_512, s_512 = classic._run_text_vm(bytes(range(16)), bytes(320), d80=custom_seed384 + bytes(128))
+        self.assertEqual((len(rk_384), s_384, s_512), (88, 0, 0))
+        self.assertEqual(rk_384, rk_512)
+        self.assertNotEqual(rk_384, rk)
 
     def test_b1_dev_sinf2_three_track_regression(self) -> None:
         sample_dir = Path(__file__).resolve().parents[1] / "dev" / "tmp" / "B1-sinfs"
