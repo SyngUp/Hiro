@@ -171,36 +171,6 @@ _TEXT_GLOBALS: dict[int, int] = {
     0x711A98: 0x50000000 ^ 0x706EF8FBC44DB258,
 }
 
-# Video VM dynamic array opcode tables.
-_MALLOC_OPS = {
-    0x44FC: "d98", 0x44D4: "da0", 0x44D0: "df8", 0x44D9: "d08", 0x44DC: "e28",
-    0x44E2: "d68", 0x44E3: "d90", 0x4502: "de0", 0x4504: "e18", 0x450C: "eb0",
-    0x450E: "e98", 0x451D: "e20", 0x4527: "dd8", 0x452A: "d40", 0x453A: "d70",
-    0x453C: "e30", 0x4541: "e90", 0x4544: "e78",
-}
-_CHK_OPS = {
-    0x44E1: "d98", 0x4501: "da0", 0x44F8: "df8", 0x44F3: "d08", 0x4511: "e28",
-    0x452C: "d68", 0x4548: "d90", 0x452D: "de0", 0x4543: "e18", 0x4545: "eb0",
-    0x44D6: "e98", 0x44E7: "e20", 0x44D1: "dd8", 0x4519: "d40", 0x4517: "d70",
-    0x44F7: "e30", 0x4540: "e90", 0x44EA: "e78",
-}
-_LD_U32_OPS = {
-    0x44CB: "dd8", 0x44DA: "e90", 0x44E6: "d90", 0x44E8: "e20",
-    0x44ED: "e78", 0x44EE: "d08", 0x4522: "d40", 0x4515: "df8",
-}
-_ST_U32_OPS = {
-    0x44D3: "d70", 0x44E4: "e20", 0x44F1: "dd8", 0x44F4: "d40", 0x44FA: "e90",
-    0x44FF: "e78", 0x4505: "eb0", 0x4507: "df8", 0x4509: "d68", 0x4513: "d90",
-    0x451A: "e30", 0x451E: "e18", 0x451F: "e28", 0x4523: "d08", 0x452B: "e98",
-    0x4542: "de0",
-}
-_FREE_OPS = {
-    0x44CA: "e90", 0x44CC: "e78", 0x44CF: "df8", 0x44D5: "e20", 0x44DF: "da0",
-    0x44E5: "d70", 0x44EB: "d68", 0x44EF: "eb0", 0x44F0: "d40", 0x4503: "dd8",
-    0x4508: "d98", 0x450D: "e30", 0x4514: "e18", 0x4516: "d08", 0x4526: "e98",
-    0x453E: "d90", 0x453F: "de0", 0x4549: "e28",
-}
-
 # Audio VM address-space constants.
 _AUD_VA = 0x40200000
 _AUD_RBP = 0x30100000
@@ -224,8 +194,6 @@ _STRUCT_H = struct.Struct("<H")
 _STRUCT_Q = struct.Struct("<Q")
 
 _BUNDLE_CACHE: dict[str, bytes] | None = None
-_VIDEO_INSNS_CACHE: dict[int, tuple[int, int, int, int]] | None = None
-_VIDEO_VREG_CACHE: tuple[int, ...] | None = None
 _AUDIO_VREG_CACHE: tuple[int, ...] | None = None
 _AUDIO_SEGS_CACHE: tuple[tuple[int, int, bytes], ...] | None = None
 _AUDIO_BLOCKS_CACHE: dict[int, Any] | None = None
@@ -322,25 +290,6 @@ def _load_bundle() -> dict[str, bytes]:
         entries[name] = data
     _BUNDLE_CACHE = entries
     return entries
-
-
-def _get_video_tables():
-    global _VIDEO_INSNS_CACHE, _VIDEO_VREG_CACHE
-    bundle = _load_bundle()
-    if _VIDEO_INSNS_CACHE is None:
-        raw_insns = bundle["r54_vm_insns.bin"]
-        insns: dict[int, tuple[int, int, int, int]] = {}
-        for idx, pc in enumerate(range(0x18, 0x6990, 2)):
-            insns[pc] = struct.unpack_from("<4I", raw_insns, idx * 16)
-        _VIDEO_INSNS_CACHE = insns
-    if _VIDEO_VREG_CACHE is None:
-        _VIDEO_VREG_CACHE = struct.unpack("<4680I", bundle["r54_vm_vreginit.bin"])
-    return (
-        _VIDEO_INSNS_CACHE,
-        _VIDEO_VREG_CACHE,
-        bundle["r54_vm_ro_14a630.bin"],
-        bundle["r54_vm_ro_277890.bin"],
-    )
 
 
 def _get_audio_runtime() -> tuple[tuple[int, ...], tuple[tuple[int, int, bytes], ...], dict[int, Any], Callable[..., tuple[int, int]] | None]:
@@ -536,188 +485,349 @@ def parse_audio_sinf2(sinf2_bytes: bytes) -> tuple[bytes, bytes, bytes]:
     return iv, data[pos + 16 : pos + 32], data[pos + 32 : pos + 352]
 
 
-# ---- Video VM (d98 -> GF(2) E_file -> K0) ----
-def _video_op_4512(plain_s1: int, tbl_a: bytes) -> int:
-    eax = ((plain_s1 ^ _K_ENC) ^ 0x5C44C61E) & _MASK32
-    ecx = ((eax * 0x6AAB) & _MASK32) ^ 0xCD5B5EF6
-    eax2 = ((eax * 0xD556) & _MASK32) & 0x9AB6BDEC
-    eax = (eax2 + ecx + 0x5EA3AEE7) & _MASK32
-    q = (eax * 0x35C5EBBB) >> 0x2D
-    idx = (eax - q * 0x9858) & _MASK32
-    eax = struct.unpack_from("<I", tbl_a, idx * 4)[0]
-    ecx = ((eax >> 4) & 0xF91B511) ^ 0x4110110
-    edx = (-((ecx + ecx) & 0xB232222)) & _MASK32
-    ecx = ((ecx + edx + 0xD5F7DBD5) ^ 0x54D3DBA5) & _MASK32
-    edx = (-((ecx + ecx) & 0xE7C25628)) & _MASK32
-    ecx = (ecx + edx + 0x73E12B14) & _MASK32
-    ecx = (ecx ^ eax ^ 0xE07E2D38) & _MASK32
-    return ecx ^ _K_ENC
+# ---- Video VM (lifted pure-Python sinf2 -> d98 -> GF(2) E_file -> K0) ----
+# ---- Phase A constants (384 bytes total) ----
+_VID_C1 = bytes.fromhex("16305faa9ec59f3b27ebbcb3006cbb36")
+_VID_K0_FLAT = bytes.fromhex(
+    "c3162b25a8bf149d6341b6c430fa8ee2b2ad1fcda817a685469827cc18f8ad01a839c337c160d5dd"
+    "8d3d56f63714678cad447b7b430a20dc10ab3b410db0e0074ac327c81a69b4ff37ae04c1d44ddd0c"
+    "708f7d8322f65dd580a54c1e102b4ecbb6014549240c3f871ef3620d9d0a0504206577857b9af280"
+    "47284f1d9805e2cf08622572c5900e0e1298ab03ddab12493f4f27fcd7f4bedd25c226871ed94a73"
+    "e56a25a0935d083787ba365069c71e9fb25d8189720e032668d2223b144a6ee3fbfbea97ed4aecc8"
+    "fe1c511460ca6e73b81c5b4902c4944666bf8bc93fe1354b4c4826ecd77d8483f9c8f0398b104bfb"
+    "fd1970de5c6061153a084fe2ff8bef464e6b29b5fa8352aa524270683ddda70355b0330f874c5c59"
+    "1ed405e66b58f3fce05006a3bc4098f0518a82bf47cf1491d1cdc8f3c3d62653c7bfd1c3562f8212"
+    "9f98be79735c98c66a335a56b7233298d4152ad39d300b1d669f9a683562ae35cecc998e694c1bad"
+    "dcada5057f67c6e6"
+)
+
+# ---- Key-unpacking constants (176 + 704 + 64 = 944 bytes) ----
+_VID_BASE_RK = bytes.fromhex(
+    "fee40ece00000000000000006b586d58000000000000000000000000bc7ca27c927811cb00000000"
+    "58005ad695917091eb1b7ef0b53e78f47c8eb827e7d894d8ca903d1d000000000000000000000000"
+    "000000005a539050000000000000000057bdf471b869176a26af0f3a00000000000000007db2bd6b"
+    "c677b57ab019d519ce0050a0000000000000000053824682e58e6acc000000000000000000000000"
+    "00000000b50e8ee70000000000000000"
+)
+_VID_RK_DEPS_RAW = bytes.fromhex(
+    "35002a0165017a019d0067011100c9006b008c00b600ed002b00e70076006601b000f1006d00c700"
+    "75008f00ec005801050179014a00180147018201ba00d7008d0089012600940017018d014800e000"
+    "cc00f6007400a5002f007f017000ad000b012901bd00ef004c00ff0062000d015b01790103011801"
+    "24014701cf00d70035003e0004017a014a01670111002c005b007d0198003401b500160142006400"
+    "f7004e0146016401de00e6002e009f00ea007901dd0018015c004701d700710135007b0163007a01"
+    "2f01670111005000460083005e00a900b100d000be00780186004e0121004601de00080115002e00"
+    "fd0079011801850147018701d700210135008c0111017a0163016701110061009200f8001a012201"
+    "ab00af003000890042015201c4006e0116002e014e00540085004b0165005701c100300123007201"
+    "a00045019c00db00a300750167006a00460061019e00a9004b00d00059017801ee00410158005101"
+    "510097001000f4008a0081015700aa002d004001a40080013500e10034007a01f900670111003f01"
+    "4600ca00a100a900d000dc007d00780179004e013b004601de0032012e003c006f00780038007200"
+    "2b01620184000c011e00c000f5007301d9005c012900c80046005301a9003d01d000d5003a007801"
+    "4e01740133014601a200de002e000f0117007901fa001801e3004701d7002d013500770013007a01"
+    "67016d0111001501a8001e0139016b0168009a00b200f20012005d017f00df005a0028014d009500"
+    "fe00790169001801d30047013f00d70035005001fb007a01600167011100200033006e003b015501"
+    "c50070013c0177011c00020118005a0109018e014300a70027014301200154010701560149001c01"
+    "9900b700d2004f0139001401c2004c014600e5001400a900d0005e011d017801530049018e00e200"
+    "da005f013d007b001f0025008100900048018f017e009300"
+)
+
+_VID_M_COLS = (
+    (0xD1, 0x13, 0x96, 0x51, 0x15, 0xAB, 0x2C, 0xDE),
+    (0x03, 0x48, 0xB5, 0xE3, 0x4F, 0xBC, 0x33, 0xE5),
+    (0xFA, 0xDC, 0xB2, 0x7A, 0x29, 0x5D, 0x65, 0x54),
+    (0xBD, 0x73, 0xCA, 0x08, 0xC1, 0x62, 0x5C, 0xB4),
+    (0xE0, 0xA0, 0x05, 0x26, 0x28, 0xAA, 0x11, 0x17),
+    (0x3D, 0x7B, 0x89, 0x7A, 0x97, 0xA7, 0x9E, 0x87),
+    (0xFE, 0xF5, 0x33, 0x07, 0x6F, 0x54, 0xA8, 0x79),
+    (0xE4, 0x0E, 0x7C, 0x93, 0x5B, 0xF2, 0xC5, 0x8F),
+)
+
+# ---- Phase D2 permutation (608 bytes) ----
+_VID_PERM_RAW = bytes.fromhex(
+    "7700270111010b0176008c002b0016014d0039007400de00eb009a00e100310019011c005800cc00"
+    "1301fd004e00c9002a00c4007c007500dc00c0005000a900ca0021009d00f600d20011002801a200"
+    "cb009e009800ec0000016d007e00810094008f00c800b80004018e00b400ef006900220056001801"
+    "3101a600f4000c01b20010003f011600800003015b00ae001501120126019700d60095000a011001"
+    "ce003800af008d001b0072008200370134009b006c009600c100e600ed0083006800b900e0002501"
+    "0d01d500be00c6001700d4002a018900f900300049006a001c01b5003b013e00270006017a002400"
+    "e300d8006f005e002f005c00a0003c017900280008010e0137002f015100bd00c700a70009013b00"
+    "f30018003f00870063007100e4002000b00034017b007000ba002c00ee002001c200910001011300"
+    "b7001b017300ab00b300d300330152005a0042001400bf001f002900d900f0001d00da001e01f800"
+    "0501c5008a00e7002d01db00d1006b00e500a4004c0054002101f7009f00ea00620012003d005f00"
+    "230132013e010701a800cf009c004000fa00aa00a1006e00bc00f5005900e20093003d0146004100"
+    "3801920044001f016700350099006400d70019001500a30030014f002d00e800b100320060008b00"
+    "2b016600fe00430085008600b60023001a00ff009000dd001e001701e9004a002c012201d000f200"
+    "7f00650002014b007d005d00ac002600a500fb00550029013600f100240145003c0048003a001a01"
+    "0f01350139013300bb003a01cd0036011401ad00c300fc0061002e002e014700250084005300df00"
+    "78001d0188005700"
+)
 
 
-def _video_op_453d(plain_s1: int, tbl_b: bytes) -> int:
-    eax = (plain_s1 ^ _K_ENC) & _MASK32
-    ecx = (eax ^ 0x44C632) & _MASK32
-    edx = (eax ^ 0x5C000000) & _MASK32
-    edx = ((edx >> 0x18) | ((ecx & 0xFFFFFF) << 8)) & _MASK32
-    edx = (edx ^ 0x64F38B63) & _MASK32
-    edx = (((edx << 0x18) | (edx >> 8)) & _MASK32)
-    rdx = (edx ^ 0x6364F399) & _MASK32
-    cl = ((eax & 0xFF) ^ 0xB3) & 0xFF
-    al = (((((eax & 0xFF) * 2) & 0xFC) ^ 0x9B) + cl + 0x10) & 0xFF
-    idx = rdx % len(tbl_b)
-    return (al ^ tbl_b[idx] ^ 0x7D) & 0xFF
+def _vid_build_tables():
+    spn_sbox = tuple(
+        (((197 - 209 * ((x + 38) & 0xFF)) + 131 * ((x ^ 18) * ((x + 38) & 0xFF))) & 0xFF)
+        ^ ((85 * pow(x, 6, 256)) & 0xFF)
+        for x in range(256)
+    )
+    k0_blocks = tuple(tuple(_VID_K0_FLAT[16 * i : 16 * i + 16]) for i in range(23))
+    rk_deps = tuple(struct.unpack_from("<HH", _VID_RK_DEPS_RAW, 4 * j) for j in range(176))
+    perm = struct.unpack("<304H", _VID_PERM_RAW)
+
+    inv_m = []
+    for cols in _VID_M_COLS:
+        lut = [0] * 256
+        for x in range(256):
+            y = 0
+            for b in range(8):
+                if (x >> b) & 1:
+                    y ^= cols[b]
+            lut[y] = x
+        inv_m.append(tuple(lut))
+
+    inv_sbox = [0] * 256
+    for i, v in enumerate(_SBOX):
+        inv_sbox[v] = i
+
+    td0 = [0] * 256
+    td1 = [0] * 256
+    td2 = [0] * 256
+    td3 = [0] * 256
+    for i in range(256):
+        s = inv_sbox[i]
+        m14 = _gmul(s, 14)
+        m9 = _gmul(s, 9)
+        m13 = _gmul(s, 13)
+        m11 = _gmul(s, 11)
+        td0[i] = (m14 << 24) | (m9 << 16) | (m13 << 8) | m11
+        td1[i] = (m11 << 24) | (m14 << 16) | (m9 << 8) | m13
+        td2[i] = (m13 << 24) | (m11 << 16) | (m14 << 8) | m9
+        td3[i] = (m9 << 24) | (m13 << 16) | (m11 << 8) | m14
+
+    return (
+        spn_sbox,
+        k0_blocks,
+        rk_deps,
+        perm,
+        tuple(inv_m),
+        tuple(inv_sbox),
+        tuple(td0),
+        tuple(td1),
+        tuple(td2),
+        tuple(td3),
+    )
 
 
-def _run_video_vm(sinf_iv: bytes, sinf_body: bytes, *, max_steps: int = 2_000_000) -> tuple[bytes, int]:
-    insns, vreg_init, tbl_a, tbl_b = _get_video_tables()
-    vreg = list(vreg_init)
-    vreg_len = len(vreg)
-    mem_u8 = {
-        "198": bytearray(bytes(sinf_iv) + bytes(512 - len(sinf_iv))),
-        "548": bytearray(sinf_body),
-        "d80": bytearray(_D80_CONST),
-    }
-    mem_u32: dict[str, list[int]] = {}
-    rk88: dict[int, int] = {}
-    d98_snap: bytes | None = None
-    pc = 0x18
-    steps = 0
+(
+    _VID_SPN_SBOX,
+    _VID_K0_BLOCKS,
+    _VID_RK_DEPS,
+    _VID_PERM,
+    _VID_INV_M,
+    _VID_AES_INV_SBOX,
+    _VID_TD0,
+    _VID_TD1,
+    _VID_TD2,
+    _VID_TD3,
+) = _vid_build_tables()
 
-    while pc != 0x6990 and steps < max_steps:
-        op, r8, s1, s2 = insns[pc]
-        steps += 1
-        next_pc = pc + 2
+_VID_RK_CACHE: dict[bytes, tuple[tuple[int, int, int, int], ...]] = {}
 
-        if op == 0x44DE:
-            val = vreg[s1] ^ vreg[s2]
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x44E9:
-            val = vreg[s1] + vreg[s2]
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x44F5:
-            val = vreg[s1] - vreg[s2]
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x4506:
-            val = vreg[s1] * vreg[s2]
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x4529:
-            val = vreg[s1] << (vreg[s2] & 31)
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x4546:
-            val = (vreg[s1] & _MASK32) >> (vreg[s2] & 31)
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x4510:
-            val = vreg[s1] & vreg[s2]
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x44D8:
-            val = vreg[s1] | vreg[s2]
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x44FD:
-            val = (vreg[s1] & _MASK32) % (vreg[s2] & _MASK32)
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x44D7:
-            val = (vreg[s1] & _MASK32) // (vreg[s2] & _MASK32)
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x44F2:
-            val = 1 if vreg[s1] == vreg[s2] else 0
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x4528:
-            val = 0 if (vreg[s2] & _MASK32) > (vreg[s1] & _MASK32) else 1
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x4521:
-            val = 1 if (vreg[s2] & _MASK32) < (vreg[s1] & _MASK32) else 0
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x450A:
-            val = 1 if (vreg[s1] != 0 and vreg[s2] != 0) else 0
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x450F:
-            if vreg[s1] == 0:
-                next_pc = (vreg[r8] + 2) & _MASK32
-        elif op == 0x44FE:
-            pass
-        elif op == 0x4512:
-            val = _video_op_4512(vreg[s1], tbl_a)
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x453D:
-            val = _video_op_453d(vreg[s1], tbl_b)
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op == 0x4525:
-            val = (mem_u8["d98"][vreg[s1]] ^ 0x28) & 0xFF
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x4524:
-            mem_u8["d98"][vreg[r8]] = (vreg[s1] ^ 0x28) & 0xFF
-        elif op == 0x44E0:
-            val = mem_u8["d80"][vreg[s1]]
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x453B:
-            mem_u8["d80"][vreg[r8]] = vreg[s1] & 0xFF
-        elif op == 0x451B:
-            val = mem_u8["da0"][vreg[s1]]
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x4547:
-            mem_u8["da0"][vreg[r8]] = vreg[s1] & 0xFF
-        elif op == 0x44F9:
-            val = mem_u8["548"][vreg[s1]]
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x4518:
-            val = mem_u8["198"][vreg[s1]]
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op == 0x44DD:
-            mem_u8["198"][vreg[r8]] = vreg[s1] & 0xFF
-        elif op == 0x44CE:
-            rk88[vreg[r8]] = vreg[s1] & _MASK32
-        elif op in _MALLOC_OPS:
-            nm = _MALLOC_OPS[op]
-            sz = vreg[s1]
-            if nm in ("d98", "da0"):
-                mem_u8[nm] = bytearray(sz)
-            else:
-                mem_u32[nm] = [0] * (sz // 4 + 4)
-        elif op in _CHK_OPS:
-            nm = _CHK_OPS[op]
-            val = 0 if (nm in mem_u8 or nm in mem_u32) else 1
-            if r8 < 0x790: vreg[r8] = val
-            elif r8 < vreg_len: vreg[r8] = val
-        elif op in _LD_U32_OPS:
-            val = mem_u32[_LD_U32_OPS[op]][vreg[s1]]
-            if r8 < 0x790: vreg[r8] = val & 0xFF
-            elif r8 < vreg_len: vreg[r8] = val & _MASK32
-        elif op in _ST_U32_OPS:
-            mem_u32[_ST_U32_OPS[op]][vreg[r8]] = vreg[s1] & _MASK32
-        elif op in _FREE_OPS:
-            nm = _FREE_OPS[op]
-            if nm == "d98":
-                d98_snap = bytes(mem_u8["d98"])
-            mem_u8.pop(nm, None)
-            mem_u32.pop(nm, None)
+
+def _vid_derive_rks_eq_words(seed384: bytes) -> tuple[tuple[int, int, int, int], ...]:
+    cached = _VID_RK_CACHE.get(seed384)
+    if cached is not None:
+        return cached
+
+    sbox = _VID_SPN_SBOX
+    c1 = _VID_C1
+    k0_blocks = _VID_K0_BLOCKS
+    d80 = bytearray(400)
+    d80[:384] = seed384
+
+    for k in range(1, 24):
+        if k == 1:
+            p0 = seed384[0]
+            k_cur = [
+                (p0 if i == 0 else (p0 ^ seed384[i])) ^ c1[i]
+                for i in range(16)
+            ]
+            d80[384:400] = bytes(k_cur)
         else:
-            raise MediaError(f"unknown video VM opcode {op:#06x} at pc={pc:#06x}")
-        pc = next_pc
+            off = 16 * (k - 1)
+            pk0 = k0_blocks[k - 2]
+            k_cur = [seed384[off + i] ^ pk0[i] for i in range(16)]
 
-    if d98_snap is None or len(d98_snap) < 320:
-        raise MediaError("video sinf2 VM did not produce a 320-byte d98 buffer", steps=steps)
-    return d98_snap[:320], steps
+        rks = [k0_blocks[k - 1], k_cur]
+        for _ in range(6):
+            k_cur = [
+                ((k_cur[(i + 7) & 15] ^ k_cur[(i + 10) & 15]) + k_cur[(i + 6) & 15] - k_cur[(i + 3) & 15]) & 0xFF
+                for i in range(16)
+            ]
+            rks.append(k_cur)
+
+        base = 16 * k
+        s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15 = seed384[base : base + 16]
+        for r in range(7):
+            rk = rks[r]
+            x0 = s0 ^ rk[0]; x1 = s1 ^ rk[1]; x2 = s2 ^ rk[2]; x3 = s3 ^ rk[3]
+            x4 = s4 ^ rk[4]; x5 = s5 ^ rk[5]; x6 = s6 ^ rk[6]; x7 = s7 ^ rk[7]
+            x8 = s8 ^ rk[8]; x9 = s9 ^ rk[9]; x10 = s10 ^ rk[10]; x11 = s11 ^ rk[11]
+            x12 = s12 ^ rk[12]; x13 = s13 ^ rk[13]; x14 = s14 ^ rk[14]; x15 = s15 ^ rk[15]
+
+            s0 = sbox[x0 ^ x4 ^ x8]
+            s1 = sbox[x4 ^ x12]
+            s2 = sbox[x8 ^ x12]
+            s3 = sbox[x12]
+            s4 = sbox[x1 ^ x5 ^ x9]
+            s5 = sbox[x5 ^ x13]
+            s6 = sbox[x9 ^ x13]
+            s7 = sbox[x13]
+            s8 = sbox[x2 ^ x6 ^ x10]
+            s9 = sbox[x6 ^ x14]
+            s10 = sbox[x10 ^ x14]
+            s11 = sbox[x14]
+            s12 = sbox[x3 ^ x7 ^ x11]
+            s13 = sbox[x7 ^ x15]
+            s14 = sbox[x11 ^ x15]
+            s15 = sbox[x15]
+
+        rk7 = rks[7]
+        d80[base : base + 16] = bytes((
+            s0 ^ rk7[0], s1 ^ rk7[1], s2 ^ rk7[2], s3 ^ rk7[3],
+            s4 ^ rk7[4], s5 ^ rk7[5], s6 ^ rk7[6], s7 ^ rk7[7],
+            s8 ^ rk7[8], s9 ^ rk7[9], s10 ^ rk7[10], s11 ^ rk7[11],
+            s12 ^ rk7[12], s13 ^ rk7[13], s14 ^ rk7[14], s15 ^ rk7[15],
+        ))
+
+    base_rk = _VID_BASE_RK
+    rk_deps = _VID_RK_DEPS
+    inv_m = _VID_INV_M
+    rk_bytes = bytearray(176)
+    for j in range(176):
+        i1, i2 = rk_deps[j]
+        v = base_rk[j] ^ d80[i1]
+        if i2:
+            v ^= d80[i2]
+        rk_bytes[j] = inv_m[j & 7][v]
+
+    rk_words = tuple(
+        struct.unpack_from(">4I", rk_bytes, 16 * r)
+        for r in range(11)
+    )
+    if len(_VID_RK_CACHE) < 64:
+        _VID_RK_CACHE[seed384] = rk_words
+    return rk_words
+
+
+def _vid_aes_cbc_decrypt(iv16: bytes, body320: bytes, rks: tuple[tuple[int, int, int, int], ...]) -> bytes:
+    td0, td1, td2, td3 = _VID_TD0, _VID_TD1, _VID_TD2, _VID_TD3
+    inv_s = _VID_AES_INV_SBOX
+    rk10_0, rk10_1, rk10_2, rk10_3 = rks[10]
+    rk0_0, rk0_1, rk0_2, rk0_3 = rks[0]
+
+    p0, p1, p2, p3 = struct.unpack(">4I", iv16)
+    out = bytearray(320)
+    unpack_from = struct.unpack_from
+    pack_into = struct.pack_into
+
+    for off in range(0, 320, 16):
+        c0, c1, c2, c3 = unpack_from(">4I", body320, off)
+        s0 = c0 ^ rk10_0
+        s1 = c1 ^ rk10_1
+        s2 = c2 ^ rk10_2
+        s3 = c3 ^ rk10_3
+
+        for r in range(9, 0, -1):
+            rk_r = rks[r]
+            t0 = td0[s0 >> 24] ^ td1[(s3 >> 16) & 0xFF] ^ td2[(s2 >> 8) & 0xFF] ^ td3[s1 & 0xFF] ^ rk_r[0]
+            t1 = td0[s1 >> 24] ^ td1[(s0 >> 16) & 0xFF] ^ td2[(s3 >> 8) & 0xFF] ^ td3[s2 & 0xFF] ^ rk_r[1]
+            t2 = td0[s2 >> 24] ^ td1[(s1 >> 16) & 0xFF] ^ td2[(s0 >> 8) & 0xFF] ^ td3[s3 & 0xFF] ^ rk_r[2]
+            t3 = td0[s3 >> 24] ^ td1[(s2 >> 16) & 0xFF] ^ td2[(s1 >> 8) & 0xFF] ^ td3[s0 & 0xFF] ^ rk_r[3]
+            s0, s1, s2, s3 = t0, t1, t2, t3
+
+        w0 = (
+            (inv_s[s0 >> 24] << 24)
+            | (inv_s[(s3 >> 16) & 0xFF] << 16)
+            | (inv_s[(s2 >> 8) & 0xFF] << 8)
+            | inv_s[s1 & 0xFF]
+        ) ^ rk0_0 ^ p0
+        w1 = (
+            (inv_s[s1 >> 24] << 24)
+            | (inv_s[(s0 >> 16) & 0xFF] << 16)
+            | (inv_s[(s3 >> 8) & 0xFF] << 8)
+            | inv_s[s2 & 0xFF]
+        ) ^ rk0_1 ^ p1
+        w2 = (
+            (inv_s[s2 >> 24] << 24)
+            | (inv_s[(s1 >> 16) & 0xFF] << 16)
+            | (inv_s[(s0 >> 8) & 0xFF] << 8)
+            | inv_s[s3 & 0xFF]
+        ) ^ rk0_2 ^ p2
+        w3 = (
+            (inv_s[s3 >> 24] << 24)
+            | (inv_s[(s2 >> 16) & 0xFF] << 16)
+            | (inv_s[(s1 >> 8) & 0xFF] << 8)
+            | inv_s[s0 & 0xFF]
+        ) ^ rk0_3 ^ p3
+
+        pack_into(">4I", out, off, w0, w1, w2, w3)
+        p0, p1, p2, p3 = c0, c1, c2, c3
+
+    return bytes(out)
+
+
+def _run_video_vm(
+    sinf_iv: bytes,
+    sinf_body: bytes,
+    *,
+    d80: bytes = _D80_CONST,
+    max_steps: int = 2_000_000,
+) -> tuple[bytes, int]:
+    del max_steps
+    iv = bytes(sinf_iv)
+    body = bytes(sinf_body)
+    seed = bytes(d80)
+    if len(iv) != 16:
+        raise ValueError(f"sinf_iv must be 16 bytes, got {len(iv)}")
+    if len(body) < 320:
+        raise ValueError(f"sinf_body must be at least 320 bytes, got {len(body)}")
+    if len(seed) not in (384, 512):
+        raise ValueError(f"d80 must be 384 or 512 bytes, got {len(seed)}")
+
+    rks = _vid_derive_rks_eq_words(seed[:384])
+    p = _vid_aes_cbc_decrypt(iv, body[:320], rks)
+
+    w0, w1, w2, w3 = struct.unpack_from(">4I", p, 0)
+    a = w0 ^ 0x0B92C955
+    b_st = w1 ^ 0x748FA032
+    c_st = w2 ^ 0x9E27BA6E
+    d_st = w3 ^ 0x9AAE2B07
+    mask = _MASK32
+    stream = bytearray(304)
+    pack_into = struct.pack_into
+    for i in range(19):
+        b = b_st & 0xF64049FB
+        c = c_st & 0xFD89A22F
+        d = d_st | 0x3E5AB83A
+        t = (((b - c) + d + 0x8482AEDC) * 0x9BAE79BF) & mask
+        a_plus = (a + 0x9B652BA8) & mask
+        x = (a_plus ^ t ^ 0x44B77984) & mask
+        a1 = (x + a_plus) & mask
+        c1 = (c - x) & mask
+        d1 = (d ^ x) & mask
+        o = ((((x ^ c1) ^ 0x5E1ABEB5) - d1 - a1) + 0x08A40BF3) & mask
+        a = o
+        b_st = (o ^ c1) & mask
+        c_st = (d1 - o) & mask
+        d_st = (a1 - o) & mask
+        pack_into(">4I", stream, 16 * i, a, b_st, c_st, d_st)
+
+    state = bytearray(320)
+    for i in range(16):
+        state[i] = p[i] ^ 0x28
+    perm = _VID_PERM
+    for j in range(304):
+        state[16 + j] = p[perm[j]] ^ stream[j] ^ 0x28
+    return bytes(state), 0
 
 
 def _d98_pair_indices(r: int, j: int) -> tuple[int, int]:

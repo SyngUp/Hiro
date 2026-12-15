@@ -99,15 +99,23 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
     def test_classic_vm_bundle_available_and_loadable(self) -> None:
         self.assertTrue(classic.is_classic_vm_available())
         bundle = classic._load_bundle()
-        for name in (
+        for removed in (
             "r54_vm_insns.bin",
             "r54_vm_vreginit.bin",
             "r54_vm_ro_14a630.bin",
             "r54_vm_ro_277890.bin",
+        ):
+            self.assertNotIn(removed, bundle)
+        for name in (
             "r2_audio_vm_vreginit.bin",
             "r5_dataimg.bin",
             "r5_dataimg.json",
             "r2_vm_gen.py",
+            "r6_text_vm_vreginit.bin",
+            "r6_text_vm_ro_10bca0.bin",
+            "r6_text_vm_ro_148680.bin",
+            "r6_text_vm_ro_267f80.bin",
+            "r6_vm3_gen.py",
         ):
             self.assertIn(name, bundle)
             self.assertGreater(len(bundle[name]), 0)
@@ -180,10 +188,23 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         self.assertEqual(recovered, key_expected)
 
     def test_video_vm_executes_from_bundled_tables(self) -> None:
-        # Smoke-check that the bundled video VM executes cleanly on synthetic 16B/320B buffers.
+        # Verify lifted pure-Python video key derivation matches the reference VM1 vector and supports custom d80.
         d98, steps = classic._run_video_vm(bytes(range(16)), bytes(320))
         self.assertEqual(len(d98), 320)
-        self.assertGreater(steps, 100_000)
+        self.assertEqual(steps, 0)
+        self.assertEqual(
+            hashlib.sha256(d98).hexdigest(),
+            "8aa458d888ff28a82ca972f08501ae1f5e91b9b766ca5d8fa1b095345b30ed86",
+        )
+        self.assertEqual(classic._run_video_vm(bytes(range(16)), bytes(320))[0], d98)
+        custom_seed384 = bytes((i * 29 + 11) & 0xFF for i in range(384))
+        d98_384, steps_384 = classic._run_video_vm(bytes(range(16)), bytes(320), d80=custom_seed384)
+        d98_512, steps_512 = classic._run_video_vm(
+            bytes(range(16)), bytes(320), d80=custom_seed384 + bytes(128),
+        )
+        self.assertEqual((len(d98_384), steps_384, steps_512), (320, 0, 0))
+        self.assertEqual(d98_384, d98_512)
+        self.assertNotEqual(d98_384, d98)
 
     def test_text_rk88_algebraic_decoder_roundtrip(self) -> None:
         key_expected = bytes.fromhex("5b28ad9268039fbfe4d3406a2d44e7a1")
