@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -328,6 +329,13 @@ def _media_outputs(ctx: dict) -> MediaOutputs:
         return ctx['media_outputs']
     sidecars = bool(ctx.get('save_sidecars', False))
     return MediaOutputs(lyrics_sidecar=sidecars, artwork_sidecar=sidecars)
+
+
+def _run_lock(ctx: dict, name: str):
+    """Support direct helper calls with a minimal context as well as full runs."""
+    if name not in ctx:
+        return ctx.setdefault(name, threading.Lock())
+    return ctx[name]
 
 
 @dataclass
@@ -714,6 +722,9 @@ class Runtime:
             'meta_cache': {},
             'meta_inflight': {},
             'meta_lock': threading.Lock(),
+            'lyrics_init_lock': threading.Lock(),
+            'cover_write_lock': threading.Lock(),
+            'relogin_lock': threading.Lock(),
             'quality_priority': (),
             'save_playlist': False,
             'muxer': 'none',
@@ -933,100 +944,106 @@ class Runtime:
         failure_info: dict,
         *,
         source_error: Exception | None = None,
+        failed_session: Any = None,
     ) -> bool:
-        opts = ctx.get('relogin_options') or {}
-        relogin_enabled = bool(opts.get('enabled'))
-        readiness = inspect_relogin_readiness(
-            state=self.state_dir,
-            store_state=ctx.get('store_state'),
-            session_path=ctx.get('session_path'),
-            email=opts.get('email'),
-            password_file=opts.get('password_file'),
-            has_password_provider=callable(opts.get('password_provider')),
-        )
-        err_cls = type(source_error) if isinstance(source_error, (PlaylistError, FpsError)) else PlaylistError
-        if not relogin_enabled:
-            guidance = format_session_expired_guidance(
-                failure_info, readiness, relogin_requested=False,
-            )
-            _log.error('{}', guidance)
-            detail = dict(getattr(source_error, 'detail', None) or {})
-            detail['session_expired'] = True
-            raise err_cls(guidance, **detail) from source_error
-
-        if ctx.get('relogin_attempted'):
-            reason = str(failure_info.get('reason') or 'session expired')
-            msg = (
-                f'Session was still rejected by the server after automatic relogin ({reason}). '
-                f'Next: verify your account/device state and run `{readiness["command"]}` manually.'
-            )
-            _log.error('{}', msg)
-            raise err_cls(msg, session_expired=True, relogin_exhausted=True) from source_error
-
-        if not readiness.get('can_auto_relogin'):
-            guidance = format_session_expired_guidance(
-                failure_info, readiness, relogin_requested=True,
-            )
-            _log.error('{}', guidance)
-            raise ConfigError(
-                guidance,
-                session_expired=True,
-                missing=readiness.get('missing', []),
-            ) from source_error
-
-        _log.warning(
-            'session expired ({}); attempting automatic relogin',
-            failure_info.get('reason') or 'expired',
-        )
-        provider = opts.get('password_provider')
-        pw_file = opts.get('password_file')
-        password = ''
-        try:
-            if callable(provider):
-                password = str(provider()).strip()
-            elif pw_file is not None:
-                password = Path(pw_file).expanduser().read_text(encoding='utf-8').strip()
-            if not password:
-                raise ConfigError(
-                    'Password for automatic relogin is empty. Next: check --password-file or enter the password interactively.',
-                    session_expired=True,
-                )
-            target_session = (
-                Path(ctx['session_path']).expanduser()
-                if ctx.get('session_path') is not None
-                else session_path_for(self._path('store.json'))
-            )
-            self.login(
-                str(opts['email']).strip(),
-                password,
-                two_factor=opts.get('two_factor'),
+        with _run_lock(ctx, 'relogin_lock'):
+            if failed_session is not None and ctx.get('session') is not failed_session:
+                _log.info('relogin: reusing refreshed session; retrying playback request')
+                return True
+            opts = ctx.get('relogin_options') or {}
+            relogin_enabled = bool(opts.get('enabled'))
+            readiness = inspect_relogin_readiness(
+                state=self.state_dir,
                 store_state=ctx.get('store_state'),
-                session_out=target_session,
+                session_path=ctx.get('session_path'),
+                email=opts.get('email'),
+                password_file=opts.get('password_file'),
+                has_password_provider=callable(opts.get('password_provider')),
             )
-        finally:
-            password = ''
+            err_cls = type(source_error) if isinstance(source_error, (PlaylistError, FpsError)) else PlaylistError
+            if not relogin_enabled:
+                guidance = format_session_expired_guidance(
+                    failure_info, readiness, relogin_requested=False,
+                )
+                _log.error('{}', guidance)
+                detail = dict(getattr(source_error, 'detail', None) or {})
+                detail['session_expired'] = True
+                raise err_cls(guidance, **detail) from source_error
 
-        new_session = (
-            load_store_session(Path(ctx['session_path']).expanduser())
-            if ctx.get('session_path') is not None
-            else self.store_session()
-        )
-        store_profile = ctx['store_profile']
-        if not new_session.guid and getattr(store_profile, 'guid', None):
-            new_session.guid = store_profile.guid
-        ctx['session'] = new_session
-        ctx['developer_token'] = None
-        ctx['api_token'] = None
-        ctx['media_user_token'] = None
-        ctx['media_user_token_source'] = None
-        ctx['amp_token_attempted'] = False
-        ctx['amp_token_error'] = None
-        if target_session.is_file():
-            ctx['session_file_path'] = target_session
-        ctx['relogin_attempted'] = True
-        ctx['relogged_in'] = True
-        _log.info('relogin: session refreshed; retrying playback request')
-        return True
+            if ctx.get('relogin_attempted'):
+                reason = str(failure_info.get('reason') or 'session expired')
+                msg = (
+                    f'Session was still rejected by the server after automatic relogin ({reason}). '
+                    f'Next: verify your account/device state and run `{readiness["command"]}` manually.'
+                )
+                _log.error('{}', msg)
+                raise err_cls(msg, session_expired=True, relogin_exhausted=True) from source_error
+
+            if not readiness.get('can_auto_relogin'):
+                guidance = format_session_expired_guidance(
+                    failure_info, readiness, relogin_requested=True,
+                )
+                _log.error('{}', guidance)
+                raise ConfigError(
+                    guidance,
+                    session_expired=True,
+                    missing=readiness.get('missing', []),
+                ) from source_error
+
+            _log.warning(
+                'session expired ({}); attempting automatic relogin',
+                failure_info.get('reason') or 'expired',
+            )
+            provider = opts.get('password_provider')
+            pw_file = opts.get('password_file')
+            password = ''
+            try:
+                if callable(provider):
+                    password = str(provider()).strip()
+                elif pw_file is not None:
+                    password = Path(pw_file).expanduser().read_text(encoding='utf-8').strip()
+                if not password:
+                    raise ConfigError(
+                        'Password for automatic relogin is empty. Next: check --password-file or enter the password interactively.',
+                        session_expired=True,
+                    )
+                target_session = (
+                    Path(ctx['session_path']).expanduser()
+                    if ctx.get('session_path') is not None
+                    else session_path_for(self._path('store.json'))
+                )
+                ctx['relogin_attempted'] = True
+                self.login(
+                    str(opts['email']).strip(),
+                    password,
+                    two_factor=opts.get('two_factor'),
+                    store_state=ctx.get('store_state'),
+                    session_out=target_session,
+                )
+            finally:
+                password = ''
+
+            new_session = (
+                load_store_session(Path(ctx['session_path']).expanduser())
+                if ctx.get('session_path') is not None
+                else self.store_session()
+            )
+            store_profile = ctx['store_profile']
+            if not new_session.guid and getattr(store_profile, 'guid', None):
+                new_session.guid = store_profile.guid
+            ctx['session'] = new_session
+            with _run_lock(ctx, 'lyrics_init_lock'):
+                ctx['developer_token'] = None
+                ctx['api_token'] = None
+                ctx['media_user_token'] = None
+                ctx['media_user_token_source'] = None
+                ctx['amp_token_attempted'] = False
+                ctx['amp_token_error'] = None
+            if target_session.is_file():
+                ctx['session_file_path'] = target_session
+            ctx['relogged_in'] = True
+            _log.info('relogin: session refreshed; retrying playback request')
+            return True
 
     def _ensure_run_certificate(self, ctx: dict) -> tuple[bytes, dict]:
         if ctx['certificate'] is None:
@@ -1212,7 +1229,10 @@ class Runtime:
             lyrics_format = str(ctx.get('lyrics_format') or 'plain')
         lyrics_status = 'disabled'
         if fetch_lyrics:
-            dev_tok, mut, skip_reason = self._ensure_amp_lyrics_tokens(ctx)
+            lyrics_lock = _run_lock(ctx, 'lyrics_init_lock')
+            with lyrics_lock:
+                dev_tok, mut, skip_reason = self._ensure_amp_lyrics_tokens(ctx)
+                used_cached_token = ctx.get('media_user_token_source') == 'cache'
             if not mut:
                 lyrics_status = skip_reason or 'skipped: requires Media-User-Token'
                 _log.debug('lyrics skipped (id={}): {}', adam_id, lyrics_status)
@@ -1224,8 +1244,14 @@ class Runtime:
                 try:
                     lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok, mut)
                 except FpsError as exc:
-                    if ctx.get('media_user_token_source') == 'cache':
-                        dev_tok2, mut2, skip_reason2 = self._ensure_amp_lyrics_tokens(ctx, force_refresh=True)
+                    if used_cached_token:
+                        with lyrics_lock:
+                            # Another track may have refreshed while this request was in flight.
+                            stale = (ctx.get('media_user_token_source') == 'cache'
+                                     and ctx.get('media_user_token') == mut)
+                            dev_tok2, mut2, skip_reason2 = self._ensure_amp_lyrics_tokens(
+                                ctx, force_refresh=stale,
+                            )
                         if mut2 and dev_tok2:
                             try:
                                 lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok2, mut2)
@@ -1602,7 +1628,7 @@ class Runtime:
                 except (PlaylistError, FpsError) as exc:
                     failure_info = classify_session_failure(error=exc)
                     if failure_info is not None:
-                        if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                        if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                             continue
                     raise
                 hls_url = dispatch_hls_playlist_url(doc)
@@ -1636,7 +1662,7 @@ class Runtime:
                 except PlaylistError as error:
                     failure_info = classify_session_failure(doc=doc)
                     if failure_info is not None:
-                        if self._handle_session_expired(ctx, failure_info, source_error=error):
+                        if self._handle_session_expired(ctx, failure_info, source_error=error, failed_session=session):
                             continue
                     default_msg = str(error.args[0]) if error.args else 'subPlaybackDispatch returned no playlist URL'
                     msg, detail = format_dispatch_failure(doc, default_message=default_msg)
@@ -1689,7 +1715,7 @@ class Runtime:
                     except FpsError as exc:
                         failure_info = classify_session_failure(error=exc)
                         if failure_info is not None:
-                            if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                            if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                                 relogin_retry = True
                                 break
                         raise
@@ -1793,7 +1819,7 @@ class Runtime:
             except (FpsError, PlaylistError) as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None:
-                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                         continue
                 raise
             variant, variant_url = select_variant(traced_http, master_url, quality)
@@ -1819,7 +1845,7 @@ class Runtime:
             except FpsError as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None:
-                    if self._handle_session_expired(ctx, failure_info, source_error=exc):
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                         continue
                 raise
             _log.info('ckc: acquired 1 content key(s)')
@@ -1921,9 +1947,11 @@ class Runtime:
             muxer: str = 'none',
             progressive: bool = True,
             resume: bool = True,
+            song_concurrency: int = 4,
             subtitles: str = 'sidecar',
             fsync: bool = True) -> dict:
         """Resolve, download, decrypt, and tag a single track, collection, or radio station URL."""
+        song_concurrency = validate_concurrency(song_concurrency)
         link = parse_link(url)
         if link.kind == 'station':
             return self.run_radio(
@@ -2062,13 +2090,22 @@ class Runtime:
             try:
                 if selected:
                     self._start_lease(ctx)
-                for pos, (track, track_dir) in enumerate(zip(selected, track_dirs), 1):
-                    self._renew_lease_if_needed(ctx)
-                    target = _unique_batch_target(
+
+                # Reserve filenames in catalog order, before any worker starts.
+                targets = [
+                    _unique_batch_target(
                         track_dir, track, track_template, used_names,
                         playlist_index=pos if is_playlist_collection else None,
                         playlist_name=collection.title if is_playlist_collection else None,
                     )
+                    for pos, (track, track_dir) in enumerate(zip(selected, track_dirs), 1)
+                ]
+
+                if overwrite:
+                    ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
+
+                def _run_collection_item(pos, track, target):
+                    self._renew_lease_if_needed(ctx)
                     _log.info(
                         'track {}/{}: id={}{} -> {}',
                         pos,
@@ -2097,7 +2134,7 @@ class Runtime:
                             video_quality=video_quality,
                             write_track_cover=not is_playlist_collection,
                         )
-                        succeeded.append({
+                        return 'ok', {
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
@@ -2111,7 +2148,7 @@ class Runtime:
                             'lyrics_sidecar': result.get('lyrics_sidecar'),
                             'lyrics_status': result['lyrics_status'],
                             'faststart': result['faststart'],
-                        })
+                        }
                     except Exception as exc:
                         _log.error(
                             'track {}/{} failed (id={}): {}',
@@ -2120,14 +2157,20 @@ class Runtime:
                             track.adam_id,
                             exc,
                         )
-                        failed.append({
+                        return 'err', {
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
                             'output': str(target),
                             'error_type': type(exc).__name__,
                             'error': str(exc),
-                        })
+                        }
+
+                for state, payload in _run_song_jobs(
+                    list(zip(selected, targets)), _run_collection_item,
+                    song_concurrency=song_concurrency, lease=lease,
+                ):
+                    (succeeded if state == 'ok' else failed).append(payload)
             finally:
                 lease_summary = self._stop_lease(ctx)
             playlist_path = _write_batch_playlist(summary_dir, succeeded, ctx)
@@ -2156,6 +2199,7 @@ class Runtime:
                 'succeeded': succeeded,
                 'failed': failed,
                 'concurrency': concurrency,
+                'song_concurrency': 1 if lease else song_concurrency,
                 'relogged_in': bool(ctx.get('relogged_in', False)),
                 'precheck': ctx.get('precheck'),
                 'lease': lease_summary,
@@ -2871,7 +2915,7 @@ class Runtime:
                   song_concurrency: int = 4,
                   subtitles: str = 'sidecar',
                   fsync: bool = True) -> dict:
-        """Process multiple media URLs sequentially under shared session/lease state and return a summary."""
+        """Process multiple media URLs under shared session/lease state and return a summary."""
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
@@ -3057,22 +3101,28 @@ class Runtime:
         try:
             if queue:
                 self._start_lease(ctx)
+
+            # Assign duplicate names before dispatch, just as for a single collection.
+            targets = []
+            for index, (_, adam_id, track_meta, kind) in enumerate(queue):
+                naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+                item_playlist = queue_kinds[index] == 'playlist'
+                item_template = effective_template
+                if item_playlist and name_template is None:
+                    item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
+                targets.append(_unique_batch_target(
+                    queue_dirs[index], naming_track, item_template, used_names,
+                    playlist_index=queue_playlist_indices[index] if item_playlist else None,
+                    playlist_name=(queue_playlists[index] or None) if item_playlist else None,
+                ))
+            if overwrite:
+                ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
+
             def _run_queue_item(pos, track_link, adam_id, track_meta, kind):
                 self._renew_lease_if_needed(ctx)
                 title = track_meta.title if track_meta is not None else ''
-                naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
-                item_kind = queue_kinds[pos - 1]
-                item_playlist = item_kind == 'playlist'
-                if item_playlist and name_template is None:
-                    item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
-                else:
-                    item_template = effective_template
-                with names_lock:
-                    target = _unique_batch_target(
-                        queue_dirs[pos - 1], naming_track, item_template, used_names,
-                        playlist_index=queue_playlist_indices[pos - 1] if item_playlist else None,
-                        playlist_name=(queue_playlists[pos - 1] or None) if item_playlist else None,
-                    )
+                item_playlist = queue_kinds[pos - 1] == 'playlist'
+                target = targets[pos - 1]
                 _log.info(
                     'track {}/{}: id={}{} -> {}',
                     pos,
@@ -3122,22 +3172,10 @@ class Runtime:
                         'error': str(exc),
                     }
 
-            names_lock = threading.Lock()
-            items = list(enumerate(queue, 1))
-            workers = 1 if lease else max(1, int(song_concurrency))
-            if workers <= 1 or len(items) <= 1:
-                for pos, item in items:
-                    state, payload = _run_queue_item(pos, *item)
-                    (succeeded if state == 'ok' else failed).append(payload)
-            else:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='hiro-song') as pool:
-                    pending = [pool.submit(_run_queue_item, pos, *item) for pos, item in items]
-                    for future in pending:
-                        state, payload = future.result()
-                        (succeeded if state == 'ok' else failed).append(payload)
-            succeeded.sort(key=lambda entry: entry.get('index', 0))
-            failed.sort(key=lambda entry: entry.get('index', 0))
+            for state, payload in _run_song_jobs(
+                queue, _run_queue_item, song_concurrency=song_concurrency, lease=lease,
+            ):
+                (succeeded if state == 'ok' else failed).append(payload)
         finally:
             lease_summary = self._stop_lease(ctx)
 
@@ -3255,6 +3293,7 @@ class Runtime:
             'succeeded': succeeded,
             'failed': failed,
             'concurrency': concurrency,
+            'song_concurrency': 1 if lease else song_concurrency,
             'relogged_in': bool(ctx.get('relogged_in', False)),
             'precheck': ctx.get('precheck'),
             'lease': lease_summary,
@@ -3263,6 +3302,39 @@ class Runtime:
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
         }
+
+
+def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool):
+    """Yield results in input order. Lease renewals must stay serial."""
+    if lease or song_concurrency == 1 or len(items) <= 1:
+        for pos, item in enumerate(items, 1):
+            yield run_item(pos, *item)
+        return
+
+    from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+    # Only submit work for free slots. On Ctrl+C the remaining items have
+    # never entered the executor, so shutdown only waits for active tracks.
+    jobs = iter(enumerate(items, 1))
+    results: list[Any] = [None] * len(items)
+    pending: dict[Future, int] = {}
+    pool = ThreadPoolExecutor(max_workers=song_concurrency, thread_name_prefix='hiro-song')
+    try:
+        while True:
+            while len(pending) < song_concurrency:
+                job = next(jobs, None)
+                if job is None:
+                    break
+                pos, item = job
+                pending[pool.submit(run_item, pos, *item)] = pos
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future) - 1] = future.result()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    yield from results
 
 
 def _is_collection_link(link: StoreLink) -> bool:
@@ -3459,11 +3531,21 @@ def _write_cover_sidecar(
         return None
     sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
     try:
-        with sidecar.open('wb' if overwrite else 'xb') as handle:
-            handle.write(data)
-            handle.flush()
-            if bool(ctx.get('fsync', True)):
-                os.fsync(handle.fileno())
+        # Exclusive creation protects existing files even across processes.
+        # Only explicit replacement needs to honor the input order.
+        with _run_lock(ctx, 'cover_write_lock') if overwrite else nullcontext():
+            if overwrite:
+                position = ctx.get('cover_positions', {}).get(path, 0)
+                written = ctx.setdefault('written_cover_positions', {})
+                if written.get(sidecar, -1) > position:
+                    return None
+            with sidecar.open('wb' if overwrite else 'xb') as handle:
+                handle.write(data)
+                handle.flush()
+                if bool(ctx.get('fsync', True)):
+                    os.fsync(handle.fileno())
+            if overwrite:
+                written[sidecar] = position
     except FileExistsError:
         _log.info('cover sidecar exists; keeping existing file ({})', sidecar)
         return None
@@ -3674,11 +3756,15 @@ def _unique_batch_target(
     key = f'{dir_key}\x00{name.lower()}'
     if key in used_names:
         stem, dot, ext = name.rpartition('.')
-        if dot:
-            name = f'{stem} ({track.adam_id}).{ext}'
-        else:
-            name = f'{name} ({track.adam_id})'
+        base, suffix = (stem, f'.{ext}') if dot else (name, '')
+        name = f'{base} ({track.adam_id}){suffix}'
         key = f'{dir_key}\x00{name.lower()}'
+        # A playlist can include the very same song more than twice.
+        repeat = 2
+        while key in used_names:
+            name = f'{base} ({track.adam_id}-{repeat}){suffix}'
+            key = f'{dir_key}\x00{name.lower()}'
+            repeat += 1
     used_names.add(key)
     return out_dir / name
 

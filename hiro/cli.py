@@ -1062,8 +1062,15 @@ def _run(args) -> int:
         kwargs['artwork_size'] = args.artwork_size
     if getattr(args, 'artwork_format', None) and args.artwork_format != DEFAULT_ARTWORK_FORMAT:
         kwargs['artwork_format'] = args.artwork_format
-    if getattr(args, 'song_concurrency', None) is not None and args.song_concurrency != 4:
-        kwargs['song_concurrency'] = args.song_concurrency
+    song_concurrency = getattr(args, 'song_concurrency', None)
+    if song_concurrency is not None and song_concurrency != 4:
+        try:
+            kwargs['song_concurrency'] = validate_concurrency(song_concurrency)
+        except ConfigError as exc:
+            raise ConfigError(
+                f'--song-concurrency must be between {MIN_CONCURRENCY} and {MAX_CONCURRENCY}',
+                song_concurrency=song_concurrency,
+            ) from exc
     if not getattr(args, 'fsync', True):
         kwargs['fsync'] = False
     if getattr(args, 'no_faststart', False):
@@ -1496,7 +1503,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.set_defaults(resume=True)
     run.add_argument("--no-fsync", dest="fsync", action="store_false", help="Skip fsync of finished files and sidecars (default: fsync on).")
     run.set_defaults(fsync=True)
-    run.add_argument("--song-concurrency", type=int, default=4, help="Concurrent song downloads inside a batch (1-8, default: 4; 1 = serial).")
+    run.add_argument("--song-concurrency", type=int, default=4, help="Concurrent tracks in a collection or batch (1-8, default: 4; 1 or --lease = serial).")
     inspect_group = run.add_mutually_exclusive_group()
     inspect_group.add_argument(
         "--dry-run",
