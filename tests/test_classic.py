@@ -98,27 +98,9 @@ def _invert_mat8(cols: list[int] | tuple[int, ...]) -> list[int]:
 class ClassicSinf2AndAlgebraTests(unittest.TestCase):
     def test_classic_vm_bundle_available_and_loadable(self) -> None:
         self.assertTrue(classic.is_classic_vm_available())
-        bundle = classic._load_bundle()
-        for removed in (
-            "r54_vm_insns.bin",
-            "r54_vm_vreginit.bin",
-            "r54_vm_ro_14a630.bin",
-            "r54_vm_ro_277890.bin",
-            "r6_text_vm_vreginit.bin",
-            "r6_text_vm_ro_10bca0.bin",
-            "r6_text_vm_ro_148680.bin",
-            "r6_text_vm_ro_267f80.bin",
-            "r6_vm3_gen.py",
-        ):
-            self.assertNotIn(removed, bundle)
-        for name in (
-            "r2_audio_vm_vreginit.bin",
-            "r5_dataimg.bin",
-            "r5_dataimg.json",
-            "r2_vm_gen.py",
-        ):
-            self.assertIn(name, bundle)
-            self.assertGreater(len(bundle[name]), 0)
+        self.assertFalse((Path(classic.__file__).resolve().parent / "data" / "classic_vm.xz").exists())
+        for removed in ("_load_bundle", "_get_audio_runtime", "_FastAudioVM"):
+            self.assertFalse(hasattr(classic, removed))
 
     def test_iv_from_sinf2_uses_last_marker_and_rejects_invalid(self) -> None:
         first_iv = bytes(range(16))

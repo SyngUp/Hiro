@@ -1,17 +1,12 @@
-"""Classic sinf2 bytecode VM key derivation, asset selection, and chunk verification."""
+"""Pure-Python Classic sinf2 key derivation, asset selection, and chunk verification."""
 from __future__ import annotations
 
-import array
 import base64
 from dataclasses import dataclass
 import hashlib
-import json
-import lzma
 from pathlib import Path
 import struct
-import sys
-import types
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .errors import MediaError, PlaylistError
 from .log import get_logger
@@ -92,8 +87,6 @@ _TT_TO_TRACK: dict[int, str] = {
 }
 
 _MASK32 = 0xFFFFFFFF
-_MASK64 = (1 << 64) - 1
-_K_ENC = 0x5C44C60D
 
 # Shared static 384-byte seed buffer consumed by both video and audio Classic VMs.
 _D80_CONST = bytes.fromhex(
@@ -164,38 +157,6 @@ _TEXT_M_INV: dict[int, tuple[int, ...]] = {
     0:  (0x3F, 0x1B, 0x83, 0x55, 0x6B, 0x26, 0xDA, 0x87),
 }
 
-# Audio VM address-space constants.
-_AUD_VA = 0x40200000
-_AUD_RBP = 0x30100000
-_AUD_SLOT_BASE = 0x40808000
-_AUD_HEAP_BASE = 0x42000000
-_AUD_SLOT_NAMES = (
-    "198", "548", "d80", "50", "d50", "dc8", "d18", "e10", "d88", "e38",
-    "e88", "ea8", "e40", "da8", "e08", "dd0", "e60", "d48", "d20", "d30",
-    "db8", "e00", "d68", "de0", "e18", "eb0", "e98", "e20", "dd8", "d40",
-    "d70", "e30", "e90", "e78", "d90", "df8", "d08", "e28", "da0", "dc0",
-)
-_AUD_SLOTS = {name: 0x40800000 + 0x8000 * (idx + 1) for idx, name in enumerate(_AUD_SLOT_NAMES)}
-_AUD_REGS = (
-    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
-    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
-)
-
-_IS_LE = sys.byteorder == "little"
-_STRUCT_I = struct.Struct("<I")
-_STRUCT_H = struct.Struct("<H")
-_STRUCT_Q = struct.Struct("<Q")
-
-_BUNDLE_CACHE: dict[str, bytes] | None = None
-_AUDIO_VREG_CACHE: tuple[int, ...] | None = None
-_AUDIO_SEGS_CACHE: tuple[tuple[int, int, bytes], ...] | None = None
-_AUDIO_BLOCKS_CACHE: dict[int, Any] | None = None
-_AUDIO_RUN_VM_CACHE: Callable[..., tuple[int, int]] | None = None
-_RO_TUP_CACHE: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
-_RO_VIEW_CACHE: dict[tuple[int, int], tuple[tuple[int, ...], tuple[int, ...], int]] = {}
-_RO_ENTRIES_CACHE: dict[tuple[tuple[int, int], ...], tuple[tuple[int, int, bytes, array.array[int] | None], ...]] = {}
-
-
 @dataclass(frozen=True)
 class TrackKeyMaterial:
     """Derived AES-128 key and IV for a single Classic media track."""
@@ -241,67 +202,9 @@ class ClassicAsset:
         return ext == "m4v" or "video" in kind or flavor in _VIDEO_FLAVOR_META
 
 
-def _default_bundle_path() -> Path:
-    return Path(__file__).resolve().parent / "data" / "classic_vm.xz"
-
-
 def is_classic_vm_available() -> bool:
-    """Return True when the Classic sinf2 VM static data bundle is available."""
-    return _default_bundle_path().is_file()
-
-
-def _load_bundle() -> dict[str, bytes]:
-    global _BUNDLE_CACHE
-    if _BUNDLE_CACHE is not None:
-        return _BUNDLE_CACHE
-    bundle_path = _default_bundle_path()
-    if not bundle_path.is_file():
-        raise MediaError(
-            "Classic VM static data bundle not found",
-            path=str(bundle_path),
-        )
-    raw = lzma.decompress(bundle_path.read_bytes())
-    if not raw.startswith(CLASSIC_BUNDLE_MAGIC) or len(raw) < 12:
-        raise MediaError("corrupt Classic VM static data bundle header")
-    count = struct.unpack_from(">I", raw, 8)[0]
-    pos = 12
-    entries: dict[str, bytes] = {}
-    for _ in range(count):
-        if pos + 6 > len(raw):
-            raise MediaError("truncated Classic VM static data bundle")
-        name_len, data_len = struct.unpack_from(">HI", raw, pos)
-        pos += 6
-        name = raw[pos : pos + name_len].decode("utf-8")
-        pos += name_len
-        data = raw[pos : pos + data_len]
-        if len(data) != data_len:
-            raise MediaError("truncated Classic VM static blob", name=name)
-        pos += data_len
-        entries[name] = data
-    _BUNDLE_CACHE = entries
-    return entries
-
-
-def _get_audio_runtime() -> tuple[tuple[int, ...], tuple[tuple[int, int, bytes], ...], dict[int, Any], Callable[..., tuple[int, int]] | None]:
-    global _AUDIO_VREG_CACHE, _AUDIO_SEGS_CACHE, _AUDIO_BLOCKS_CACHE, _AUDIO_RUN_VM_CACHE
-    bundle = _load_bundle()
-    if _AUDIO_VREG_CACHE is None:
-        raw_vreg = bundle["r2_audio_vm_vreginit.bin"]
-        _AUDIO_VREG_CACHE = struct.unpack("<4706I", raw_vreg) + (0,) * (0x1262 - 4706)
-    if _AUDIO_SEGS_CACHE is None:
-        raw_img = bundle["r5_dataimg.bin"]
-        meta = json.loads(bundle["r5_dataimg.json"].decode("utf-8"))
-        _AUDIO_SEGS_CACHE = tuple(
-            (int(base), int(base) + int(length), raw_img[int(off) : int(off) + int(length)])
-            for base, length, off in meta["segments"]
-        )
-    if _AUDIO_BLOCKS_CACHE is None:
-        src = bundle["r2_vm_gen.py"].decode("utf-8")
-        mod = types.ModuleType("hiro._classic_audio_blocks")
-        exec(compile(src, "<hiro.classic_audio_blocks>", "exec"), mod.__dict__)
-        _AUDIO_BLOCKS_CACHE = mod.BLOCKS
-        _AUDIO_RUN_VM_CACHE = getattr(mod, "run_vm", None)
-    return _AUDIO_VREG_CACHE, _AUDIO_SEGS_CACHE, _AUDIO_BLOCKS_CACHE, _AUDIO_RUN_VM_CACHE
+    """Return True when Classic sinf2 key derivation is available."""
+    return True
 
 
 # ---- AES-128 algebraic key-schedule helpers ----
@@ -887,245 +790,7 @@ def derive_video_key_iv(sinf2_bytes: bytes) -> tuple[bytes, bytes, int]:
     return key, iv, steps
 
 
-# ---- Audio/Subtitle VM (O(1) memory emulator + generated block table -> RK88 -> K0) ----
-def _seg_tuples(seg: bytes) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    key = id(seg)
-    cached = _RO_TUP_CACHE.get(key)
-    if cached is not None:
-        return cached
-    n = len(seg) >> 2
-    u32 = struct.unpack(f"<{n}I", seg[: n * 4])
-    i32 = struct.unpack(f"<{n}i", seg[: n * 4])
-    res = (u32, i32)
-    _RO_TUP_CACHE[key] = res
-    return res
-
-
-def _build_ro_entries(
-    img_segs: tuple[tuple[int, int, bytes], ...],
-) -> tuple[tuple[int, int, bytes, array.array[int] | None], ...]:
-    key = tuple((b, id(seg)) for b, _e, seg in img_segs)
-    cached = _RO_ENTRIES_CACHE.get(key)
-    if cached is not None:
-        return cached
-    entries: list[tuple[int, int, bytes, array.array[int] | None]] = []
-    for b, e, seg in img_segs:
-        u32: array.array[int] | None = None
-        if (len(seg) & 3) == 0:
-            u32 = array.array("I")
-            u32.frombytes(seg)
-            if not _IS_LE:
-                u32.byteswap()
-        entries.append((b, e, seg, u32))
-
-    def _prio(item: tuple[int, int, bytes, array.array[int] | None]) -> tuple[int, int]:
-        b, _e, seg, _u = item
-        if b == 0xC0000:
-            return (0, -len(seg))
-        if b == 0x0:
-            return (1, -len(seg))
-        return (2, -len(seg))
-
-    entries.sort(key=_prio)
-    res = tuple(entries)
-    _RO_ENTRIES_CACHE[key] = res
-    return res
-
-
-class _FastAudioVM:
-    """Lightweight x86-64 state container optimized for Classic audio (VM #2) and text (VM #3) cores."""
-
-    def __init__(
-        self,
-        vreg_init: tuple[int, ...],
-        img_segs: tuple[tuple[int, int, bytes], ...],
-        *,
-        globals_init: Mapping[int, int] | None = None,
-    ) -> None:
-        self.regs: dict[str, int] = {name: 0 for name in _AUD_REGS}
-        self.vreg: list[int] = list(vreg_init)
-        self.vend: int = _AUD_VA + len(self.vreg) * 4
-        self.slot_arr: list[bytearray] = [bytearray(0x8000) for _ in _AUD_SLOT_NAMES]
-        self.slots: dict[str, bytearray] = {name: self.slot_arr[i] for i, name in enumerate(_AUD_SLOT_NAMES)}
-        self.frame: dict[int, int] = {}
-        self.heap: list[tuple[int, int, bytearray]] = []
-        self.heap_ptr: int = _AUD_HEAP_BASE
-        self.rk: dict[int, int] = {}
-        self.zero: bytearray = bytearray(0x20000)
-        self.globals: dict[int, int] = (
-            dict(globals_init)
-            if globals_init is not None
-            else {
-                0x7110A8: 0x924170E1,
-                0x711068: 0x50000000,
-                0x711A90: 0,
-                0x711A98: 0x50000000 ^ 0x706EF8FBC44DB258,
-            }
-        )
-        self.cmp: tuple[int, int] = (0, 0)
-        self.cf: int = 0
-        self._img_segs = img_segs
-        entries = _build_ro_entries(img_segs)
-        gkeys = self.globals.keys()
-        fast: list[tuple[int, int, bytes, array.array[int] | None]] = []
-        slow: list[tuple[int, int, bytes, array.array[int] | None]] = []
-        for item in entries:
-            b, e, _seg, _u = item
-            if any(b <= g < e for g in gkeys):
-                slow.append(item)
-            else:
-                fast.append(item)
-        self._ro_fast = tuple(fast)
-        self._ro_slow = tuple(slow)
-        self._ro_hi: int = max((e for _b, e, _s, _u in fast), default=0)
-
-    def ro_view(self, base: int) -> tuple[tuple[int, ...], tuple[int, ...], int] | None:
-        for b, e, seg, _u in self._ro_fast:
-            if b <= base < e and ((base - b) & 3) == 0:
-                key = (id(seg), base - b)
-                cached = _RO_VIEW_CACHE.get(key)
-                if cached is not None:
-                    return cached
-                u32, i32 = _seg_tuples(seg)
-                w = (base - b) >> 2
-                vu = u32 if w == 0 else u32[w:]
-                vi = i32 if w == 0 else i32[w:]
-                res = (vu, vi, len(vu))
-                _RO_VIEW_CACHE[key] = res
-                return res
-        return None
-
-    def alloc(self, n: int) -> int:
-        size = (int(n) + 15) & ~15
-        if size <= 0:
-            size = 16
-        base = self.heap_ptr
-        self.heap.append((base, base + size, bytearray(size)))
-        self.heap_ptr += max(size, 0x10000)
-        return base
-
-    def rdmem(self, addr: int, size: int) -> int:
-        if addr < self._ro_hi:
-            for b, e, seg, u32 in self._ro_fast:
-                if b <= addr < e:
-                    off = addr - b
-                    if size == 4 and not (off & 3) and u32 is not None:
-                        return u32[off >> 2]
-                    if size == 1:
-                        return seg[off]
-                    if off + size <= len(seg):
-                        if size == 4:
-                            return int(_STRUCT_I.unpack_from(seg, off)[0])
-                        if size == 8:
-                            return int(_STRUCT_Q.unpack_from(seg, off)[0])
-                        if size == 2:
-                            return int(_STRUCT_H.unpack_from(seg, off)[0])
-                    return int.from_bytes(seg[off : off + size].ljust(size, b"\x00"), "little")
-        if _AUD_VA <= addr < self.vend:
-            off = addr - _AUD_VA
-            idx = off >> 2
-            if size == 4 and (off & 3) == 0:
-                return self.vreg[idx]
-            return (self.vreg[idx] >> ((off & 3) << 3)) & ((1 << (size << 3)) - 1)
-        if 0x300FE000 <= addr < _AUD_RBP:
-            return self.frame.get(_AUD_RBP - addr, 0) & ((1 << (size << 3)) - 1)
-        if addr in self.globals:
-            return self.globals[addr] & ((1 << (size << 3)) - 1)
-        if _AUD_SLOT_BASE <= addr < 0x40948000:
-            rel = addr - _AUD_SLOT_BASE
-            buf = self.slot_arr[rel >> 15]
-            off = rel & 0x7FFF
-            if size == 4:
-                return int(_STRUCT_I.unpack_from(buf, off)[0])
-            if size == 1:
-                return buf[off]
-            if size == 8:
-                return int(_STRUCT_Q.unpack_from(buf, off)[0])
-            return int(_STRUCT_H.unpack_from(buf, off)[0])
-        if addr >= _AUD_HEAP_BASE:
-            if 0x50000000 <= addr < 0x50020000:
-                off = addr - 0x50000000
-                if size == 4:
-                    return int(_STRUCT_I.unpack_from(self.zero, off)[0])
-                return int.from_bytes(self.zero[off : off + size], "little")
-            for hb, he, blk in self.heap:
-                if hb <= addr < he:
-                    off = addr - hb
-                    if off + size <= len(blk):
-                        if size == 4:
-                            return int(_STRUCT_I.unpack_from(blk, off)[0])
-                        if size == 1:
-                            return blk[off]
-                        if size == 8:
-                            return int(_STRUCT_Q.unpack_from(blk, off)[0])
-                        return int(_STRUCT_H.unpack_from(blk, off)[0])
-                    return int.from_bytes(blk[off : off + size].ljust(size, b"\x00"), "little")
-            return 0
-        for b, e, seg, u32 in self._ro_slow:
-            if b <= addr < e:
-                off = addr - b
-                if size == 4 and not (off & 3) and u32 is not None:
-                    return u32[off >> 2]
-                if off + size <= len(seg):
-                    if size == 4:
-                        return int(_STRUCT_I.unpack_from(seg, off)[0])
-                    if size == 1:
-                        return seg[off]
-                    if size == 8:
-                        return int(_STRUCT_Q.unpack_from(seg, off)[0])
-                    return int(_STRUCT_H.unpack_from(seg, off)[0])
-                return int.from_bytes(seg[off : off + size].ljust(size, b"\x00"), "little")
-        return 0
-
-    def wrmem(self, addr: int, size: int, val: int) -> None:
-        if _AUD_VA <= addr < self.vend:
-            off = addr - _AUD_VA
-            idx = off >> 2
-            if size == 4 and (off & 3) == 0:
-                self.vreg[idx] = val & _MASK32
-                return
-            sh = (off & 3) << 3
-            mask = ((1 << (size << 3)) - 1) << sh
-            self.vreg[idx] = (self.vreg[idx] & ~mask) | ((val << sh) & mask)
-            return
-        if _AUD_SLOT_BASE <= addr < 0x40948000:
-            rel = addr - _AUD_SLOT_BASE
-            buf = self.slot_arr[rel >> 15]
-            off = rel & 0x7FFF
-            if size == 4:
-                _STRUCT_I.pack_into(buf, off, val & _MASK32)
-            elif size == 1:
-                buf[off] = val & 0xFF
-            elif size == 8:
-                _STRUCT_Q.pack_into(buf, off, val & _MASK64)
-            else:
-                _STRUCT_H.pack_into(buf, off, val & 0xFFFF)
-            return
-        if 0x300FE000 <= addr < _AUD_RBP:
-            self.frame[_AUD_RBP - addr] = val & ((1 << (size << 3)) - 1)
-            return
-        if addr >= _AUD_HEAP_BASE:
-            if 0x50000000 <= addr < 0x50020000:
-                off = addr - 0x50000000
-                self.zero[off : off + size] = (val & ((1 << (size << 3)) - 1)).to_bytes(size, "little")
-                return
-            for hb, he, blk in self.heap:
-                if hb <= addr < he:
-                    off = addr - hb
-                    if size == 4:
-                        _STRUCT_I.pack_into(blk, off, val & _MASK32)
-                    elif size == 1:
-                        blk[off] = val & 0xFF
-                    elif size == 8:
-                        _STRUCT_Q.pack_into(blk, off, val & _MASK64)
-                    else:
-                        _STRUCT_H.pack_into(blk, off, val & 0xFFFF)
-                    return
-            return
-        if addr in self.globals:
-            self.globals[addr] = val & ((1 << (size << 3)) - 1)
-
-
+# ---- Audio/Subtitle RK88 algebraic decoder (RK88 -> K0) ----
 def _find_rk88_pairs(groups: list[list[int]]) -> list[tuple[int, int, int]]:
     # Fast greedy pass first; fall back to exact perfect-matching search if a triple collision occurs.
     compat: list[list[tuple[int, int]]] = [[] for _ in range(22)]
