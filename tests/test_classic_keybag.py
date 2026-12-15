@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -207,6 +208,28 @@ class ClassicKeybagIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(doc2)
             self.assertEqual(len(packet2), 708)
             self.assertEqual(packet2, captured["packet"])
+
+    def test_runtime_reads_account_material_from_store_state_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            store = Path(tmp) / "store"
+            state.mkdir()
+            store.mkdir()
+            mid = bytes(range(60))
+            from tests.helpers import make_device_state_doc, make_sids_blob
+            (store / "device.json").write_text(
+                json.dumps(make_device_state_doc(mid)), encoding="utf-8"
+            )
+            (store / "IC-Info.sids").write_bytes(make_sids_blob(b"store-sids"))
+            rt = Runtime.create(
+                state, http=object(), clock=lambda: 1_700_000_000.0,
+                store_state=store,
+            )
+            self.assertTrue(rt.classic_seed_ctx.has_account_material)
+            self.assertEqual(
+                rt.classic_seed_ctx.account_material[0],
+                make_sids_blob(b"store-sids"),
+            )
 
     def test_runtime_binds_subkeybag_fields_from_bootstrap_dispatch(self) -> None:
         profile = _profile()

@@ -77,12 +77,12 @@ def _get_image(kind: str) -> tuple[object, dict]:
 
 
 def parse_sbsync_tlvs(sbsync_plain: bytes) -> list[bytes]:
-    """Parse a 592/672-byte sbsync plaintext into its TLV value list."""
+    """Parse a 16-byte-aligned sbsync plaintext into its TLV value list."""
     if not isinstance(sbsync_plain, (bytes, bytearray, memoryview)):
         raise TypeError("sbsync_plain must be bytes-like")
     pt = bytes(sbsync_plain)
-    if len(pt) not in (592, 672):
-        raise ValueError("expected 592/672-byte sbsync plaintext")
+    if len(pt) < 16 or len(pt) % 16:
+        raise ValueError("expected 16-byte-aligned sbsync plaintext")
     out: list[bytes] = []
     off = 0
     while off < len(pt):
@@ -98,22 +98,43 @@ def parse_sbsync_tlvs(sbsync_plain: bytes) -> list[bytes]:
     return out
 
 
+_P0_RAW = _E(
+    _PRE_PLAIN0
+    + bytes(
+        a ^ b
+        for a, b in zip(
+            _MASK32,
+            bytes.fromhex("63113818040430305c74") + bytes(22),
+        )
+    )
+    + _S_TAIL
+)
+_K26 = bytes.fromhex(
+    "ecec4848a4a49090ecec4848a4a49090ecec4848a4a45050acac"
+)
+
+
 def traw_from_sbsync(sbsync_plain: bytes, mid18: bytes) -> bytes:
-    """Build the 256-byte Traw table from sbsync plaintext and machine id18."""
+    """Build the 256-byte Traw table exactly as libCoreFP does.
+
+    Native order: decode-domain XOR mid18[0:18], raw-byte addition of the
+    K26 delta over bytes 0..25, then decode-domain XOR tlv8[0:48]; bytes
+    48..255 stay at the static libCoreFP table values.
+    """
     if len(mid18) != 18:
         raise ValueError("mid18 must be 18 bytes")
     tlvs = parse_sbsync_tlvs(sbsync_plain)
     tlv8 = tlvs[8]
     if len(tlv8) < 48:
         raise ValueError("sbsync TLV#8 too short")
-    tp = bytearray(256)
-    tp[48:256] = _S_TAIL
-    tp[:16] = bytes(
-        a ^ b ^ c ^ d
-        for a, b, c, d in zip(_PRE_PLAIN0, mid18[:16], _CONST16, tlv8[:16])
-    )
-    tp[16:48] = bytes(a ^ b for a, b in zip(tlv8[16:48], _MASK32))
-    return _E(bytes(tp))
+    table = bytearray(_P0_RAW)
+    for i in range(18):
+        table[i] = _E(bytes([_D(table[i : i + 1])[0] ^ mid18[i]]))[0]
+    for i in range(26):
+        table[i] = (table[i] + _K26[i]) & 0xFF
+    for i in range(48):
+        table[i] = _E(bytes([_D(table[i : i + 1])[0] ^ tlv8[i]]))[0]
+    return bytes(table)
 
 
 def x16_from_traw(traw: bytes) -> bytes:
@@ -270,14 +291,8 @@ def decrypt_subkeybag(
         raise ValueError("invalid subKeyBag framing")
     traw = traw_from_sbsync(sbsync_plain, mid18)
     xraw = x16_from_traw(traw)
-    tlv8 = parse_sbsync_tlvs(sbsync_plain)[8]
-    s_plain = bytes(
-        [
-            *_D(xraw),
-            *bytes(a ^ b for a, b in zip(tlv8[16:48], _MASK32)),
-            *_S_TAIL[:207],
-        ]
-    )
+    t_plain = _D(traw)
+    s_plain = bytes([*_D(xraw), *t_plain[16:255]])
     digest = _hashlib.md5(_struct.pack(">Q", dsid) + s_plain).digest()
     inr = bytes(a ^ b for a, b in zip(digest, _INR_MASK))
     key_y = run439(inr)

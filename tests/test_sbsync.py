@@ -409,7 +409,7 @@ class SubplaybackProductizeTests(unittest.TestCase):
             self.assertEqual(len(dispatch_bodies), 1)
             self.assertEqual(dispatch_bodies[0]['guid'], full_guid)
             self.assertNotIn('kbsync', dispatch_bodies[0])
-            self.assertEqual(len(base64.b64decode(dispatch_bodies[0]['sbsync'])), 628)
+            self.assertEqual(len(base64.b64decode(dispatch_bodies[0]['sbsync'])), 708)
 
 
 if __name__ == '__main__':

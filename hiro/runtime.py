@@ -373,9 +373,22 @@ class Runtime:
 
         # Build an instance-scoped Classic seed context without mutating global
         # state so multiple Runtime instances remain isolated under concurrency.
+        material_dirs: list[Path] = []
+        if store_path is not None:
+            material_dirs.append(store_path)
+        if path not in material_dirs:
+            material_dirs.append(path)
+
+        def _first_file(name: str) -> Path | None:
+            for directory in material_dirs:
+                candidate = directory / name
+                if candidate.is_file():
+                    return candidate
+            return None
+
         fallback_seed: bytes | None = None
-        seed_path = path / 'media_d80.bin'
-        if seed_path.is_file():
+        seed_path = _first_file('media_d80.bin')
+        if seed_path is not None:
             try:
                 fallback_seed = classic.read_media_d80_file(seed_path)
             except (OSError, ValueError) as exc:
@@ -386,9 +399,11 @@ class Runtime:
             except (OSError, ValueError) as exc:
                 _log.warning('classic: ignoring invalid HIRO_MEDIA_D80 env override: {}', exc)
         account_material: tuple[bytes, str, bytes] | None = None
-        sids_path = path / 'IC-Info.sids'
-        device_path = path / 'device.json'
-        if sids_path.is_file() and device_path.is_file():
+        for material_dir in material_dirs:
+            sids_path = material_dir / 'IC-Info.sids'
+            device_path = material_dir / 'device.json'
+            if not (sids_path.is_file() and device_path.is_file()):
+                continue
             try:
                 profile = load_profile(device_path)
                 account_material = classic_seed.validate_account_material(
@@ -396,6 +411,7 @@ class Runtime:
                 )
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 _log.warning('classic: ignoring account seed inputs: {}', exc)
+            break
         classic_seed_ctx = classic_seed.ClassicSeedContext(
             account_material=account_material,
             fallback_seed=fallback_seed,
@@ -1715,10 +1731,12 @@ class Runtime:
                     and not seed_ctx.has_account_material
                     and seed_ctx.fallback_seed is None
                 )
+                is_music_video = link.kind in ('music-video', 'music-videos')
+                bootstrap_keybag = need_subkeybag and is_music_video
                 try:
                     doc, sbsync_packet = self._call_dispatch(
                         client, session, store_profile, adam_id,
-                        bootstrap=need_subkeybag,
+                        bootstrap=bootstrap_keybag,
                     )
                     if not amd_retried and is_amd_clock_retryable(doc):
                         amd_retried = True
@@ -1729,7 +1747,7 @@ class Runtime:
                         )
                         doc, sbsync_packet = self._call_dispatch(
                             client, session, store_profile, adam_id,
-                            bootstrap=need_subkeybag,
+                            bootstrap=bootstrap_keybag,
                         )
                 except (PlaylistError, FpsError) as exc:
                     failure_info = classify_session_failure(error=exc)
@@ -1739,7 +1757,7 @@ class Runtime:
                     raise
                 hls_url = dispatch_hls_playlist_url(doc)
                 classic_assets = dispatch_classic_assets(doc)
-                if classic_assets and (link.kind in ('music-video', 'music-videos') or not hls_url):
+                if classic_assets and (is_music_video or not hls_url):
                     if need_subkeybag:
                         self._bind_classic_subkeybag(
                             doc, sbsync_packet, session=session,
