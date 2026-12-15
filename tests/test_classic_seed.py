@@ -251,6 +251,130 @@ class AccountMaterialTests(unittest.TestCase):
             with self.assertRaises(MediaError):
                 classic._resolve_media_seed(sinf2, seed_context=classic_seed.ClassicSeedContext())
 
+    def test_runtime_instances_keep_independent_account_state(self) -> None:
+        from hiro.runtime import Runtime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mid_a = bytes(range(60))
+            mid_b = bytes((255 - i) for i in range(60))
+            sids_a = make_sids_blob(b"account-a")
+            sids_b = make_sids_blob(b"account-b")
+            seed_a = b"\x33" * 384
+            seed_b = b"\x44" * 384
+            state_a = _write_state(
+                Path(tmp) / "a", sids=sids_a,
+                device=make_device_state_doc(mid_a, android_id="aaaaaaaaaaaaaaaa"),
+                seed=seed_a,
+            )
+            state_b = _write_state(
+                Path(tmp) / "b", sids=sids_b,
+                device=make_device_state_doc(mid_b, android_id="bbbbbbbbbbbbbbbb"),
+                seed=seed_b,
+            )
+            state_c = Path(tmp) / "c"
+            state_c.mkdir()
+
+            rt_a = Runtime.create(state_a, clock=lambda: 1_700_000_000.0)
+            ctx_a = rt_a.classic_seed_ctx
+            self.assertTrue(ctx_a.has_account_material)
+            self.assertEqual(ctx_a.account_material, (sids_a, "aaaaaaaaaaaaaaaa", mid_a))
+            self.assertEqual(ctx_a.fallback_seed, seed_a)
+            self.assertFalse(classic_seed.account_material_bound())
+            self.assertIsNone(classic.media_d80())
+
+            rt_b = Runtime.create(state_b, clock=lambda: 1_700_000_000.0)
+            rt_c = Runtime.create(state_c, clock=lambda: 1_700_000_000.0)
+            ctx_b = rt_b.classic_seed_ctx
+            ctx_c = rt_c.classic_seed_ctx
+            self.assertEqual(ctx_b.account_material, (sids_b, "bbbbbbbbbbbbbbbb", mid_b))
+            self.assertEqual(ctx_b.fallback_seed, seed_b)
+            self.assertFalse(ctx_c.has_account_material)
+            self.assertIsNone(ctx_c.fallback_seed)
+            # Earlier instances remain intact after B and C are created (A -> B -> A).
+            self.assertEqual(ctx_a.account_material, (sids_a, "aaaaaaaaaaaaaaaa", mid_a))
+            self.assertEqual(ctx_a.fallback_seed, seed_a)
+            sinf2 = _sinf2_with_metadata(_KEY_ID, _UID_VIDEO)
+            with mock.patch.object(
+                classic_seed, "derive_seed_for_sinf2",
+                side_effect=lambda _sids, aid, _mid, _sinf2: aid.encode()[-1:] * 384,
+            ) as derive:
+                self.assertEqual(ctx_a.resolve_seed(sinf2), b"a" * 384)
+                self.assertEqual(ctx_b.resolve_seed(sinf2), b"b" * 384)
+                self.assertIsNone(ctx_c.resolve_seed(sinf2))
+                self.assertEqual(derive.call_count, 2)
+
+    def test_runtime_ignores_corrupt_account_inputs(self) -> None:
+        from hiro.runtime import Runtime
+
+        mid = bytes(range(60))
+        cases = (
+            (b"x", "{}"),
+            (b"x", json.dumps(make_device_state_doc(mid))),
+            (make_sids_blob(), "{not json"),
+            (make_sids_blob(), json.dumps({"android_id": "0123456789abcdef"})),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (sids, device_text) in enumerate(cases):
+                with self.subTest(case=index):
+                    state = Path(tmp) / f"state-{index}"
+                    state.mkdir()
+                    (state / "IC-Info.sids").write_bytes(sids)
+                    (state / "device.json").write_text(device_text, encoding="utf-8")
+                    rt = Runtime.create(state, clock=lambda: 1_700_000_000.0)
+                    self.assertFalse(rt.classic_seed_ctx.has_account_material)
+                    self.assertIsNone(rt.classic_seed_ctx.fallback_seed)
+
+    def test_classic_sids_ir_is_lazy_loaded_and_cli_state_binds_sids(self) -> None:
+        from hiro import classic_sids, cli
+
+        saved_image = classic_sids._IMAGE
+        classic_sids._IMAGE = None
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                mid = bytes(range(60))
+                state = _write_state(
+                    Path(tmp) / "state",
+                    sids=make_sids_blob(b"cli-sids"),
+                    device=make_device_state_doc(mid),
+                )
+                sinf_file = Path(tmp) / "sub.der"
+                sinf_file.write_bytes(_make_pkcs7_sinf2(fourcc=b"c608", track_type=0x23))
+                captured: list[object] = []
+
+                def fake_derive(sinf2, track="audio", *, seed_context=None):
+                    captured.append(seed_context)
+                    return (b"K" * 16, b"I" * 16, 1)
+
+                with mock.patch.object(classic, "derive_track_key_iv", side_effect=fake_derive):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc = cli.main([
+                            "classic", "derive", "--sinf2", str(sinf_file),
+                            "--track", "subtitle", "--state", str(state),
+                        ])
+                self.assertEqual(rc, 0)
+                self.assertIsNone(classic_sids._IMAGE)
+                self.assertEqual(len(captured), 1)
+                ctx = captured[0]
+                self.assertIsInstance(ctx, classic_seed.ClassicSeedContext)
+                self.assertTrue(ctx.has_account_material)
+                self.assertEqual(ctx.account_material[1], "0123456789abcdef")
+                self.assertEqual(ctx.account_material[2], mid)
+                self.assertFalse(classic_seed.account_material_bound())
+
+                # Corrupt dynamic account inputs in --state must be a visible error, not ignored.
+                bad_state = Path(tmp) / "bad-state"
+                bad_state.mkdir()
+                (bad_state / "IC-Info.sids").write_bytes(b"x")
+                (bad_state / "device.json").write_text("{}", encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    bad_rc = cli.main([
+                        "classic", "derive", "--sinf2", str(sinf_file),
+                        "--track", "subtitle", "--state", str(bad_state),
+                    ])
+                self.assertNotEqual(bad_rc, 0)
+        finally:
+            classic_sids._IMAGE = saved_image
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

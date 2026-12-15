@@ -1647,9 +1647,22 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
 
     classic_cmd = sub.add_parser("classic", help="Offline Classic sinf2 key derivation and non-fragmented MP4/M4V/M4P decryption.")
     classic_sub = classic_cmd.add_subparsers(dest="classic_command", required=True)
+    classic_d80 = classic_sub.add_parser(
+        "media-d80",
+        help="Store or show the per-account 384-byte Classic media VM seed.",
+    )
+    classic_d80.add_argument("--state", default=str(DEFAULT_STATE),
+                             help="Account state directory (default: state).")
+    classic_d80.add_argument("--set", dest="set_path", default=None,
+                             help="384-byte seed file to install as <state>/media_d80.bin.")
+    classic_d80.add_argument("--show", action="store_true",
+                             help="Print the seed currently in effect (hex) and exit.")
+    classic_d80.set_defaults(func=_classic_media_d80)
     classic_derive = classic_sub.add_parser("derive", help="Derive AES-128 key and IV from a Classic sinf2 DER payload.")
     classic_derive.add_argument("--sinf2", required=True, help="Path to a Classic sinf2 DER file.")
     classic_derive.add_argument("--track", choices=("audio", "video", "subtitle"), default="audio", help="Track type (default: audio).")
+    classic_derive.add_argument("--state", default=None, help="Account state directory containing IC-Info.sids + device.json or media_d80.bin.")
+    classic_derive.add_argument("--d80", default=None, help="384-byte per-account media seed file.")
     classic_derive.set_defaults(func=_classic_derive)
     classic_decrypt = classic_sub.add_parser("decrypt", help="Decrypt a non-fragmented Classic MP4/M4V/M4P file offline.")
     classic_decrypt.add_argument("input", help="Encrypted Classic .m4p/.m4v/.mp4 input file.")
@@ -1664,7 +1677,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     classic_decrypt.add_argument("--video-iv", default=None, help="Video AES-128 IV hex.")
     classic_decrypt.add_argument("--subtitle-key", default=None, help="Subtitle AES-128 key hex.")
     classic_decrypt.add_argument("--subtitle-iv", default=None, help="Subtitle AES-128 IV hex.")
-    classic_decrypt.add_argument("--keep-boxes", action="store_true", help="Do not rewrite drms/drmi/sinf box types.")
+    classic_decrypt.add_argument("--state", default=None, help="Account state directory containing IC-Info.sids + device.json or media_d80.bin.")
+    classic_decrypt.add_argument("--d80", default=None, help="384-byte per-account media seed file.")
+    classic_decrypt.add_argument("--keep-boxes", action="store_true", help="Do not rewrite drms/drmi/p608/sinf box types.")
     classic_decrypt.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
     classic_decrypt.set_defaults(func=_classic_decrypt)
 
@@ -1722,13 +1737,166 @@ def _repair_alac(args) -> int:
     return 0
 
 
+def _classic_media_d80(args) -> int:
+    from . import classic, classic_seed
+    from .backends.port import load_profile
+
+    state_dir = Path(args.state).expanduser()
+    stored = state_dir / 'media_d80.bin'
+    if args.set_path:
+        source = Path(args.set_path).expanduser()
+        if not source.is_file():
+            raise ConfigError('seed file not found', path=str(source))
+        raw = source.read_bytes()
+        if len(raw) != classic.MEDIA_D80_SIZE:
+            raise ConfigError(
+                f'seed must be {classic.MEDIA_D80_SIZE} bytes', got=len(raw), path=str(source),
+            )
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stored.write_bytes(raw)
+        payload = {'stored': str(stored), 'bytes': len(raw), 'seed': raw.hex()}
+        emit_action_output(
+            args, payload,
+            f"classic media-d80: installed {len(raw)} B -> {stored}",
+        )
+        return 0
+
+    # Validate dynamic IC-Info.sids + device.json inputs without lying about corrupt files.
+    sids_path = state_dir / 'IC-Info.sids'
+    device_path = state_dir / 'device.json'
+    dynamic_ok = False
+    dynamic_error: str | None = None
+    if sids_path.is_file() and device_path.is_file():
+        try:
+            sids_bytes = classic_seed.validate_sids_framing(sids_path.read_bytes())
+            profile = load_profile(device_path)
+            classic_seed.validate_account_material(
+                sids_bytes, profile.android_id, profile.state.profile_data,
+            )
+            dynamic_ok = True
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            dynamic_error = str(exc)
+
+    # Validate static media_d80.bin fallback, then env override, then process-level binding.
+    current: bytes | None = None
+    fallback_source = 'unconfigured'
+    stored_error: str | None = None
+    if stored.is_file():
+        try:
+            current = classic.read_media_d80_file(stored)
+            fallback_source = 'account file'
+        except (OSError, ValueError) as exc:
+            stored_error = str(exc)
+    if current is None:
+        try:
+            env_seed, env_src = classic.read_media_d80_env()
+            if env_seed is not None and env_src is not None:
+                current = env_seed
+                fallback_source = env_src
+        except (OSError, ValueError) as exc:
+            if stored_error is None:
+                stored_error = str(exc)
+    if current is None:
+        bound = classic.media_d80()
+        if bound is not None:
+            current = bound
+            fallback_source = 'process binding'
+
+    effective_source = 'dynamic (IC-Info.sids)' if dynamic_ok else fallback_source
+    # Dynamic derivation depends on each sinf2's metadata, so there is no single
+    # dynamic seed to print; expose any static fallback separately instead of
+    # presenting it as the effective seed.
+    effective_seed = None if dynamic_ok else current
+    payload = {
+        'source': effective_source,
+        'stored': str(stored) if stored.is_file() else None,
+        'stored_error': stored_error,
+        'account_sids': str(sids_path) if dynamic_ok else None,
+        'account_sids_error': dynamic_error,
+        'fallback_source': fallback_source,
+        'fallback_seed': current.hex() if current is not None else None,
+        'bytes': len(effective_seed) if effective_seed is not None else 0,
+        'seed': effective_seed.hex() if effective_seed is not None else None,
+    }
+    if dynamic_ok:
+        seed_desc = f"per-sinf2 seed (fallback: {fallback_source})"
+    elif effective_seed is not None:
+        seed_desc = f"{effective_seed[:8].hex()}...{effective_seed[-8:].hex()}"
+    else:
+        seed_desc = 'none'
+    diagnostics = [d for d in (
+        f"invalid IC-Info.sids/device.json: {dynamic_error}" if dynamic_error else None,
+        f"invalid media_d80.bin: {stored_error}" if stored_error else None,
+    ) if d]
+    diag_suffix = f" ({'; '.join(diagnostics)})" if diagnostics else ''
+    emit_action_output(
+        args, payload,
+        f"classic media-d80: {effective_source} | {seed_desc}{diag_suffix}",
+    )
+    return 0
+
+
+def _seed_context_from_args(args):
+    from . import classic, classic_seed
+    from .backends.port import load_profile
+
+    d80_arg = getattr(args, "d80", None)
+    state_arg = getattr(args, "state", None)
+    if d80_arg:
+        d80_path = Path(d80_arg).expanduser()
+        if not d80_path.is_file():
+            raise ConfigError('d80 seed file not found', path=str(d80_path))
+        try:
+            seed = classic.read_media_d80_file(d80_path)
+        except (OSError, ValueError) as exc:
+            raise ConfigError('invalid d80 seed file', path=str(d80_path), detail=str(exc)) from exc
+        return classic_seed.ClassicSeedContext(fallback_seed=seed)
+    if state_arg:
+        state_dir = Path(state_arg).expanduser()
+        if not state_dir.is_dir():
+            raise ConfigError('state directory not found', path=str(state_dir))
+        fallback_seed: bytes | None = None
+        seed_path = state_dir / 'media_d80.bin'
+        if seed_path.is_file():
+            try:
+                fallback_seed = classic.read_media_d80_file(seed_path)
+            except (OSError, ValueError) as exc:
+                raise ConfigError('invalid media_d80.bin in state directory', path=str(seed_path), detail=str(exc)) from exc
+        else:
+            try:
+                fallback_seed, _env_src = classic.read_media_d80_env()
+            except (OSError, ValueError):
+                fallback_seed = None
+        account_material: tuple[bytes, str, bytes] | None = None
+        sids_path = state_dir / 'IC-Info.sids'
+        device_path = state_dir / 'device.json'
+        if sids_path.is_file() and device_path.is_file():
+            try:
+                profile = load_profile(device_path)
+                account_material = classic_seed.validate_account_material(
+                    sids_path.read_bytes(), profile.android_id, profile.state.profile_data,
+                )
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise ConfigError('invalid Classic account seed inputs in state directory', path=str(state_dir), detail=str(exc)) from exc
+        return classic_seed.ClassicSeedContext(
+            account_material=account_material,
+            fallback_seed=fallback_seed,
+        )
+    return None
+
+
 def _classic_derive(args) -> int:
     from .classic import derive_track_key_iv
+    seed_ctx = _seed_context_from_args(args)
     sinf2_path = Path(args.sinf2).expanduser()
     if not sinf2_path.is_file():
         raise ConfigError('sinf2 file not found', path=str(sinf2_path))
     sinf2_bytes = sinf2_path.read_bytes()
-    key, iv, steps = derive_track_key_iv(sinf2_bytes, track=args.track)
+    key, iv, steps = (
+        derive_track_key_iv(sinf2_bytes, track=args.track, seed_context=seed_ctx)
+        if seed_ctx is not None
+        else derive_track_key_iv(sinf2_bytes, track=args.track)
+    )
     payload = {
         'track': args.track,
         'key': key.hex(),
@@ -1746,6 +1914,7 @@ def _classic_derive(args) -> int:
 
 def _classic_decrypt(args) -> int:
     from .classic import derive_track_key_iv
+    seed_ctx = _seed_context_from_args(args)
     from .media import decrypt_classic_mp4
     from .media_pipeline import _check_output_target, _cleanup_part, _commit_part, part_path_for
 
@@ -1773,7 +1942,11 @@ def _classic_decrypt(args) -> int:
             p = Path(sinf_arg).expanduser()
             if not p.is_file():
                 raise ConfigError(f'{name} sinf2 file not found', path=str(p))
-            k, iv, _steps = derive_track_key_iv(p.read_bytes(), track=name)
+            k, iv, _steps = (
+                derive_track_key_iv(p.read_bytes(), track=name, seed_context=seed_ctx)
+                if seed_ctx is not None
+                else derive_track_key_iv(p.read_bytes(), track=name)
+            )
             keys_by_track[name] = (k, iv)
         k_hex = getattr(args, f'{name}_key', None)
         iv_hex = getattr(args, f'{name}_iv', None)

@@ -349,6 +349,7 @@ class Runtime:
     store_state_dir: Path | None = None
     backend_name: str = 'port'
     _backend: object = field(default=None, repr=False, compare=False)
+    classic_seed_ctx: Any = field(default=None, repr=False, compare=False)
 
     @classmethod
     def create(cls, state_dir, http=None, clock=None, user_agent=None, proxy=None,
@@ -367,10 +368,41 @@ class Runtime:
             insecure=insecure, retries=retries,
         )
         store_path = Path(store_state).expanduser() if store_state is not None else None
+        from . import classic, classic_seed
+
+        # Build an instance-scoped Classic seed context without mutating global
+        # state so multiple Runtime instances remain isolated under concurrency.
+        fallback_seed: bytes | None = None
+        seed_path = path / 'media_d80.bin'
+        if seed_path.is_file():
+            try:
+                fallback_seed = classic.read_media_d80_file(seed_path)
+            except (OSError, ValueError) as exc:
+                _log.warning('classic: ignoring invalid media_d80.bin: {}', exc)
+        if fallback_seed is None:
+            try:
+                fallback_seed, _ = classic.read_media_d80_env()
+            except (OSError, ValueError) as exc:
+                _log.warning('classic: ignoring invalid HIRO_MEDIA_D80 env override: {}', exc)
+        account_material: tuple[bytes, str, bytes] | None = None
+        sids_path = path / 'IC-Info.sids'
+        device_path = path / 'device.json'
+        if sids_path.is_file() and device_path.is_file():
+            try:
+                profile = load_profile(device_path)
+                account_material = classic_seed.validate_account_material(
+                    sids_path.read_bytes(), profile.android_id, profile.state.profile_data,
+                )
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                _log.warning('classic: ignoring account seed inputs: {}', exc)
+        classic_seed_ctx = classic_seed.ClassicSeedContext(
+            account_material=account_material,
+            fallback_seed=fallback_seed,
+        )
         from .backends.port import DEFAULT_AGENT
         return cls(state_dir=path, http=http, clock=clock,
                    user_agent=user_agent or DEFAULT_AGENT, store_state_dir=store_path,
-                   backend_name=backend)
+                   backend_name=backend, classic_seed_ctx=classic_seed_ctx)
 
     # ---- backend ----
     def backend(self):
@@ -1488,7 +1520,16 @@ class Runtime:
             format_bytes(asset.file_size) if asset.file_size else '-',
             ','.join(asset_desc['tracks']) or '-',
         )
-        keys_by_track = derive_asset_keys(asset.sinfs, is_video=asset.is_video, include_subtitles=True)
+        keys_by_track = (
+            derive_asset_keys(
+                asset.sinfs,
+                is_video=asset.is_video,
+                include_subtitles=True,
+                seed_context=self.classic_seed_ctx,
+            )
+            if self.classic_seed_ctx is not None
+            else derive_asset_keys(asset.sinfs, is_video=asset.is_video, include_subtitles=True)
+        )
         _log.info(
             'classic: derived {} track key(s) ({})',
             len(keys_by_track),
