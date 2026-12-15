@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from hiro.live import CatalogCollection, CatalogTrack, fetch_amp_catalog_tracks
 from hiro.runtime import (
+    MediaOutputs,
     Runtime,
     _write_collection_cover,
     _write_cover_sidecar,
@@ -131,14 +132,24 @@ class CollectionCoverWriteTests(unittest.TestCase):
             fetch.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
-    def test_save_sidecars_false_writes_nothing(self) -> None:
+    def test_first_download_creates_playlist_cover_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = {"save_sidecars": False, "fsync": False, "traced_http": object()}
-            col = _collection(artwork_url="https://cdn/art.jpg")
-            with patch("hiro.runtime.fetch_artwork_cached") as fetch:
-                out = _write_collection_cover(Path(tmp), col, ctx)
-            self.assertIsNone(out)
-            fetch.assert_not_called()
+            directory = Path(tmp) / "playlists" / "My List"
+            ctx = {"save_sidecars": True, "traced_http": object()}
+            with patch("hiro.runtime.fetch_artwork_cached", return_value=(b"cover", "image/jpeg")):
+                path = _write_collection_cover(directory, _collection(artwork_url="https://cdn/art.jpg"), ctx)
+            self.assertEqual(path, str(directory / "cover.jpg"))
+            self.assertEqual((directory / "cover.jpg").read_bytes(), b"cover")
+
+    def test_disabled_cover_does_not_fetch_playlist_artwork(self) -> None:
+        col = _collection(artwork_url="https://cdn/art.jpg")
+        for options in ({"save_sidecars": False}, {"media_outputs": MediaOutputs(artwork_sidecar=False)}):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as tmp:
+                ctx = {**options, "fsync": False, "traced_http": object()}
+                with patch("hiro.runtime.fetch_artwork_cached") as fetch:
+                    out = _write_collection_cover(Path(tmp), col, ctx)
+                self.assertIsNone(out)
+                fetch.assert_not_called()
 
 
 class PlaylistRunWiringTests(unittest.TestCase):
@@ -181,6 +192,7 @@ class PlaylistRunWiringTests(unittest.TestCase):
     def test_playlist_skips_per_track_cover_and_writes_collection_cover_once(self) -> None:
         summary, flags, cover_calls = self._run("playlist")
         self.assertEqual(summary["succeeded_count"], 2)
+        self.assertEqual(summary["collection"]["artwork_sidecar"], "x")
         self.assertEqual(flags, [False, False])
         self.assertEqual(len(cover_calls), 1)
 
@@ -237,6 +249,7 @@ class PlaylistBatchWiringTests(unittest.TestCase):
             finally:
                 os.chdir(prev)
         self.assertEqual(summary["succeeded_count"], 3)
+        self.assertEqual(summary["collections"][0]["artwork_sidecar"], "x")
         self.assertEqual(len(flags), 3)
         self.assertEqual(sum(1 for _n, f in flags if f is False), 2)
         self.assertEqual(sum(1 for _n, f in flags if f is True), 1)

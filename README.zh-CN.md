@@ -167,10 +167,32 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 |---|---|
 | `--artwork-size <px>` | 方形封面边长像素值（默认：`5000`） |
 | `--artwork-format <fmt>` | 封面图像格式：`jpg`（默认，兼容别名 `jpeg`）或 `png`（同时作用于内嵌 `covr` 与外挂 `cover.<ext>`） |
-| `--no-artwork` | 跳过下载并嵌入封面图像 |
-| `--no-metadata` | 跳过写入 MP4 元数据标签 |
-| `--no-lyrics` | 跳过获取并嵌入同步歌词（`hiro run` 默认启用 `--lyrics`） |
+| `--artwork` / `--no-artwork` | 开启封面获取（默认），或关闭封面获取、内嵌和外置文件 |
+| `--no-lyrics` | 不获取歌词，同时关闭内嵌歌词和外置歌词 |
+| `--no-sidecars` | 同时关闭外置歌词和外置封面，保留内嵌设置 |
+| `--no-metadata` | 跳过写入常规 MP4 元数据标签 |
 | `--no-faststart` | 禁用 M4A `faststart` 流式优化重封装 |
+
+#### 单独控制歌词和封面
+
+`hiro run` 下载歌曲时，以下四项默认开启。关闭其中一项不影响其他三项。上表的总开关优先。如果在 `hiro.toml` 中关闭了封面或歌词获取，可以用 `--artwork` 或 `--lyrics` 重新开启。
+
+HLS 和 Classic 音频共用这四项设置。Classic 音乐视频不生成外置歌词或封面。歌单只保存歌单自身的封面，JSON 结果在 `collection.artwork_sidecar` 中记录路径，多链接任务则在 `collections` 对应条目中记录。每首歌生成的外置文件路径记录在 `lyrics_sidecar` 和 `artwork_sidecar` 中。只保存外置歌词时，若已获取歌词却无法写入文件，`lyrics_status` 会显示 `sidecar_failed`。
+
+| 输出 | 开启 | 关闭 |
+|---|---|---|
+| 音频中的歌词 | `--embed-lyrics` | `--no-embed-lyrics` |
+| 独立歌词文件 | `--lyrics-sidecar` | `--no-lyrics-sidecar` |
+| 音频中的封面 | `--embed-artwork` | `--no-embed-artwork` |
+| 独立封面文件（含歌单封面） | `--artwork-sidecar` | `--no-artwork-sidecar` |
+
+```bash
+# 歌词只内嵌，同时保留内嵌封面和 cover.jpg
+hiro run "<URL>" --no-lyrics-sidecar
+
+# 歌词只保存为 .lrc，封面只内嵌
+hiro run "<URL>" --no-embed-lyrics --no-artwork-sidecar
+```
 
 ### 预演与档位查询
 
@@ -224,6 +246,10 @@ name_template = "{disc}-{track:02d} {title}"
 playlist_name_template = "{playlist_index:02d}. {artist} - {title}"
 lyrics_format = "lrc"                     # plain | lrc | karaoke | ttml
 save_sidecars = true
+embed_lyrics = true
+lyrics_sidecar = true
+embed_artwork = true
+artwork_sidecar = true
 concurrency = 4
 song_concurrency = 4
 

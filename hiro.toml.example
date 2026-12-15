@@ -82,11 +82,15 @@ playlist_name_template = "{playlist_index:02d}. {artist} - {title}"
 # Metadata, lyrics, artwork, and container output
 # ---------------------------------------------------------------------------
 metadata = true          # Embed AMDL-aligned MP4/iTunes metadata tags (cprt, ©pub, LABEL, UPC, ISRC, etc.)
-artwork = true           # Download and embed cover artwork
+artwork = true           # Enable artwork retrieval for both outputs
 artwork_size = 5000      # Target square artwork dimension in pixels
-lyrics = true            # Fetch and embed TTML lyrics
+lyrics = true            # Enable lyrics retrieval for both outputs
 lyrics_format = "lrc"    # plain | lrc | karaoke | ttml
-save_sidecars = true     # Save lyrics (.lrc/.txt/.ttml) and cover.jpg next to tracks
+save_sidecars = true     # Set to false to disable both separate files
+embed_lyrics = true      # Include lyrics in the audio file
+lyrics_sidecar = true    # Set to false for embedded lyrics only
+embed_artwork = true     # Include artwork in the audio file
+artwork_sidecar = true   # Save a separate cover image, including playlist covers
 save_playlist = false    # Export playlist.m3u8 for batch/collection runs
 progressive = true       # Defragment fMP4 into seekable progressive M4A/MP4
 faststart = true         # Place moov box before mdat

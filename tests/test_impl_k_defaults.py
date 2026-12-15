@@ -12,9 +12,10 @@ from unittest.mock import patch
 
 from hiro import cli, live, media_pipeline, net
 from hiro.config import load_config
-from hiro.errors import ConfigError
+from hiro.errors import ConfigError, FpsError
 from hiro.live import CatalogCollection, CatalogTrack, render_lyrics
 from hiro.runtime import Runtime, _write_cover_sidecar, _write_lyrics_sidecar
+from hiro.urls import StoreLink
 from tests._fixtures_mp4 import build_init, build_segment
 from tests.test_tags_lyrics_cover import TTML_SYLLABLE
 
@@ -239,7 +240,8 @@ class CollectionConcurrencyTests(unittest.TestCase):
             track_id = kwargs["adam_id"]
             if track_id == "101" and not last_written.wait(timeout=5):
                 raise RuntimeError("free worker was not refilled")
-            _write_cover_sidecar(kwargs["target"], {"artwork_bytes": track_id.encode()}, ctx)
+            _write_cover_sidecar(kwargs["target"], {"artwork_bytes": track_id.encode()}, ctx,
+                                 overwrite=kwargs["overwrite"])
             if track_id == "103":
                 last_written.set()
             return self.execute(ctx, **kwargs)
@@ -248,7 +250,10 @@ class CollectionConcurrencyTests(unittest.TestCase):
         for batch in (False, True):
             with self.subTest(batch=batch):
                 out = self.out / str(batch)
-                options = dict(out=str(out), name_template="{title}", song_concurrency=2)
+                last_written.clear()
+                out.mkdir()
+                (out / "cover.jpg").write_bytes(b"original")
+                options = dict(out=str(out), name_template="{title}", song_concurrency=2, overwrite=True)
                 if batch:
                     result = self.runtime.run_batch([self.album], **options)
                 else:
@@ -258,6 +263,59 @@ class CollectionConcurrencyTests(unittest.TestCase):
                 self.assertEqual((out / "cover.jpg").read_bytes(), b"103")
                 self.assertEqual([Path(t["output"]).name for t in result["succeeded"]],
                                  ["Same.m4a", "Same (102).m4a", "Same (103).m4a"])
+
+    def test_concurrent_cover_creation_preserves_existing_files(self):
+        for ext, mime in (("jpg", "image/jpeg"), ("png", "image/png")):
+            cover = self.out / f"cover.{ext}"
+            ctx = {"save_sidecars": True, "fsync": False}
+            ready = threading.Barrier(4, timeout=5)
+
+            def write(track_id):
+                ready.wait()
+                info = {"artwork_bytes": track_id.encode(), "artwork_mime": mime}
+                return _write_cover_sidecar(self.out / f"{track_id}.m4a", info, ctx)
+
+            with self.subTest(ext=ext), ThreadPoolExecutor(max_workers=4) as pool:
+                paths = list(pool.map(write, self.ids[:4]))
+                self.assertEqual(paths.count(str(cover)), 1)
+                self.assertEqual(cover.read_bytes(), self.ids[paths.index(str(cover))].encode())
+                cover.write_bytes(b"original")
+                self.assertEqual(list(pool.map(write, self.ids[:4])), [None] * 4)
+                self.assertEqual(cover.read_bytes(), b"original")
+
+    def test_concurrent_cached_lyrics_failures_share_one_refresh(self):
+        ctx = {"session": None, "traced_http": None, "media_user_token": "old",
+               "media_user_token_source": "cache", "lyrics_init_lock": threading.Lock()}
+        ready = threading.Barrier(4, timeout=5)
+        refreshed = threading.Event()
+        refreshes = []
+
+        def ensure(ctx, *, force_refresh=False):
+            if force_refresh:
+                refreshes.append(True)
+                ctx.update(media_user_token="new", media_user_token_source="live")
+                refreshed.set()
+            return "dev", ctx["media_user_token"], None
+
+        def fetch(http, track_id, storefront, dev, token):
+            if token == "old":
+                ready.wait()
+                # One response arrives after a sibling has replaced the cached value.
+                if track_id == "101":
+                    self.assertTrue(refreshed.wait(timeout=5))
+                raise FpsError("expired cached value")
+            return {"ttml": TTML_SYLLABLE}
+
+        def prepare(track_id):
+            link = StoreLink(kind="song", resource_id=track_id, storefront="jp", url="u")
+            _, info = self.runtime._prepare_media_metadata(ctx, None, link=link, adam_id=track_id)
+            return info["lyrics_status"]
+
+        with patch.object(self.runtime, "_ensure_amp_lyrics_tokens", side_effect=ensure), \
+             patch("hiro.runtime.fetch_amp_lyrics", side_effect=fetch), \
+             ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(prepare, self.ids[:4])), ["embedded"] * 4)
+        self.assertEqual(len(refreshes), 1)
 
     def test_invalid_concurrency_rejected_before_inspection(self):
         for mode in ([], ["--dry-run"], ["--list-variants"]):
