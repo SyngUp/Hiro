@@ -378,6 +378,65 @@ class ClassicContainerDecryptionTests(unittest.TestCase):
         # Literal b"drms"/b"sinf" inside mdat must NOT be touched.
         self.assertIn(b"drms" + b"sinf", pt_mp4[v_samples[0][0] : v_samples[0][0] + v_samples[0][1]])
 
+    def test_patch_classic_codec_boxes_rewrites_p608_to_c608(self) -> None:
+        from hiro.media import patch_classic_codec_boxes
+
+        k_a, iv_a = bytes(range(16)), bytes(range(16, 32))
+        k_s, iv_s = bytes(range(32, 48)), bytes(range(48, 64))
+        enc = build_classic_mp4(
+            audio_samples=[b"A" * 32], audio_key=k_a, audio_iv=iv_a,
+            subtitle_samples=[b"S" * 32], subtitle_key=k_s, subtitle_iv=iv_s,
+        )
+        idx = enc.find(b"c608")
+        self.assertGreater(idx, 0)
+        mdat_start = enc.find(b"mdat") + 4
+        mdat_before = enc[mdat_start:]
+        buf = bytearray(enc)
+        buf[idx : idx + 4] = b"p608"
+        counts = patch_classic_codec_boxes(buf)
+        self.assertEqual(counts, {"mp4a": 1, "avc1": 0, "c608": 1, "free": 2})
+        self.assertIn(b"c608", buf[:idx + 4])
+        self.assertNotIn(b"p608", buf[:idx + 4])
+        self.assertEqual(bytes(buf[mdat_start:]), mdat_before)
+
+    def test_patch_classic_codec_boxes_ignores_unrelated_and_unhandled_tracks(self) -> None:
+        from hiro.media import patch_classic_codec_boxes
+        from tests._fixtures_mp4 import build_box
+
+        # Non-sample-entry boxes inside moov must stay byte-for-byte untouched.
+        inner = build_box("free", b"\0\0\0\x08p608")
+        buf = bytearray(build_box("moov", build_box("udta", inner)))
+        counts = patch_classic_codec_boxes(buf)
+        self.assertEqual(counts, {"mp4a": 0, "avc1": 0, "free": 0})
+        self.assertEqual(
+            bytes(buf[-4:]), b"p608"
+        )
+
+        # Decrypting only audio must leave an unprocessed subtitle track intact.
+        k_a, iv_a = bytes(range(16)), bytes(range(16, 32))
+        k_s, iv_s = bytes(range(32, 48)), bytes(range(48, 64))
+        sub_pt = b"SUBTITLE_SAMPLE!" * 2
+        enc = build_classic_mp4(
+            audio_samples=[b"A" * 32], audio_key=k_a, audio_iv=iv_a,
+            subtitle_samples=[sub_pt], subtitle_key=k_s, subtitle_iv=iv_s,
+        )
+        c608_idx = enc.find(b"c608")
+        enc_p = bytearray(enc)
+        enc_p[c608_idx : c608_idx + 4] = b"p608"
+        enc_p = bytes(enc_p)
+        sample_before = list_classic_track_samples(enc_p, b"clcp")[0]
+        enc_sub_before = enc_p[sample_before[0] : sample_before[0] + sample_before[1]]
+
+        pt, stats = decrypt_classic_mp4(enc_p, {"audio": (k_a, iv_a)})
+        self.assertEqual(stats["tracks_decrypted"], {"audio": 1})
+        self.assertEqual(stats["boxes_patched"]["mp4a"], 1)
+        self.assertEqual(stats["boxes_patched"].get("c608", 0), 0)
+        self.assertIn(b"p608", pt[:c608_idx + 4])
+        sample_after = list_classic_track_samples(pt, b"clcp")[0]
+        self.assertEqual(
+            pt[sample_after[0] : sample_after[0] + sample_after[1]], enc_sub_before
+        )
+
     def test_decrypt_classic_mp4_co64_and_keep_boxes(self) -> None:
         k_a, iv_a = bytes(range(16)), bytes(range(16, 32))
         aud_s0 = b"CO64_SAMPLE_DATA" * 3 + b"123"

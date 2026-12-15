@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import struct
-from typing import Mapping, Protocol, runtime_checkable
+from typing import Iterable, Mapping, Protocol, runtime_checkable
 
 from .crypto import BLOCK, cbc_decrypt
 from .errors import MediaError
@@ -1096,27 +1096,105 @@ def decrypt_classic_video_samples(buf: bytearray, samples: list[tuple[int, int]]
     return decrypted
 
 
-def patch_classic_codec_boxes(buf: bytearray) -> dict[str, int]:
-    """Patch Classic encrypted codec sample entries (``drms``/``drmi``) and ``sinf`` boxes inside ``moov``."""
+def _classic_sample_entry_children(
+    buf: bytearray, handler: bytes, entry_payload: int, entry_end: int,
+) -> list[tuple[bytes, int, int, int]]:
+    """Locate child boxes inside a Classic ``stsd`` sample entry cleanly."""
+    candidates: list[int] = []
+    if handler == b'vide':
+        candidates.extend((entry_payload + 78, entry_payload + 8))
+    elif handler == b'soun':
+        if entry_payload + 28 <= entry_end:
+            version = struct.unpack_from('>H', buf, entry_payload + 8)[0]
+            if version == 0:
+                candidates.append(entry_payload + 28)
+            elif version == 1:
+                candidates.append(entry_payload + 44)
+            elif version == 2:
+                candidates.append(entry_payload + 64)
+        candidates.append(entry_payload + 8)
+    else:
+        candidates.append(entry_payload + 8)
+
+    for child_start in candidates:
+        if child_start > entry_end:
+            continue
+        boxes: list[tuple[bytes, int, int, int]] = []
+        pos = child_start
+        valid = True
+        while pos < entry_end:
+            if pos + 8 > entry_end:
+                valid = False
+                break
+            b_size = int.from_bytes(buf[pos : pos + 4], 'big')
+            b_type = bytes(buf[pos + 4 : pos + 8])
+            if b_size == 1:
+                if pos + 16 > entry_end:
+                    valid = False
+                    break
+                b_size = int.from_bytes(buf[pos + 8 : pos + 16], 'big')
+                hdr = 16
+            elif b_size == 0:
+                b_size = entry_end - pos
+                hdr = 8
+            else:
+                hdr = 8
+            if b_size < hdr or pos + b_size > entry_end:
+                valid = False
+                break
+            if not all(0x20 <= ch <= 0x7E for ch in b_type):
+                valid = False
+                break
+            boxes.append((b_type, pos, pos + hdr, pos + b_size))
+            pos += b_size
+        if valid and pos == entry_end and boxes:
+            return boxes
+    return []
+
+
+def patch_classic_codec_boxes(
+    buf: bytearray,
+    *,
+    handlers: Iterable[bytes] | None = None,
+) -> dict[str, int]:
+    """Patch Classic encrypted codec sample entries (``drms``/``drmi``/``p608``) and ``sinf`` boxes inside ``moov/trak/.../stsd``.
+
+    When ``handlers`` is given, only tracks whose ``hdlr`` matches one of those
+    4CCs are patched, leaving undecrypted tracks and non-sample-entry boxes untouched.
+    """
     counts = {'mp4a': 0, 'avc1': 0, 'free': 0}
     moov = _find_raw_box(buf, 0, len(buf), b'moov')
     if moov is None:
         return counts
-    moov_end = moov[2]
-    replacements = ((b'drms', b'mp4a'), (b'drmi', b'avc1'), (b'sinf', b'free'))
-    for old_tag, new_tag in replacements:
-        key_name = new_tag.decode('ascii')
-        start = moov[1]
-        while start < moov_end:
-            idx = buf.find(old_tag, start, moov_end)
-            if idx < 4:
+    allowed = set(handlers) if handlers is not None else None
+    entry_map = {b'drms': b'mp4a', b'drmi': b'avc1', b'p608': b'c608'}
+    for b_type, _s, b_payload, b_end in _iter_raw_boxes(buf, moov[1], moov[2]):
+        if b_type != b'trak':
+            continue
+        info = _classic_track_stbl(buf, b_payload, b_end)
+        if info is None:
+            continue
+        handler, stbl = info
+        if allowed is not None and handler not in allowed:
+            continue
+        stsd = _find_raw_box(buf, stbl[1], stbl[2], b'stsd')
+        if stsd is None or stsd[1] + 8 > stsd[2]:
+            continue
+        entry_count = struct.unpack_from('>I', buf, stsd[1] + 4)[0]
+        seen_entries = 0
+        for e_type, e_start, e_payload, e_end in _iter_raw_boxes(buf, stsd[1] + 8, stsd[2]):
+            if seen_entries >= entry_count:
                 break
-            start = idx + 4
-            box_size = int.from_bytes(buf[idx - 4 : idx], 'big')
-            if box_size < 8 or idx - 4 + box_size > moov_end:
-                continue
-            buf[idx : idx + 4] = new_tag
-            counts[key_name] += 1
+            seen_entries += 1
+            new_tag = entry_map.get(e_type)
+            if new_tag is not None:
+                buf[e_start + 4 : e_start + 8] = new_tag
+                key_name = new_tag.decode('ascii')
+                counts[key_name] = counts.get(key_name, 0) + 1
+            for c_type, c_start, _cp, _ce in _classic_sample_entry_children(buf, handler, e_payload, e_end):
+                if c_type == b'sinf':
+                    buf[c_start + 4 : c_start + 8] = b'free'
+                    counts['free'] += 1
     return counts
 
 
@@ -1136,6 +1214,7 @@ def decrypt_classic_mp4(
     buf = bytearray(data)
     present_handlers = set(list_classic_track_handlers(buf))
     tracks_decrypted: dict[str, int] = {}
+    decrypted_handlers: set[bytes] = set()
     for track_name, handler in CLASSIC_TRACK_HANDLERS.items():
         if handler not in present_handlers:
             continue
@@ -1147,6 +1226,7 @@ def decrypt_classic_mp4(
         else:
             key, iv = material
         samples = list_classic_track_samples(buf, handler)
+        decrypted_handlers.add(handler)
         if not samples:
             tracks_decrypted[track_name] = 0
             continue
@@ -1160,7 +1240,11 @@ def decrypt_classic_mp4(
             handlers=[h.decode('latin-1', 'replace') for h in sorted(present_handlers)],
             provided=sorted(keys_by_track.keys()),
         )
-    patched = patch_classic_codec_boxes(buf) if patch_boxes else {'mp4a': 0, 'avc1': 0, 'free': 0}
+    patched = (
+        patch_classic_codec_boxes(buf, handlers=decrypted_handlers)
+        if patch_boxes
+        else {'mp4a': 0, 'avc1': 0, 'free': 0}
+    )
     stats = {
         'tracks_decrypted': tracks_decrypted,
         'boxes_patched': patched,
