@@ -424,5 +424,57 @@ class ClassicSeedExpandTests(unittest.TestCase):
             classic_seed_expand.derive_seed("bad", bytes(384), bytes(60), 0, 0)  # type: ignore[arg-type]
 
 
+class ClassicSidsLiftedStagesTests(unittest.TestCase):
+    def test_lifted_device_source_and_kdf_match_golden_vectors(self) -> None:
+        import hashlib
+        from hiro import classic_sids
+
+        s1_16 = classic_sids._device_source("0123456789abcdef")
+        s1_16_up = classic_sids._device_source("0123456789ABCDEF")
+        s1_40 = classic_sids._device_source("0123456789abcdef0123456789abcdef01234567")
+        self.assertEqual(s1_16.hex(), "7fbe646bcd4d162291e240cfa89313660770")
+        self.assertEqual(s1_16_up.hex(), "ba69c18be26274b3482cb3009b401b781627")
+        self.assertEqual(s1_40.hex(), "11637e2f552955e633224703a4258b20ae8a")
+        for bad in ("", "0123456789abcde", "0123456789abcdeg"):
+            with self.assertRaises(ValueError):
+                classic_sids._device_source(bad)
+
+        salt = bytes(range(1, 9))
+        h1 = classic_sids._compute_h1(salt, s1_16)
+        self.assertEqual(
+            classic_sids._derive_hmac_key_from_h1(h1).hex(),
+            "797e6892525a2496274912fdd4c66ffc",
+        )
+        self.assertEqual(
+            classic_sids._derive_hmac_key(salt, s1_16).hex(),
+            "797e6892525a2496274912fdd4c66ffc",
+        )
+        pt = classic_sids._decrypt_sids_payload(salt, bytes(range(32)), h1)
+        self.assertEqual(
+            hashlib.sha256(pt).hexdigest(),
+            "9670511040a6654b3ca16dd9000628bf08d33f78497f9227cfc2733935c34e78",
+        )
+
+    def test_sids_auth_failure_does_not_load_ir(self) -> None:
+        from hiro import classic_sids
+
+        saved_image = classic_sids._IMAGE
+        classic_sids._IMAGE = None
+        try:
+            sids = (
+                b"\x00\x0a\x00\x02"
+                + bytes([5])
+                + b"\x11\x22\x33\x44"
+                + bytes(32)
+                + bytes([1])
+                + bytes(20)
+            )
+            with self.assertRaisesRegex(ValueError, "authentication failed"):
+                classic_sids.derive_account_records(sids, "0123456789abcdef")
+            self.assertIsNone(classic_sids._IMAGE)
+        finally:
+            classic_sids._IMAGE = saved_image
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
