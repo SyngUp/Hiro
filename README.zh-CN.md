@@ -156,7 +156,7 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 ### 输出命名与元数据
 
-批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`album_artist`、`track`、`disc`、`year`、`adam_id`、基于实际选中流解析的 `codec`（如 `ALAC`、`Atmos`、`AAC`）与 `quality`（如 `24-bit 96kHz`、`16-bit 44.1kHz`、`256kbps`），以及内容标记 `tag`（自动组合 Apple Digital Master / Explicit / Clean 徽标如 `[M] [E]`、`[E]`、`[C]`，可通过 `--explicit-tag`、`--clean-tag`、`--apple-master-tag` 自定义或置空关闭）。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`，同样支持 `{codec}`、`{quality}` 与专辑级 `{tag}`）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲直链保持 `downloads/` 平铺。
+批量或目录输出时，可通过 `--name-template` 自定义文件命名格式（默认：`{disc}-{track:02d} {title}`）。可用占位字段包括：`artist`、`title`、`album`、`album_artist`、`track`、`disc`、`year`、`adam_id`、基于实际选中流解析的 `codec`（如 `ALAC`、`Atmos`、`AAC`）与 `quality`（如 `24-bit 96kHz`、`16-bit 44.1kHz`、`256kbps`），以及内容标记 `tag`（自动组合 Apple Digital Master / Explicit / Clean 徽标如 `[M] [E]`、`[E]`、`[C]`，可通过 `--explicit-tag`、`--clean-tag`、`--apple-master-tag` 自定义或置空关闭）。歌单下载则使用 `--playlist-name-template`（默认：`{playlist_index:02d}. {artist} - {title}`，其中 `playlist_index` 为歌单内从 1 开始的位置，另可使用 `playlist`/`playlist_artist`），除非显式指定 `--name-template`。可通过 `--dir-template` 自定义专辑/艺人目录布局（默认：`{album_artist}/{album}`，支持按专辑汇总的 `{codec}`、`{quality}` 与 `{tag}`，同一专辑内音轨位深/采样率或分级不同时仍统一归入单个目录）；歌单存放于 `downloads/playlists/<歌单名>/`，单曲直链保持 `downloads/` 平铺。
 
 ```bash
 hiro run "<URL>" -o <out-dir>/ --name-template "{track:02d} - {title}"

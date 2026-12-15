@@ -776,6 +776,64 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
         self.assertEqual(args.clean_tag, '[Clean]')
         self.assertEqual(args.apple_master_tag, '')
 
+    def test_stream_template_rank_and_collection_tag_selection(self) -> None:
+        from types import SimpleNamespace
+        from hiro.m3u8 import Variant
+        from hiro.urls import select_collection_stream_tags, stream_template_rank, stream_template_tags
+
+        alac_16_44 = Variant(uri='a.m3u8', bandwidth=1000000, codecs='alac', audio='audio-alac-stereo-44100-16')
+        alac_24_44 = Variant(uri='b.m3u8', bandwidth=1500000, codecs='alac', audio='audio-alac-stereo-44100-24')
+        alac_24_48 = Variant(uri='c.m3u8', bandwidth=1800000, codecs='alac', audio='audio-alac-stereo-48000-24')
+        alac_24_96 = Variant(uri='d.m3u8', bandwidth=3600000, codecs='alac', audio='audio-alac-stereo-96000-24')
+        atmos_768 = Variant(uri='e.m3u8', bandwidth=768000, codecs='ec-3', audio='audio-atmos-2768')
+        aac_256 = Variant(uri='f.m3u8', bandwidth=256000, codecs='mp4a.40.2', audio='audio-stereo-256')
+        classic_mv = SimpleNamespace(
+            is_video=True,
+            flavor='1080p',
+            file_size=50_000_000,
+            file_extension='m4v',
+            chunks=None,
+            sinfs=(),
+            kind='music-video',
+            metadata={},
+        )
+
+        cases = [
+            (
+                'mixed_lossless_rates',
+                [(alac_24_44, None, 0), (alac_24_48, None, 0), (alac_16_44, None, 0)],
+                ('ALAC', '24-bit 48kHz'),
+            ),
+            (
+                'hires_beats_cd',
+                [(alac_24_48, None, 0), (alac_24_96, None, 0)],
+                ('ALAC', '24-bit 96kHz'),
+            ),
+            (
+                'primary_priority_beats_fallback',
+                [(atmos_768, None, 0), (alac_24_48, None, 1)],
+                ('Atmos', '768kbps'),
+            ),
+            (
+                'alac_beats_aac_fallback',
+                [(aac_256, None, 1), (alac_16_44, None, 0)],
+                ('ALAC', '16-bit 44.1kHz'),
+            ),
+            (
+                'audio_beats_bonus_video',
+                [(None, classic_mv, 0), (alac_16_44, None, 0)],
+                ('ALAC', '16-bit 44.1kHz'),
+            ),
+        ]
+        for label, entries, expected in cases:
+            with self.subTest(case=label):
+                ranked = []
+                for variant, classic_asset, cand_idx in entries:
+                    codec_tag, quality_tag = stream_template_tags(variant, classic_asset=classic_asset)
+                    rank = stream_template_rank(variant, classic_asset=classic_asset, candidate_index=cand_idx)
+                    ranked.append((rank, codec_tag, quality_tag))
+                self.assertEqual(select_collection_stream_tags(ranked), expected)
+
 
 if __name__ == '__main__':
     unittest.main()

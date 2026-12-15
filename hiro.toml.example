@@ -56,8 +56,8 @@ video_quality = "best"
 #   {playlist}        Playlist title (playlists/stations)
 #   {playlist_artist} Playlist curator (playlists/stations)
 #   {playlist_index}  1-based position in playlist (filename templates only)
-#   {codec}           Selected stream codec (e.g. ALAC, Atmos, AC-3, AAC, HE-AAC)
-#   {quality}         Selected stream quality (e.g. 24-bit 96kHz, 16-bit 44.1kHz, 768kbps, 256kbps)
+#   {codec}           Selected stream codec (e.g. ALAC, Atmos, AC-3, AAC, HE-AAC); highest in album/collection for dirs, track-level for filenames
+#   {quality}         Selected stream quality (e.g. 24-bit 96kHz, 16-bit 44.1kHz, 768kbps, 256kbps); highest in album/collection for dirs, track-level for filenames
 #   {tag}             Combined content badges (e.g. "[M] [E]", "[E]", "[C]"); album-level for dirs, track-level for filenames
 
 # Subdirectory template for albums, artists, and single tracks (relative to `out`):
