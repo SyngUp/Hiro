@@ -68,6 +68,16 @@ class DirTemplateTests(unittest.TestCase):
     def test_dir_template_missing_fields_yield_empty(self) -> None:
         self.assertEqual(format_dir_name(CatalogTrack(adam_id='1')), '')
 
+    def test_empty_badge_only_removes_template_separators(self) -> None:
+        for name in ('-', '- (Deluxe)', 'X - - Y', 'X -'):
+            with self.subTest(name=name):
+                track = CatalogTrack(adam_id='1', artist='Band', album=name, title=name)
+                self.assertEqual(format_dir_name(track), f'Band/{name}')
+                self.assertEqual(format_dir_name(track, template='{artist}/{album} - {tag}'), f'Band/{name}')
+                self.assertEqual(format_dir_name(track, template='{artist}/- {tag}/{album}'), f'Band/{name}')
+                self.assertEqual(format_track_filename(track, template='{title}'), f'{name}.m4a')
+                self.assertEqual(format_track_filename(track, template='{tag} - {title}'), f'{name}.m4a')
+
     def test_validate_dir_template(self) -> None:
         self.assertEqual(validate_dir_template('{artist}/{album}'), '{artist}/{album}')
         for bad in ('../{album}', '/{album}', 'a\\b', '{unknown}', ''):
@@ -404,6 +414,9 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
         self.assertEqual(run_vals['dir_template'], '{album_artist}/{album}')
         self.assertEqual(run_vals['playlist_dir_template'], 'playlists/{playlist}')
         self.assertEqual(run_vals['disc_dir_template'], '')
+        self.assertEqual(run_vals['explicit_tag'], '[E]')
+        self.assertEqual(run_vals['clean_tag'], '[C]')
+        self.assertEqual(run_vals['apple_master_tag'], '[M]')
         self.assertEqual(run_vals['lyrics_format'], 'lrc')
         self.assertIs(run_vals['save_sidecars'], True)
 
@@ -586,6 +599,240 @@ class ExtendedTemplatesAndConfigTests(unittest.TestCase):
         self.assertEqual(args.dir_template, '{album_artist}/{year} - {album}')
         self.assertEqual(args.playlist_dir_template, 'lists/{playlist}')
         self.assertEqual(args.disc_dir_template, 'CD{disc}')
+
+    def test_codec_and_quality_template_tags_and_stream_derivation(self) -> None:
+        from hiro.classic import ClassicAsset
+        from hiro.m3u8 import Variant
+        from hiro.urls import stream_template_tags, template_uses_stream_fields
+
+        cases = [
+            (Variant('a.m3u8', 1781673, 'alac', 'audio-alac-stereo-44100-24', average_bandwidth=1652980), ('ALAC', '24-bit 44.1kHz')),
+            (Variant('a.m3u8', 950000, 'alac', 'audio-alac-stereo-44100-16'), ('ALAC', '16-bit 44.1kHz')),
+            (Variant('a.m3u8', 3200000, 'alac', 'audio-alac-stereo-96000-24'), ('ALAC', '24-bit 96kHz')),
+            (Variant('a.m3u8', 9000000, 'alac', 'audio-alac-stereo-192000-24'), ('ALAC', '24-bit 192kHz')),
+            (Variant('a.m3u8', 770124, 'ec-3', 'audio-atmos-2768', average_bandwidth=770125), ('Atmos', '768kbps')),
+            (Variant('a.m3u8', 450124, 'ec-3', 'audio-atmos-2448', average_bandwidth=450125), ('Atmos', '448kbps')),
+            (Variant('a.m3u8', 768000, 'ec-3', 'audio-atmos-16'), ('Atmos', '768kbps')),
+            (Variant('a.m3u8', 384000, 'ac-3', 'audio-ac3-384'), ('AC-3', '384kbps')),
+            (Variant('a.m3u8', 266256, 'mp4a.40.2', 'audio-stereo-256', average_bandwidth=255747), ('AAC', '256kbps')),
+            (Variant('a.m3u8', 262897, 'mp4a.40.2', 'audio-stereo-256-binaural'), ('AAC-Binaural', '256kbps')),
+            (Variant('a.m3u8', 263846, 'mp4a.40.2', 'audio-stereo-256-downmix'), ('AAC-Downmix', '256kbps')),
+            (Variant('a.m3u8', 74841, 'mp4a.40.5', 'audio-HE-stereo-64'), ('HE-AAC', '64kbps')),
+            (Variant('a.m3u8', 77182, 'mp4a.40.5', 'audio-HE-stereo-64-binaural'), ('HE-AAC-Binaural', '64kbps')),
+            (Variant('v.m3u8', 5200000, 'hvc1.2.20000000.L123.B0', 'audio-stereo-256', resolution='1920x1080'), ('HEVC', '1080p')),
+        ]
+        for variant, expected in cases:
+            with self.subTest(audio=variant.audio, codecs=variant.codecs):
+                self.assertEqual(stream_template_tags(variant), expected)
+
+        classic_mv = ClassicAsset('1080p', 'https://cdn/mv.m4v', 1000, 'm4v', 'music-video', '', (), None, {})
+        classic_audio = ClassicAsset('28:plus256', 'https://cdn/a.m4a', 1000, 'm4a', 'song', '', (), None, {'bitRate': 256})
+        self.assertEqual(stream_template_tags(classic_asset=classic_mv), ('AVC', '1080p'))
+        self.assertEqual(stream_template_tags(classic_asset=classic_audio), ('AAC', '256kbps'))
+
+        self.assertTrue(template_uses_stream_fields('{album_artist}/{album} [{codec}]'))
+        self.assertTrue(template_uses_stream_fields('{album_artist}/{album} [{quality}]'))
+        self.assertFalse(template_uses_stream_fields('{album_artist}/{album}'))
+        self.assertFalse(template_uses_stream_fields('{{codec}}/{album}'))
+
+        track = CatalogTrack(
+            adam_id='1001', title='Song One', artist='Band X',
+            album='Best Album', album_artist='Band X', track_number=1, disc_number=1,
+        )
+        self.assertEqual(
+            validate_dir_template('{codec}/{album_artist}/{album} [{quality}]'),
+            '{codec}/{album_artist}/{album} [{quality}]',
+        )
+        self.assertEqual(
+            format_dir_name(
+                track,
+                template='{album_artist}/{album} [{codec} {quality}]',
+                codec='ALAC',
+                quality='24-bit 96kHz',
+            ),
+            'Band X/Best Album [ALAC 24-bit 96kHz]',
+        )
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), track, 'album', is_default=True,
+                dir_template='{codec}/{album_artist}/{album} [{quality}]',
+                codec='Atmos', quality='768kbps',
+            ),
+            Path('downloads') / 'Atmos' / 'Band X' / 'Best Album [768kbps]',
+        )
+        self.assertEqual(
+            _resolve_single_output(
+                None, '1001', 'song', track=track,
+                name_template='{disc}-{track:02d} {title} [{codec}]',
+                dir_template='{album_artist}/{album} [{quality}]',
+                codec='AAC', quality='256kbps',
+            ),
+            Path('downloads') / 'Band X' / 'Best Album [256kbps]' / '1-01 Song One [AAC].m4a',
+        )
+
+    def test_content_tag_placeholder_album_vs_track_and_config_overrides(self) -> None:
+        from hiro.urls import format_content_tag, format_track_filename, validate_template_tag
+
+        cases = [
+            ('explicit', False, '[E]', '[C]', '[M]', '[E]'),
+            ('clean', False, '[E]', '[C]', '[M]', '[C]'),
+            ('explicit', True, '[E]', '[C]', '[M]', '[M] [E]'),
+            ('clean', True, '[E]', '[C]', '[M]', '[M] [C]'),
+            ('', True, '[E]', '[C]', '[M]', '[M]'),
+            ('', False, '[E]', '[C]', '[M]', ''),
+            ('explicit', True, '(E)', '(C)', '', '(E)'),
+            ('explicit', False, '', '[C]', '[M]', ''),
+        ]
+        for rating, master, e_tag, c_tag, m_tag, expected in cases:
+            with self.subTest(rating=rating, master=master, e_tag=e_tag, m_tag=m_tag):
+                self.assertEqual(
+                    format_content_tag(
+                        content_rating=rating,
+                        is_apple_digital_master=master,
+                        explicit_tag=e_tag,
+                        clean_tag=c_tag,
+                        apple_master_tag=m_tag,
+                    ),
+                    expected,
+                )
+
+        for bad in ('a/b', 'a\\b', '..', '.', 'bad\nline'):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                validate_template_tag(bad, option='explicit_tag')
+
+        # Album folder uses album-level rating/master so all tracks stay in one folder,
+        # while filenames use track-level rating/master and strip empty trailing spaces.
+        explicit_track = CatalogTrack(
+            adam_id='1', title='Wild Song', artist='Band X', album='Hot Album', album_artist='Band X',
+            track_number=1, disc_number=1, content_rating='explicit', is_apple_digital_master=True,
+            album_content_rating='explicit', album_is_apple_digital_master=True,
+        )
+        regular_track = CatalogTrack(
+            adam_id='2', title='Calm Interlude', artist='Band X', album='Hot Album', album_artist='Band X',
+            track_number=2, disc_number=1, content_rating='', is_apple_digital_master=False,
+            album_content_rating='explicit', album_is_apple_digital_master=True,
+        )
+        for tr in (explicit_track, regular_track):
+            self.assertEqual(
+                format_dir_name(tr, template='{album_artist}/{album} {tag}'),
+                'Band X/Hot Album [M] [E]',
+            )
+            self.assertEqual(
+                format_dir_name(tr, template='{album_artist}/{album} {tag}', apple_master_tag=''),
+                'Band X/Hot Album [E]',
+            )
+        self.assertEqual(
+            format_track_filename(explicit_track, template='{disc}-{track:02d} {title} {tag}'),
+            '1-01 Wild Song [M] [E].m4a',
+        )
+        self.assertEqual(
+            format_track_filename(regular_track, template='{disc}-{track:02d} {title} {tag}'),
+            '1-02 Calm Interlude.m4a',
+        )
+        # Empty {tag} strips dangling dash separators in folders and collapses duplicate dashes in filenames.
+        self.assertEqual(
+            format_dir_name(explicit_track, template='{album} - {tag}', explicit_tag='', apple_master_tag=''),
+            'Hot Album',
+        )
+        self.assertEqual(
+            format_track_filename(
+                explicit_track,
+                template='{album} - {tag} - {artist}',
+                explicit_tag='',
+                apple_master_tag='',
+            ),
+            'Hot Album - Band X.m4a',
+        )
+
+        # Playlist folders suppress {tag} so tracks with mixed ratings share one playlist folder.
+        self.assertEqual(
+            _track_output_dir(
+                Path('downloads'), explicit_track, 'playlist', is_default=True,
+                playlist_dir_template='playlists/{playlist} {tag}', playlist_name='Daily Mix',
+            ),
+            Path('downloads') / 'playlists' / 'Daily Mix',
+        )
+
+        # Config and CLI both accept empty string to disable individual badges.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / 'hiro.toml'
+            cfg.write_text(
+                '[run]\n'
+                'explicit_tag = "(Explicit)"\n'
+                'clean_tag = ""\n'
+                'apple-master-tag = ""\n',
+                encoding='utf-8',
+            )
+            vals = load_config(cfg).values_for(('run',))
+            self.assertEqual(vals['explicit_tag'], '(Explicit)')
+            self.assertEqual(vals['clean_tag'], '')
+            self.assertEqual(vals['apple_master_tag'], '')
+
+        args = cli.build_parser().parse_args([
+            'run', '--explicit-tag', '', '--clean-tag', '[Clean]', '--apple-master-tag', '',
+            'https://music.apple.com/jp/album/demo/1',
+        ])
+        self.assertEqual(args.explicit_tag, '')
+        self.assertEqual(args.clean_tag, '[Clean]')
+        self.assertEqual(args.apple_master_tag, '')
+
+    def test_stream_template_rank_and_collection_tag_selection(self) -> None:
+        from types import SimpleNamespace
+        from hiro.m3u8 import Variant
+        from hiro.urls import select_collection_stream_tags, stream_template_rank, stream_template_tags
+
+        alac_16_44 = Variant(uri='a.m3u8', bandwidth=1000000, codecs='alac', audio='audio-alac-stereo-44100-16')
+        alac_24_44 = Variant(uri='b.m3u8', bandwidth=1500000, codecs='alac', audio='audio-alac-stereo-44100-24')
+        alac_24_48 = Variant(uri='c.m3u8', bandwidth=1800000, codecs='alac', audio='audio-alac-stereo-48000-24')
+        alac_24_96 = Variant(uri='d.m3u8', bandwidth=3600000, codecs='alac', audio='audio-alac-stereo-96000-24')
+        atmos_768 = Variant(uri='e.m3u8', bandwidth=768000, codecs='ec-3', audio='audio-atmos-2768')
+        aac_256 = Variant(uri='f.m3u8', bandwidth=256000, codecs='mp4a.40.2', audio='audio-stereo-256')
+        classic_mv = SimpleNamespace(
+            is_video=True,
+            flavor='1080p',
+            file_size=50_000_000,
+            file_extension='m4v',
+            chunks=None,
+            sinfs=(),
+            kind='music-video',
+            metadata={},
+        )
+
+        cases = [
+            (
+                'mixed_lossless_rates',
+                [(alac_24_44, None, 0), (alac_24_48, None, 0), (alac_16_44, None, 0)],
+                ('ALAC', '24-bit 48kHz'),
+            ),
+            (
+                'hires_beats_cd',
+                [(alac_24_48, None, 0), (alac_24_96, None, 0)],
+                ('ALAC', '24-bit 96kHz'),
+            ),
+            (
+                'primary_priority_beats_fallback',
+                [(atmos_768, None, 0), (alac_24_48, None, 1)],
+                ('Atmos', '768kbps'),
+            ),
+            (
+                'alac_beats_aac_fallback',
+                [(aac_256, None, 1), (alac_16_44, None, 0)],
+                ('ALAC', '16-bit 44.1kHz'),
+            ),
+            (
+                'audio_beats_bonus_video',
+                [(None, classic_mv, 0), (alac_16_44, None, 0)],
+                ('ALAC', '16-bit 44.1kHz'),
+            ),
+        ]
+        for label, entries, expected in cases:
+            with self.subTest(case=label):
+                ranked = []
+                for variant, classic_asset, cand_idx in entries:
+                    codec_tag, quality_tag = stream_template_tags(variant, classic_asset=classic_asset)
+                    rank = stream_template_rank(variant, classic_asset=classic_asset, candidate_index=cand_idx)
+                    ranked.append((rank, codec_tag, quality_tag))
+                self.assertEqual(select_collection_stream_tags(ranked), expected)
 
 
 if __name__ == '__main__':

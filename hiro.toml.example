@@ -56,11 +56,15 @@ video_quality = "best"
 #   {playlist}        Playlist title (playlists/stations)
 #   {playlist_artist} Playlist curator (playlists/stations)
 #   {playlist_index}  1-based position in playlist (filename templates only)
+#   {codec}           Selected stream codec (e.g. ALAC, Atmos, AC-3, AAC, HE-AAC); highest in album/collection for dirs, track-level for filenames
+#   {quality}         Selected stream quality (e.g. 24-bit 96kHz, 16-bit 44.1kHz, 768kbps, 256kbps); highest in album/collection for dirs, track-level for filenames
+#   {tag}             Combined content badges (e.g. "[M] [E]", "[E]", "[C]"); album-level for dirs, track-level for filenames
 
 # Subdirectory template for albums, artists, and single tracks (relative to `out`):
 # Examples:
 #   "{album_artist}/{album}"
 #   "{album_artist}/{year} - {album}"
+#   "{album_artist}/{year} - {album} {tag} [{codec} {quality}]"
 #   "{album_artist}/{year} - {album} [{label}]"
 dir_template = "{album_artist}/{album}"
 
@@ -77,6 +81,11 @@ name_template = "{disc}-{track:02d} {title}"
 
 # Filename template for playlist downloads:
 playlist_name_template = "{playlist_index:02d}. {artist} - {title}"
+
+# Content badges expanded by the {tag} placeholder (set any entry to "" to disable it):
+explicit_tag = "[E]"
+clean_tag = "[C]"
+apple_master_tag = "[M]"
 
 # ---------------------------------------------------------------------------
 # Metadata, lyrics, artwork, and container output

@@ -98,19 +98,9 @@ def _invert_mat8(cols: list[int] | tuple[int, ...]) -> list[int]:
 class ClassicSinf2AndAlgebraTests(unittest.TestCase):
     def test_classic_vm_bundle_available_and_loadable(self) -> None:
         self.assertTrue(classic.is_classic_vm_available())
-        bundle = classic._load_bundle()
-        for name in (
-            "r54_vm_insns.bin",
-            "r54_vm_vreginit.bin",
-            "r54_vm_ro_14a630.bin",
-            "r54_vm_ro_277890.bin",
-            "r2_audio_vm_vreginit.bin",
-            "r5_dataimg.bin",
-            "r5_dataimg.json",
-            "r2_vm_gen.py",
-        ):
-            self.assertIn(name, bundle)
-            self.assertGreater(len(bundle[name]), 0)
+        self.assertFalse((Path(classic.__file__).resolve().parent / "data" / "classic_vm.xz").exists())
+        for removed in ("_load_bundle", "_get_audio_runtime", "_FastAudioVM"):
+            self.assertFalse(hasattr(classic, removed))
 
     def test_iv_from_sinf2_uses_last_marker_and_rejects_invalid(self) -> None:
         first_iv = bytes(range(16))
@@ -189,10 +179,11 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         seed_a = bytes((0x30 + i) & 0xFF for i in range(384))
         seed_b = bytes((0x60 + i) & 0xFF for i in range(384))
         d98_a, steps = classic._run_video_vm(sinf_iv, sinf_body, seed=seed_a)
+        d98_a_512, steps_512 = classic._run_video_vm(sinf_iv, sinf_body, d80=seed_a + bytes(128))
         d98_b, _steps_b = classic._run_video_vm(sinf_iv, sinf_body, seed=seed_b)
-        self.assertGreater(steps, 100_000)
-        self.assertEqual(len(d98_a), 320)
-        self.assertEqual(len(d98_b), 320)
+        self.assertEqual((len(d98_a), len(d98_b), steps, steps_512), (320, 320, 0, 0))
+        self.assertEqual(d98_a, d98_a_512)
+        self.assertEqual(classic._run_video_vm(sinf_iv, sinf_body, seed=seed_a)[0], d98_a)
         self.assertNotEqual(d98_a, d98_b)
         with mock.patch.object(classic, "_MEDIA_D80", None):
             with self.assertRaises(MediaError):
@@ -204,10 +195,12 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         seed_a = bytes((0x30 + i) & 0xFF for i in range(384))
         seed_b = bytes((0x60 + i) & 0xFF for i in range(384))
         rk88_a, steps = classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_a)
+        rk88_a_512, steps_512 = classic._run_audio_vm(sinf_iv, sinf_body, d80=seed_a + bytes(128))
         rk88_b, _steps_b = classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_b)
-        self.assertGreater(steps, 100_000)
-        self.assertEqual(len(rk88_a), 88)
-        self.assertEqual(len(rk88_b), 88)
+        self.assertEqual((len(rk88_a), len(rk88_b), steps, steps_512), (88, 88, 0, 0))
+        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk88_a))
+        self.assertEqual(rk88_a, rk88_a_512)
+        self.assertEqual(classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_a)[0], rk88_a)
         self.assertNotEqual(rk88_a, rk88_b)
         with mock.patch.object(classic, "_MEDIA_D80", None):
             with self.assertRaises(MediaError):
@@ -321,11 +314,22 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         with self.assertRaises(MediaError):
             classic.derive_audio_key_iv(b_vid)
 
-    def test_bundle_contains_vm3_text_runtime(self) -> None:
-        vreg, segs, run_vm = classic._get_text_runtime()
-        self.assertEqual(len(vreg), classic._TEXT_VREG_LEN)
-        self.assertEqual(len(segs), 3)
-        self.assertTrue(callable(run_vm))
+    def test_text_vm_uses_explicit_synthetic_seed(self) -> None:
+        sinf_iv = bytes((i * 7 + 3) & 0xFF for i in range(16))
+        sinf_body = bytes((i * 11 + 5) & 0xFF for i in range(320))
+        seed_a = bytes((i * 19 + 7) & 0xFF for i in range(384))
+        seed_b = bytes((i * 23 + 13) & 0xFF for i in range(384))
+        rk_a, steps_a = classic._run_text_vm(sinf_iv, sinf_body, seed=seed_a)
+        rk_a_512, steps_512 = classic._run_text_vm(sinf_iv, sinf_body, d80=seed_a + bytes(128))
+        rk_b, _steps_b = classic._run_text_vm(sinf_iv, sinf_body, seed=seed_b)
+        self.assertEqual((len(rk_a), len(rk_b), steps_a, steps_512), (88, 88, 0, 0))
+        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk_a))
+        self.assertEqual(rk_a, rk_a_512)
+        self.assertEqual(classic._run_text_vm(sinf_iv, sinf_body, seed=seed_a)[0], rk_a)
+        self.assertNotEqual(rk_a, rk_b)
+        with mock.patch.object(classic, "_MEDIA_D80", None):
+            with self.assertRaises(MediaError):
+                classic._run_text_vm(sinf_iv, sinf_body)
 
     def test_b1_dev_sinf2_three_track_regression(self) -> None:
         sample_dir = Path(__file__).resolve().parents[1] / "dev" / "tmp" / "B1-sinfs"

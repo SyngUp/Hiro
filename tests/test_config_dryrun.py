@@ -612,6 +612,204 @@ class DryRunAndListVariantsTests(unittest.TestCase):
         self.assertEqual(variants[0]["quality_tier"], "aac")
         self.assertIs(variants[0]["selected"], False)
 
+    def test_dry_run_resolves_codec_and_quality_in_dir_template(self) -> None:
+        aac_only_master = "\n".join([
+            "#EXTM3U",
+            '#EXT-X-STREAM-INF:BANDWIDTH=266256,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"',
+            "aac.m3u8",
+        ])
+        cases = [
+            ("hi-res", None, MULTI_VARIANT_MASTER, "Demo Artist/Demo Album [ALAC 24-bit 96kHz]/1-01 First Song.m4a"),
+            ("atmos", None, MULTI_VARIANT_MASTER, "Demo Artist/Demo Album [Atmos 768kbps]/1-01 First Song.m4a"),
+            ("alac", "alac,aac", aac_only_master, "Demo Artist/Demo Album [AAC 256kbps]/1-01 First Song.m4a"),
+        ]
+        for quality, priority, master_text, expected_rel in cases:
+            with self.subTest(quality=quality, priority=priority), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state_dir = root / "state"
+                out_dir = root / "out"
+                state_dir.mkdir()
+                world = _InspectWorld(master_text=master_text)
+                stub_rt = _make_fake_runtime(state_dir, world)
+                out_buf = io.StringIO()
+                argv = [
+                    "run",
+                    "https://music.apple.com/us/album/demo/999",
+                    "--tracks", "1",
+                    "-o", str(out_dir),
+                    "--state", str(state_dir),
+                    "--quality", quality,
+                    "--dir-template", "{album_artist}/{album} [{codec} {quality}]",
+                    "--dry-run",
+                ]
+                if priority is not None:
+                    argv.extend(["--quality-priority", priority])
+                with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(argv)
+                self.assertEqual(rc, 0)
+                payload = json.loads(out_buf.getvalue())
+                self.assertEqual(Path(payload["tracks"][0]["output"]), out_dir / Path(expected_rel))
+                self.assertFalse(out_dir.exists())
+
+    def test_dry_run_resolves_content_tag_with_custom_badge_flags(self) -> None:
+        class _RatedInspectWorld(_InspectWorld):
+            def __call__(self, url: str, body: bytes, headers: dict, method: str):
+                if "/v1/catalog/" in url and "/albums/999" in url:
+                    doc = {
+                        "data": [{
+                            "id": "999",
+                            "type": "albums",
+                            "attributes": {
+                                "name": "Demo Album",
+                                "artistName": "Demo Artist",
+                                "trackCount": 2,
+                                "contentRating": "explicit",
+                                "isMasteredForItunes": True,
+                            },
+                            "relationships": {
+                                "tracks": {
+                                    "data": [
+                                        {
+                                            "id": "101",
+                                            "type": "songs",
+                                            "attributes": {
+                                                "name": "First Song",
+                                                "artistName": "Demo Artist",
+                                                "albumName": "Demo Album",
+                                                "trackNumber": 1,
+                                                "discNumber": 1,
+                                                "contentRating": "explicit",
+                                                "isAppleDigitalMaster": True,
+                                            },
+                                        },
+                                        {
+                                            "id": "102",
+                                            "type": "songs",
+                                            "attributes": {
+                                                "name": "Clean Interlude",
+                                                "artistName": "Demo Artist",
+                                                "albumName": "Demo Album",
+                                                "trackNumber": 2,
+                                                "discNumber": 1,
+                                                "contentRating": "clean",
+                                                "isAppleDigitalMaster": False,
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
+                        }],
+                    }
+                    return _FakeResp(200, json.dumps(doc).encode("utf-8"))
+                return super().__call__(url, body, headers, method)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            out_dir = root / "out"
+            state_dir.mkdir()
+            stub_rt = _make_fake_runtime(state_dir, _RatedInspectWorld())
+            out_buf = io.StringIO()
+            with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main([
+                    "run",
+                    "https://music.apple.com/us/album/demo/999",
+                    "-o", str(out_dir),
+                    "--state", str(state_dir),
+                    "--dir-template", "{album_artist}/{album} {tag} [{codec}]",
+                    "--name-template", "{disc}-{track:02d} {title} {tag}",
+                    "--apple-master-tag", "",
+                    "--dry-run",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out_buf.getvalue())
+        self.assertEqual(
+            Path(payload["tracks"][0]["output"]),
+            out_dir / "Demo Artist" / "Demo Album [E] [ALAC]" / "1-01 First Song [E].m4a",
+        )
+        self.assertEqual(
+            Path(payload["tracks"][1]["output"]),
+            out_dir / "Demo Artist" / "Demo Album [E] [ALAC]" / "1-02 Clean Interlude [C].m4a",
+        )
+
+    def test_dry_run_unifies_mixed_quality_album_folder_and_preserves_track_filenames(self) -> None:
+        masters = {
+            "101": '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000,CODECS="alac",AUDIO="audio-alac-stereo-44100-24"\nv.m3u8',
+            "102": '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,CODECS="alac",AUDIO="audio-alac-stereo-48000-24"\nv.m3u8',
+            "103": '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS="alac",AUDIO="audio-alac-stereo-44100-16"\nv.m3u8',
+        }
+
+        class _MixedInspectWorld(_InspectWorld):
+            def __call__(self, url: str, body: bytes, headers: dict, method: str = "GET"):
+                if "amp-api.music.apple.com" in url and "/albums/" in url:
+                    doc = {
+                        "data": [{
+                            "id": "999",
+                            "attributes": {
+                                "name": "Demo Album",
+                                "artistName": "Demo Artist",
+                                "contentRating": "explicit",
+                            },
+                            "relationships": {
+                                "tracks": {
+                                    "data": [
+                                        {"id": "101", "type": "songs", "attributes": {"name": "One", "artistName": "Demo Artist", "albumName": "Demo Album", "trackNumber": 1, "discNumber": 1}},
+                                        {"id": "102", "type": "songs", "attributes": {"name": "Two", "artistName": "Demo Artist", "albumName": "Demo Album", "trackNumber": 2, "discNumber": 1}},
+                                        {"id": "103", "type": "songs", "attributes": {"name": "Three", "artistName": "Demo Artist", "albumName": "Demo Album", "trackNumber": 3, "discNumber": 1}},
+                                    ],
+                                },
+                            },
+                        }],
+                    }
+                    return _FakeResp(200, json.dumps(doc).encode("utf-8"))
+                if url.endswith("/subPlaybackDispatch"):
+                    req_doc = plistlib.loads(body)
+                    adam_id = str(req_doc.get("salableAdamId"))
+                    doc = {
+                        "status": 0,
+                        "songList": [{
+                            "songId": int(adam_id),
+                            "mp-hls-playlist-url": f"https://cdn.example/{adam_id}/master.m3u8",
+                            "metadata": {"itemName": f"Track {adam_id}", "artistName": "Demo Artist"},
+                        }],
+                    }
+                    return _FakeResp(200, plistlib.dumps(doc))
+                if url.endswith("/master.m3u8"):
+                    adam_id = url.rstrip("/").split("/")[-2]
+                    if adam_id in masters:
+                        return _FakeResp(200, masters[adam_id].encode("utf-8"))
+                return super().__call__(url, body, headers, method)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            out_dir = root / "out"
+            state_dir.mkdir()
+            stub_rt = _make_fake_runtime(state_dir, _MixedInspectWorld())
+            out_buf = io.StringIO()
+            with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main([
+                    "run",
+                    "https://music.apple.com/us/album/demo/999",
+                    "-o", str(out_dir),
+                    "--state", str(state_dir),
+                    "--dir-template", "{album_artist}/{album} [{quality}] {tag}",
+                    "--name-template", "{disc}-{track:02d} {title} [{quality}]",
+                    "--dry-run",
+                ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(out_buf.getvalue())
+        expected_dir = out_dir / "Demo Artist" / "Demo Album [24-bit 48kHz] [E]"
+        self.assertEqual(Path(payload["output_dir"]), expected_dir)
+        self.assertEqual(
+            [Path(t["output"]) for t in payload["tracks"]],
+            [
+                expected_dir / "1-01 One [24-bit 44.1kHz].m4a",
+                expected_dir / "1-02 Two [24-bit 48kHz].m4a",
+                expected_dir / "1-03 Three [16-bit 44.1kHz].m4a",
+            ],
+        )
+
     def test_print_json_survives_non_utf8_legacy_stdout(self) -> None:
         raw = io.BytesIO()
         wrapped = io.TextIOWrapper(raw, encoding="gbk", errors="strict")

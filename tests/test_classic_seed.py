@@ -190,23 +190,19 @@ class AccountMaterialTests(unittest.TestCase):
             self.assertEqual(iv, bytes(16))
 
         sub_sinf2 = _make_pkcs7_sinf2(fourcc=b"c608", track_type=0x23, key_id=_KEY_ID)
-        seen_slot: list[bytes] = []
+        seen_seed: list[bytes | None] = []
 
-        def _fake_text_vm(machine, *, entry, max_steps):
-            seen_slot.append(bytes(machine.slots["d80"][:512]))
-            for i in range(88):
-                machine.rk[i] = i
-            return entry, 1
+        def _fake_text_vm(sinf_iv, sinf_body, *, max_steps=10_000_000, seed=None):
+            seen_seed.append(seed)
+            return list(range(88)), 0
 
-        with mock.patch.object(classic, "_get_text_runtime", return_value=((0,) * classic._TEXT_VREG_LEN, (), _fake_text_vm)), \
+        with mock.patch.object(classic, "_run_text_vm", side_effect=_fake_text_vm), \
              mock.patch.object(classic, "_decode_text_rk88", return_value=b"T" * 16), \
              mock.patch.object(classic_seed, "resolve_seed_for_sinf2", return_value=b"\x7c" * 384):
             tkey, tiv, _tsteps = classic.derive_text_key_iv(sub_sinf2)
             self.assertEqual(tkey, b"T" * 16)
             self.assertEqual(tiv, bytes(range(16)))
-            expected = bytearray(512)
-            classic._fill_audio_d80_slot(expected, b"\x7c" * 384)
-            self.assertEqual(seen_slot[0], bytes(expected))
+            self.assertEqual(seen_seed, [b"\x7c" * 384])
 
     def test_seed_context_isolation_and_concurrent_cache(self) -> None:
         sinf2 = _sinf2_with_metadata(_KEY_ID, _UID_VIDEO)

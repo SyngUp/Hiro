@@ -10,11 +10,11 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol, cast
-from urllib.parse import urlparse
+from typing import Any, Callable, Protocol, cast
+from urllib.parse import urljoin, urlparse
 
 from .backends import get_backend
 from .backends.port import (
@@ -123,7 +123,10 @@ from .subplayback import (
 from . import subplayback as subplayback_mod
 from .tokens import scrape_developer_token
 from .urls import (
+    DEFAULT_APPLE_MASTER_TAG,
+    DEFAULT_CLEAN_TAG,
     DEFAULT_DIR_TEMPLATE,
+    DEFAULT_EXPLICIT_TAG,
     DEFAULT_NAME_TEMPLATE,
     DEFAULT_PLAYLIST_DIR_TEMPLATE,
     DEFAULT_PLAYLIST_NAME_TEMPLATE,
@@ -134,12 +137,18 @@ from .urls import (
     parse_link,
     parse_track_selection,
     sanitize_filename,
+    select_collection_stream_tags,
     select_tracks,
+    stream_template_rank,
+    stream_template_tags,
+    template_uses_deferred_fields,
+    template_uses_stream_fields,
     validate_dir_template,
     validate_disc_dir_template,
     validate_name_template,
     validate_quality,
     validate_quality_priority,
+    validate_template_tag,
     validate_video_quality,
 )
 
@@ -337,6 +346,25 @@ def _run_lock(ctx: dict, name: str):
     if name not in ctx:
         return ctx.setdefault(name, threading.Lock())
     return ctx[name]
+
+
+@dataclass
+class _PrefetchedTrackStream:
+    """Cached dispatch/variant selection from resolving shared directory stream tags."""
+
+    quality: str
+    candidate_index: int
+    codec_tag: str
+    quality_tag: str
+    rank: tuple[int, ...]
+    source: str
+    doc: dict | None = None
+    cdn_headers: dict[str, str] = field(default_factory=dict)
+    classic_assets: tuple[Any, ...] = ()
+    master_url: str = ''
+    variant: Any = None
+    variant_url: str = ''
+    sbsync_packet: bytes | None = None
 
 
 @dataclass
@@ -1147,13 +1175,298 @@ class Runtime:
             if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
                 clock.offset = saved_offset
 
-    def _execute_track_with_fallback(self, ctx: dict, *, quality: str, quality_priority, **kwargs):
+    def _prefetch_track_stream(
+        self,
+        ctx: dict,
+        *,
+        link: StoreLink,
+        adam_id: str,
+        quality: str,
+        quality_priority,
+        video_quality: str = 'best',
+    ) -> _PrefetchedTrackStream:
+        """Resolve a track's stream variant without downloading segments, for reuse later."""
+        candidates = _quality_candidates(quality, quality_priority)
+        normalized_source = ctx['normalized_source']
+        store_profile = ctx['store_profile']
+        traced_http = ctx['traced_http']
+        client = ctx['client']
+
+        def _select_from_master(master_url: str, headers: dict[str, str]):
+            response = traced_http(master_url, b'', dict(headers), 'GET')
+            if response.status != 200:
+                raise PlaylistError('master playlist HTTP %d' % response.status)
+            master = playlist_mod.parse_master(response.text())
+            chosen_variant = None
+            chosen_quality = candidates[0]
+            chosen_index = 0
+            last_err: PlaylistError | None = None
+            for cand_idx, cand_q in enumerate(candidates):
+                try:
+                    cand_variant = master.by_quality(cand_q)
+                except PlaylistError as exc:
+                    last_err = exc
+                    continue
+                if cand_variant is not None:
+                    chosen_variant = cand_variant
+                    chosen_quality = cand_q
+                    chosen_index = cand_idx
+                    break
+            if chosen_variant is None:
+                if last_err is not None:
+                    raise last_err
+                raise PlaylistError('no variant matches the requested quality', quality=candidates[-1])
+            return chosen_quality, chosen_index, chosen_variant, urljoin(master_url, chosen_variant.uri)
+
+        amd_retried = False
+        while True:
+            session = ctx['session']
+            if normalized_source == 'subplayback':
+                cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
+                cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
+                cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
+                if cookie_hdr:
+                    cdn_headers['Cookie'] = cookie_hdr
+                seed_ctx = self.classic_seed_ctx
+                need_subkeybag = (
+                    seed_ctx is not None
+                    and not seed_ctx.has_account_material
+                    and seed_ctx.fallback_seed is None
+                )
+                is_music_video = link.kind in ('music-video', 'music-videos')
+                bootstrap_keybag = need_subkeybag and is_music_video
+                try:
+                    doc, sbsync_packet = self._call_dispatch(
+                        client, session, store_profile, adam_id,
+                        bootstrap=bootstrap_keybag,
+                    )
+                    if not amd_retried and is_amd_clock_retryable(doc):
+                        amd_retried = True
+                        _log.warning(
+                            'dispatch: AMD-Action refusal ({}) for id={}; retrying once with synced clock',
+                            doc.get('customerMessage') or 'AMD-Action',
+                            adam_id,
+                        )
+                        doc, sbsync_packet = self._call_dispatch(
+                            client, session, store_profile, adam_id,
+                            bootstrap=bootstrap_keybag,
+                        )
+                except (PlaylistError, FpsError) as exc:
+                    failure_info = classify_session_failure(error=exc)
+                    if failure_info is not None:
+                        if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                            continue
+                    raise
+                hls_url = dispatch_hls_playlist_url(doc)
+                classic_assets = dispatch_classic_assets(doc)
+                if classic_assets and (is_music_video or not hls_url):
+                    from .classic import select_classic_asset
+                    prefer_video = is_music_video or any(a.is_video for a in classic_assets)
+                    asset = select_classic_asset(classic_assets, video_quality=video_quality, prefer_video=prefer_video)
+                    codec_tag, quality_tag = stream_template_tags(classic_asset=asset)
+                    rank = stream_template_rank(classic_asset=asset, candidate_index=0)
+                    return _PrefetchedTrackStream(
+                        quality=candidates[0],
+                        candidate_index=0,
+                        codec_tag=codec_tag,
+                        quality_tag=quality_tag,
+                        rank=rank,
+                        source=normalized_source,
+                        doc=doc,
+                        cdn_headers=cdn_headers,
+                        classic_assets=tuple(classic_assets),
+                        sbsync_packet=sbsync_packet,
+                    )
+                try:
+                    master_url = dispatch_playlist_url(doc)
+                except PlaylistError as error:
+                    failure_info = classify_session_failure(doc=doc)
+                    if failure_info is not None:
+                        if self._handle_session_expired(ctx, failure_info, source_error=error, failed_session=session):
+                            continue
+                    default_msg = str(error.args[0]) if error.args else 'subPlaybackDispatch returned no playlist URL'
+                    msg, detail = format_dispatch_failure(doc, default_message=default_msg)
+                    if msg != default_msg or detail:
+                        merged_detail = {**error.detail, **detail}
+                        raise PlaylistError(msg, **merged_detail) from error
+                    raise
+                chosen_quality, chosen_index, variant, variant_url = _select_from_master(master_url, cdn_headers)
+                codec_tag, quality_tag = stream_template_tags(variant)
+                rank = stream_template_rank(variant, candidate_index=chosen_index)
+                return _PrefetchedTrackStream(
+                    quality=chosen_quality,
+                    candidate_index=chosen_index,
+                    codec_tag=codec_tag,
+                    quality_tag=quality_tag,
+                    rank=rank,
+                    source=normalized_source,
+                    doc=doc,
+                    cdn_headers=cdn_headers,
+                    master_url=master_url,
+                    variant=variant,
+                    variant_url=variant_url,
+                )
+
+            try:
+                clock = getattr(self, 'clock', None)
+                saved_offset = getattr(clock, 'offset', None)
+                try:
+                    developer_token = ctx.get('developer_token') or request_developer_token(
+                        client, session, _LoggingHttpProxy(self.http),
+                    )
+                finally:
+                    if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
+                        clock.offset = saved_offset
+                ctx['developer_token'] = developer_token
+                media_token = request_media_user_token(client, session, developer_token, self.clock.now())
+                ctx['media_user_token'] = media_token
+                master_url = request_master_playlist(
+                    traced_http, developer_token, media_token, adam_id, self.user_agent,
+                )
+            except (FpsError, PlaylistError) as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None:
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                        continue
+                raise
+            chosen_quality, chosen_index, variant, variant_url = _select_from_master(master_url, {})
+            codec_tag, quality_tag = stream_template_tags(variant)
+            rank = stream_template_rank(variant, candidate_index=chosen_index)
+            return _PrefetchedTrackStream(
+                quality=chosen_quality,
+                candidate_index=chosen_index,
+                codec_tag=codec_tag,
+                quality_tag=quality_tag,
+                rank=rank,
+                source=normalized_source,
+                master_url=master_url,
+                variant=variant,
+                variant_url=variant_url,
+            )
+
+    def _prefetch_dir_group_tags(
+        self,
+        ctx: dict,
+        items: list[tuple[int, StoreLink, str, tuple[Any, ...] | None, bool]],
+        *,
+        quality: str,
+        quality_priority,
+        video_quality: str = 'best',
+        song_concurrency: int = 4,
+        lease: bool = False,
+    ) -> tuple[dict[tuple[Any, ...], tuple[str, str]], dict[int, _PrefetchedTrackStream]]:
+        """Resolve one shared ``(codec, quality)`` per multi-track folder group."""
+        group_counts: dict[tuple[Any, ...], int] = {}
+        for _pos, _link, _adam_id, group_key, needs_dir_stream in items:
+            if needs_dir_stream and group_key is not None:
+                group_counts[group_key] = group_counts.get(group_key, 0) + 1
+        work = [
+            (pos, track_link, adam_id, group_key)
+            for pos, track_link, adam_id, group_key, needs_dir_stream in items
+            if needs_dir_stream and group_key is not None and group_counts.get(group_key, 0) > 1
+        ]
+        if not work:
+            return {}, {}
+
+        def _probe(pos: int, track_link: StoreLink, adam_id: str, group_key: tuple[Any, ...]):
+            if lease:
+                self._renew_lease_if_needed(ctx)
+            try:
+                stream = self._prefetch_track_stream(
+                    ctx,
+                    link=track_link,
+                    adam_id=adam_id,
+                    quality=quality,
+                    quality_priority=quality_priority,
+                    video_quality=video_quality,
+                )
+            except Exception as exc:  # noqa: BLE001 - individual track errors surface in the main run
+                _log.debug('prefetch: id={} skipped ({})', adam_id, exc)
+                return pos, group_key, None
+            return pos, group_key, stream
+
+        probed: list[tuple[int, tuple[Any, ...], _PrefetchedTrackStream | None]] = []
+        if lease or song_concurrency <= 1 or len(work) <= 1:
+            for entry in work:
+                probed.append(_probe(*entry))
+        else:
+            from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+            jobs = iter(work)
+            ordered_results: list[tuple[int, tuple[Any, ...], _PrefetchedTrackStream | None] | None] = [None] * len(work)
+            pending: dict[Future, int] = {}
+            pool = ThreadPoolExecutor(max_workers=song_concurrency, thread_name_prefix='hiro-probe')
+            try:
+                idx_counter = 0
+                while True:
+                    while len(pending) < song_concurrency:
+                        job = next(jobs, None)
+                        if job is None:
+                            break
+                        pending[pool.submit(_probe, *job)] = idx_counter
+                        idx_counter += 1
+                    if not pending:
+                        break
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        ordered_results[pending.pop(future)] = future.result()
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+            probed = [item for item in ordered_results if item is not None]
+
+        prefetched_by_pos: dict[int, _PrefetchedTrackStream] = {}
+        candidates_by_group: dict[tuple[Any, ...], list[tuple[tuple[int, ...], str, str]]] = {}
+        for pos, group_key, stream in probed:
+            if stream is None:
+                continue
+            prefetched_by_pos[pos] = stream
+            candidates_by_group.setdefault(group_key, []).append(
+                (stream.rank, stream.codec_tag, stream.quality_tag)
+            )
+        dir_group_tags: dict[tuple[Any, ...], tuple[str, str]] = {}
+        for group_key, group_candidates in candidates_by_group.items():
+            chosen = select_collection_stream_tags(group_candidates)
+            if chosen[0] or chosen[1]:
+                dir_group_tags[group_key] = chosen
+        return dir_group_tags, prefetched_by_pos
+
+    def _execute_track_with_fallback(
+        self,
+        ctx: dict,
+        *,
+        quality: str,
+        quality_priority,
+        prefetched: _PrefetchedTrackStream | None = None,
+        **kwargs,
+    ):
         """Execute a single track, falling back through the validated quality-priority chain."""
         candidates = _quality_candidates(quality, quality_priority)
+        start_index = 0
+        if (
+            prefetched is not None
+            and prefetched.source == ctx.get('normalized_source')
+            and 0 <= prefetched.candidate_index < len(candidates)
+            and candidates[prefetched.candidate_index] == prefetched.quality
+        ):
+            start_index = prefetched.candidate_index
+            if start_index > 0:
+                _log.warning(
+                    'quality {} unavailable; falling back to {}',
+                    candidates[0],
+                    candidates[start_index],
+                )
+        else:
+            prefetched = None
         last_error: PlaylistError | None = None
-        for index, candidate in enumerate(candidates):
+        for index in range(start_index, len(candidates)):
+            candidate = candidates[index]
             try:
-                result = self._execute_single_track(ctx, quality=candidate, **kwargs)
+                result = self._execute_single_track(
+                    ctx,
+                    quality=candidate,
+                    prefetched=prefetched if index == start_index else None,
+                    **kwargs,
+                )
             except PlaylistError as exc:
                 last_error = exc
                 if index + 1 < len(candidates) and 'quality' in getattr(exc, 'detail', {}):
@@ -1449,6 +1762,7 @@ class Runtime:
         artwork_format: str = DEFAULT_ARTWORK_FORMAT,
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
+        target_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None,
     ) -> dict | None:
         """Try each Classic asset in fallback order; return None to let the caller use HLS."""
         from .classic import order_classic_assets
@@ -1477,6 +1791,7 @@ class Runtime:
                     artwork_format=artwork_format,
                     faststart=faststart,
                     concurrency=concurrency,
+                    target_resolver=target_resolver,
                 )
             except MediaError as exc:
                 last_error = exc
@@ -1518,6 +1833,7 @@ class Runtime:
         faststart: bool = True,
         concurrency: int = DEFAULT_CONCURRENCY,
         asset: Any = None,
+        target_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None,
     ) -> dict:
         from .classic import derive_asset_keys, describe_classic_asset, select_classic_asset
         traced_http = ctx['traced_http']
@@ -1585,11 +1901,16 @@ class Runtime:
             artwork_size=artwork_size,
             artwork_format=artwork_format,
         )
+        resolved_target = target
+        if target_resolver is not None:
+            codec_tag, quality_tag = stream_template_tags(classic_asset=asset)
+            resolved_target = target_resolver(codec_tag, quality_tag, merged_track)
+            resolved_target.parent.mkdir(parents=True, exist_ok=True)
         path, classic_info = download_and_decrypt_classic(
             traced_http,
             asset,
             keys_by_track,
-            target,
+            resolved_target,
             headers=cdn_headers,
             overwrite=overwrite,
             metadata=_enrich_track_metadata(media_meta, merged_track, adam_id),
@@ -1705,6 +2026,8 @@ class Runtime:
         concurrency: int = DEFAULT_CONCURRENCY,
         video_quality: str = 'best',
         write_track_cover: bool = True,
+        target_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None,
+        prefetched: _PrefetchedTrackStream | None = None,
     ) -> dict:
         outputs = outputs or _media_outputs(ctx)
         if not write_track_cover:
@@ -1713,18 +2036,21 @@ class Runtime:
         store_profile = ctx['store_profile']
         traced_http = ctx['traced_http']
         client = ctx['client']
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if target_resolver is None:
+            target.parent.mkdir(parents=True, exist_ok=True)
 
+        active_prefetched = prefetched
         amd_retried = False
         while True:
             session = ctx['session']
+            cur_prefetched = (
+                active_prefetched
+                if (active_prefetched is not None and active_prefetched.source == normalized_source)
+                else None
+            )
+            active_prefetched = None
+            using_prefetched = cur_prefetched is not None
             if normalized_source == 'subplayback':
-                cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
-                cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
-                cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
-                if cookie_hdr:
-                    cdn_headers['Cookie'] = cookie_hdr
-
                 seed_ctx = self.classic_seed_ctx
                 need_subkeybag = (
                     seed_ctx is not None
@@ -1732,29 +2058,40 @@ class Runtime:
                     and seed_ctx.fallback_seed is None
                 )
                 is_music_video = link.kind in ('music-video', 'music-videos')
-                bootstrap_keybag = need_subkeybag and is_music_video
-                try:
-                    doc, sbsync_packet = self._call_dispatch(
-                        client, session, store_profile, adam_id,
-                        bootstrap=bootstrap_keybag,
-                    )
-                    if not amd_retried and is_amd_clock_retryable(doc):
-                        amd_retried = True
-                        _log.warning(
-                            'dispatch: AMD-Action refusal ({}) for id={}; retrying once with synced clock',
-                            doc.get('customerMessage') or 'AMD-Action',
-                            adam_id,
-                        )
+                if cur_prefetched is not None and cur_prefetched.doc is not None:
+                    doc = cur_prefetched.doc
+                    cdn_headers = dict(cur_prefetched.cdn_headers)
+                    sbsync_packet = cur_prefetched.sbsync_packet
+                else:
+                    cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
+                    cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
+                    cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
+                    if cookie_hdr:
+                        cdn_headers['Cookie'] = cookie_hdr
+
+                    bootstrap_keybag = need_subkeybag and is_music_video
+                    try:
                         doc, sbsync_packet = self._call_dispatch(
                             client, session, store_profile, adam_id,
                             bootstrap=bootstrap_keybag,
                         )
-                except (PlaylistError, FpsError) as exc:
-                    failure_info = classify_session_failure(error=exc)
-                    if failure_info is not None:
-                        if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
-                            continue
-                    raise
+                        if not amd_retried and is_amd_clock_retryable(doc):
+                            amd_retried = True
+                            _log.warning(
+                                'dispatch: AMD-Action refusal ({}) for id={}; retrying once with synced clock',
+                                doc.get('customerMessage') or 'AMD-Action',
+                                adam_id,
+                            )
+                            doc, sbsync_packet = self._call_dispatch(
+                                client, session, store_profile, adam_id,
+                                bootstrap=bootstrap_keybag,
+                            )
+                    except (PlaylistError, FpsError) as exc:
+                        failure_info = classify_session_failure(error=exc)
+                        if failure_info is not None:
+                            if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                                continue
+                        raise
                 hls_url = dispatch_hls_playlist_url(doc)
                 classic_assets = dispatch_classic_assets(doc)
                 if classic_assets and (is_music_video or not hls_url):
@@ -1782,23 +2119,34 @@ class Runtime:
                         artwork_format=artwork_format,
                         faststart=faststart,
                         concurrency=concurrency,
+                        target_resolver=target_resolver,
                     )
                     if classic_result is not None:
                         return classic_result
                 certificate, cert_info = self._ensure_run_certificate(ctx)
-                try:
-                    master_url = dispatch_playlist_url(doc)
-                except PlaylistError as error:
-                    failure_info = classify_session_failure(doc=doc)
-                    if failure_info is not None:
-                        if self._handle_session_expired(ctx, failure_info, source_error=error, failed_session=session):
-                            continue
-                    default_msg = str(error.args[0]) if error.args else 'subPlaybackDispatch returned no playlist URL'
-                    msg, detail = format_dispatch_failure(doc, default_message=default_msg)
-                    if msg != default_msg or detail:
-                        merged_detail = {**error.detail, **detail}
-                        raise PlaylistError(msg, **merged_detail) from error
-                    raise
+                if (
+                    cur_prefetched is not None
+                    and cur_prefetched.variant is not None
+                    and cur_prefetched.quality == quality
+                ):
+                    master_url = cur_prefetched.master_url
+                    variant = cur_prefetched.variant
+                    variant_url = cur_prefetched.variant_url
+                else:
+                    try:
+                        master_url = dispatch_playlist_url(doc)
+                    except PlaylistError as error:
+                        failure_info = classify_session_failure(doc=doc)
+                        if failure_info is not None:
+                            if self._handle_session_expired(ctx, failure_info, source_error=error, failed_session=session):
+                                continue
+                        default_msg = str(error.args[0]) if error.args else 'subPlaybackDispatch returned no playlist URL'
+                        msg, detail = format_dispatch_failure(doc, default_message=default_msg)
+                        if msg != default_msg or detail:
+                            merged_detail = {**error.detail, **detail}
+                            raise PlaylistError(msg, **merged_detail) from error
+                        raise
+                    variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
                 disp_ckc = dispatch_content_key(doc)
                 track_title = _extract_track_title(doc)
                 _log.info(
@@ -1807,14 +2155,19 @@ class Runtime:
                     f' track={track_title!r}' if track_title else '',
                     ' (inline CKC)' if disp_ckc else '',
                 )
-                variant, variant_url = select_variant(traced_http, master_url, quality, headers=cdn_headers)
                 _log.info(
                     'master: selected {} ({}, {} kbps)',
                     quality,
                     variant.audio or variant.codecs,
                     int(variant.bandwidth // 1000),
                 )
-                media, media_info = _fetch_media_with_info(traced_http, variant_url, headers=cdn_headers)
+                try:
+                    media, media_info = _fetch_media_with_info(traced_http, variant_url, headers=cdn_headers)
+                except (PlaylistError, FpsError) as exc:
+                    if using_prefetched:
+                        _log.debug('prefetch: media fetch retry with fresh dispatch for id={} ({})', adam_id, exc)
+                        continue
+                    raise
 
                 unique_uris: list[str] = []
                 for part in (getattr(media, 'parts', ()) or ()):
@@ -1847,6 +2200,10 @@ class Runtime:
                             if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                                 relogin_retry = True
                                 break
+                        if using_prefetched:
+                            _log.debug('prefetch: CKC retry with fresh dispatch for id={} ({})', adam_id, exc)
+                            relogin_retry = True
+                            break
                         raise
                 if relogin_retry:
                     continue
@@ -1871,9 +2228,14 @@ class Runtime:
                     artwork_size=artwork_size,
                     artwork_format=artwork_format,
                 )
+                resolved_target = target
+                if target_resolver is not None:
+                    codec_tag, quality_tag = stream_template_tags(variant)
+                    resolved_target = target_resolver(codec_tag, quality_tag, merged_track)
+                    resolved_target.parent.mkdir(parents=True, exist_ok=True)
                 with segment_progress_context(part_count):
                     path = download_and_decrypt_segments(
-                        traced_http, media, primary.key, primary.iv, variant_url, target,
+                        traced_http, media, primary.key, primary.iv, variant_url, resolved_target,
                         headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
                         metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                     )
@@ -1928,37 +2290,52 @@ class Runtime:
                 }
 
             certificate, cert_info = self._ensure_run_certificate(ctx)
-            try:
-                clock = getattr(self, 'clock', None)
-                saved_offset = getattr(clock, 'offset', None)
+            if (
+                cur_prefetched is not None
+                and cur_prefetched.variant is not None
+                and cur_prefetched.quality == quality
+            ):
+                master_url = cur_prefetched.master_url
+                variant = cur_prefetched.variant
+                variant_url = cur_prefetched.variant_url
+            else:
                 try:
-                    developer_token = ctx.get('developer_token') or request_developer_token(
-                        client, session, _LoggingHttpProxy(self.http),
+                    clock = getattr(self, 'clock', None)
+                    saved_offset = getattr(clock, 'offset', None)
+                    try:
+                        developer_token = ctx.get('developer_token') or request_developer_token(
+                            client, session, _LoggingHttpProxy(self.http),
+                        )
+                    finally:
+                        if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
+                            clock.offset = saved_offset
+                    ctx['developer_token'] = developer_token
+                    media_token = request_media_user_token(client, session, developer_token, self.clock.now())
+                    ctx['media_user_token'] = media_token
+                    _log.info('dispatch: developer/media tokens acquired (id={})', adam_id)
+                    master_url = request_master_playlist(
+                        traced_http, developer_token, media_token, adam_id, self.user_agent,
                     )
-                finally:
-                    if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
-                        clock.offset = saved_offset
-                ctx['developer_token'] = developer_token
-                media_token = request_media_user_token(client, session, developer_token, self.clock.now())
-                ctx['media_user_token'] = media_token
-                _log.info('dispatch: developer/media tokens acquired (id={})', adam_id)
-                master_url = request_master_playlist(
-                    traced_http, developer_token, media_token, adam_id, self.user_agent,
-                )
-            except (FpsError, PlaylistError) as exc:
-                failure_info = classify_session_failure(error=exc)
-                if failure_info is not None:
-                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
-                        continue
-                raise
-            variant, variant_url = select_variant(traced_http, master_url, quality)
+                except (FpsError, PlaylistError) as exc:
+                    failure_info = classify_session_failure(error=exc)
+                    if failure_info is not None:
+                        if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                            continue
+                    raise
+                variant, variant_url = select_variant(traced_http, master_url, quality)
             _log.info(
                 'master: selected {} ({}, {} kbps)',
                 quality,
                 variant.audio or variant.codecs,
                 int(variant.bandwidth // 1000),
             )
-            media, media_info = _fetch_media_with_info(traced_http, variant_url)
+            try:
+                media, media_info = _fetch_media_with_info(traced_http, variant_url)
+            except (PlaylistError, FpsError) as exc:
+                if using_prefetched:
+                    _log.debug('prefetch: media fetch retry with fresh dispatch for id={} ({})', adam_id, exc)
+                    continue
+                raise
             if media.key is None:
                 raise ConfigError('media playlist has no key URI')
             part_count = len(getattr(media, 'parts', ()) or media.segments)
@@ -1976,6 +2353,9 @@ class Runtime:
                 if failure_info is not None:
                     if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                         continue
+                if using_prefetched:
+                    _log.debug('prefetch: CKC retry with fresh dispatch for id={} ({})', adam_id, exc)
+                    continue
                 raise
             _log.info('ckc: acquired 1 content key(s)')
             resolved_track = track_meta
@@ -1991,10 +2371,15 @@ class Runtime:
                 artwork_size=artwork_size,
                 artwork_format=artwork_format,
             )
+            resolved_target = target
+            if target_resolver is not None:
+                codec_tag, quality_tag = stream_template_tags(variant)
+                resolved_target = target_resolver(codec_tag, quality_tag, resolved_track)
+                resolved_target.parent.mkdir(parents=True, exist_ok=True)
             with segment_progress_context(part_count):
                 path = download_and_decrypt_segments(
                     traced_http, media, material.key, material.iv,
-                    variant_url, target, overwrite=overwrite,
+                    variant_url, resolved_target, overwrite=overwrite,
                     metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                 )
             alac_info = _finalize_alac_output(path, quality, ctx)
@@ -2053,6 +2438,9 @@ class Runtime:
             dir_template: str | None = None,
             playlist_dir_template: str | None = None,
             disc_dir_template: str | None = None,
+            explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+            clean_tag: str = DEFAULT_CLEAN_TAG,
+            apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
             default_dir_layout: bool | None = None,
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
@@ -2113,6 +2501,9 @@ class Runtime:
                 dir_template=dir_template,
                 playlist_dir_template=playlist_dir_template,
                 disc_dir_template=disc_dir_template,
+                explicit_tag=explicit_tag,
+                clean_tag=clean_tag,
+                apple_master_tag=apple_master_tag,
                 default_dir_layout=default_dir_layout,
                 fetch_lyrics=fetch_lyrics and media_outputs.embed_lyrics,
                 source=source,
@@ -2136,6 +2527,9 @@ class Runtime:
             validate_dir_template(playlist_dir_template)
         if disc_dir_template is not None:
             disc_dir_template = validate_disc_dir_template(disc_dir_template)
+        explicit_tag = validate_template_tag(explicit_tag, option='explicit_tag')
+        clean_tag = validate_template_tag(clean_tag, option='clean_tag')
+        apple_master_tag = validate_template_tag(apple_master_tag, option='apple_master_tag')
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state, source=source,
@@ -2181,18 +2575,32 @@ class Runtime:
             selected = select_tracks(collection.tracks, tracks)
             is_default_layout = (out is None) if default_dir_layout is None else bool(default_dir_layout)
             is_playlist_collection = collection.kind == 'playlist'
-            track_dirs = [
-                _track_output_dir(
-                    out_dir, track, collection.kind,
-                    is_default=is_default_layout, dir_template=dir_template,
-                    playlist_dir_template=playlist_dir_template,
-                    disc_dir_template=disc_dir_template,
-                    playlist_name=collection.title if is_playlist_collection else None,
-                )
-                for track in selected
-            ]
-            unique_dirs = list(dict.fromkeys(track_dirs))
-            summary_dir = unique_dirs[0] if len(unique_dirs) == 1 else out_dir
+            if is_playlist_collection and name_template is None:
+                track_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
+            else:
+                track_template = effective_template
+            needs_stream_tags = any(
+                template_uses_deferred_fields(tmpl)
+                for tmpl in (dir_template, playlist_dir_template, track_template)
+            )
+            track_dirs: list[Path] = []
+            if needs_stream_tags:
+                summary_dir = out_dir
+            else:
+                track_dirs = [
+                    _track_output_dir(
+                        out_dir, track, collection.kind,
+                        is_default=is_default_layout, dir_template=dir_template,
+                        playlist_dir_template=playlist_dir_template,
+                        disc_dir_template=disc_dir_template,
+                        playlist_name=collection.title if is_playlist_collection else None,
+                        explicit_tag=explicit_tag, clean_tag=clean_tag,
+                        apple_master_tag=apple_master_tag,
+                    )
+                    for track in selected
+                ]
+                unique_dirs = list(dict.fromkeys(track_dirs))
+                summary_dir = unique_dirs[0] if len(unique_dirs) == 1 else out_dir
             _log.info(
                 'catalog: {} {} ({}) -> {}/{} tracks via {}',
                 collection.kind,
@@ -2206,43 +2614,139 @@ class Runtime:
             failed: list[dict] = []
             used_names: set[str] = set()
             playlist_cover = None
-            if is_playlist_collection and selected:
+            if is_playlist_collection and selected and not needs_stream_tags:
                 playlist_cover = _write_collection_cover(
                     track_dirs[0], collection, ctx, artwork_size=artwork_size,
                     artwork_format=artwork_format, overwrite=overwrite,
                 )
-            if is_playlist_collection and name_template is None:
-                track_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
-            else:
-                track_template = effective_template
             lease_summary = None
             try:
                 if selected:
                     self._start_lease(ctx)
 
-                # Reserve filenames in catalog order, before any worker starts.
-                targets = [
-                    _unique_batch_target(
-                        track_dir, track, track_template, used_names,
-                        playlist_index=pos if is_playlist_collection else None,
+                collection_dir_tmpl = _effective_dir_template(
+                    collection.kind,
+                    is_default=is_default_layout,
+                    dir_template=dir_template,
+                    playlist_dir_template=playlist_dir_template,
+                    playlist_name=collection.title if is_playlist_collection else None,
+                )
+                collection_needs_dir_stream = template_uses_stream_fields(collection_dir_tmpl)
+                collection_group_keys = [
+                    _dir_group_key(
+                        track,
+                        collection.kind,
+                        collection_id=collection.resource_id,
                         playlist_name=collection.title if is_playlist_collection else None,
                     )
-                    for pos, (track, track_dir) in enumerate(zip(selected, track_dirs), 1)
+                    for track in selected
                 ]
+                dir_group_tags: dict[tuple[Any, ...], tuple[str, str]] = {}
+                prefetched_streams: dict[int, _PrefetchedTrackStream] = {}
+                if collection_needs_dir_stream and len(selected) > 1:
+                    probe_items = [
+                        (
+                            pos,
+                            StoreLink(
+                                kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                                resource_id=track.adam_id,
+                                storefront=collection.storefront,
+                                url=link.url,
+                                track_id=track.adam_id,
+                            ),
+                            track.adam_id,
+                            collection_group_keys[pos - 1],
+                            True,
+                        )
+                        for pos, track in enumerate(selected, 1)
+                    ]
+                    dir_group_tags, prefetched_streams = self._prefetch_dir_group_tags(
+                        ctx,
+                        probe_items,
+                        quality=quality,
+                        quality_priority=ctx.get('quality_priority', ()),
+                        video_quality=video_quality,
+                        song_concurrency=song_concurrency,
+                        lease=lease,
+                    )
 
-                if overwrite:
+                # Reserve filenames in catalog order, before any worker starts.
+                if needs_stream_tags:
+                    targets = [out_dir] * len(selected)
+                else:
+                    targets = [
+                        _unique_batch_target(
+                            track_dir, track, track_template, used_names,
+                            playlist_index=pos if is_playlist_collection else None,
+                            playlist_name=collection.title if is_playlist_collection else None,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
+                        )
+                        for pos, (track, track_dir) in enumerate(zip(selected, track_dirs), 1)
+                    ]
+
+                if overwrite and not needs_stream_tags:
                     ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
 
-                def _run_collection_item(pos, track, target):
+                def _run_collection_item(pos, track, target, *, reserve):
                     self._renew_lease_if_needed(ctx)
-                    _log.info(
-                        'track {}/{}: id={}{} -> {}',
-                        pos,
-                        len(selected),
-                        track.adam_id,
-                        f' title={track.title!r}' if track.title else '',
-                        target,
-                    )
+                    resolved_holder: list[Path] = []
+                    resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
+                    group_key = collection_group_keys[pos - 1]
+                    if needs_stream_tags:
+                        _log.info(
+                            'track {}/{}: id={}{}',
+                            pos,
+                            len(selected),
+                            track.adam_id,
+                            f' title={track.title!r}' if track.title else '',
+                        )
+
+                        def _resolve_collection_target(
+                            codec_tag: str,
+                            quality_tag: str,
+                            resolved_track: CatalogTrack | None = None,
+                        ) -> Path:
+                            naming_track = resolved_track if resolved_track is not None else track
+                            dir_codec, dir_quality = (
+                                dir_group_tags.get(group_key, (codec_tag, quality_tag))
+                                if group_key is not None
+                                else (codec_tag, quality_tag)
+                            )
+                            t_dir = _track_output_dir(
+                                out_dir, naming_track, collection.kind,
+                                is_default=is_default_layout, dir_template=dir_template,
+                                playlist_dir_template=playlist_dir_template,
+                                disc_dir_template=disc_dir_template,
+                                playlist_name=collection.title if is_playlist_collection else None,
+                                codec=dir_codec, quality=dir_quality,
+                                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                apple_master_tag=apple_master_tag,
+                            )
+                            with reserve(pos):
+                                resolved = _unique_batch_target(
+                                    t_dir, naming_track, track_template, used_names,
+                                    playlist_index=pos if is_playlist_collection else None,
+                                    playlist_name=collection.title if is_playlist_collection else None,
+                                    codec=codec_tag, quality=quality_tag,
+                                    explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                    apple_master_tag=apple_master_tag,
+                                )
+                                if overwrite:
+                                    ctx.setdefault('cover_positions', {})[resolved] = pos - 1
+                                resolved_holder.append(resolved)
+                                return resolved
+
+                        resolver = _resolve_collection_target
+                    else:
+                        _log.info(
+                            'track {}/{}: id={}{} -> {}',
+                            pos,
+                            len(selected),
+                            track.adam_id,
+                            f' title={track.title!r}' if track.title else '',
+                            target,
+                        )
                     track_link = StoreLink(
                         kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
                         resource_id=track.adam_id,
@@ -2262,6 +2766,8 @@ class Runtime:
                             concurrency=concurrency,
                             video_quality=video_quality,
                             write_track_cover=not is_playlist_collection,
+                            target_resolver=resolver,
+                            prefetched=prefetched_streams.get(pos),
                         )
                         return 'ok', {
                             'index': pos,
@@ -2290,18 +2796,32 @@ class Runtime:
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
-                            'output': str(target),
+                            'output': str(resolved_holder[-1]) if resolved_holder else str(target),
                             'error_type': type(exc).__name__,
                             'error': str(exc),
                         }
 
                 for state, payload in _run_song_jobs(
                     list(zip(selected, targets)), _run_collection_item,
-                    song_concurrency=song_concurrency, lease=lease,
+                    song_concurrency=song_concurrency, lease=lease, ordered_targets=needs_stream_tags,
                 ):
                     (succeeded if state == 'ok' else failed).append(payload)
             finally:
                 lease_summary = self._stop_lease(ctx)
+            if needs_stream_tags and succeeded:
+                written_dirs = list(dict.fromkeys(
+                    Path(item['output']).parent for item in succeeded if item.get('output')
+                ))
+                if len(written_dirs) == 1:
+                    summary_dir = written_dirs[0]
+                if is_playlist_collection:
+                    for written_dir in written_dirs:
+                        cover_written = _write_collection_cover(
+                            written_dir, collection, ctx, artwork_size=artwork_size,
+                            artwork_format=artwork_format, overwrite=overwrite,
+                        )
+                        if cover_written and playlist_cover is None:
+                            playlist_cover = cover_written
             playlist_path = _write_batch_playlist(summary_dir, succeeded, ctx)
             _log.info(
                 'batch done: {}/{} succeeded, {} failed (dir={})',
@@ -2355,14 +2875,47 @@ class Runtime:
         use_name_template = (out is None) or out_is_dir or (name_template is not None)
         if use_name_template or (dir_template is not None):
             single_meta = self._resolve_song_meta(ctx, link, adam_id)
-        target = _resolve_single_output(
-            out, adam_id, link.kind,
-            track=single_meta,
-            name_template=effective_template if use_name_template else None,
-            dir_template=dir_template,
-            disc_dir_template=disc_dir_template,
-            default_dir_layout=default_dir_layout,
+        single_name_template = effective_template if use_name_template else None
+        single_needs_stream_tags = any(
+            template_uses_deferred_fields(tmpl)
+            for tmpl in (dir_template, single_name_template)
         )
+        single_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
+        if single_needs_stream_tags:
+            target = Path('downloads') if out is None else Path(str(out)).expanduser()
+
+            def _resolve_single_target(
+                codec_tag: str,
+                quality_tag: str,
+                resolved_track: CatalogTrack | None = None,
+            ) -> Path:
+                return _resolve_single_output(
+                    out, adam_id, link.kind,
+                    track=resolved_track if resolved_track is not None else single_meta,
+                    name_template=single_name_template,
+                    dir_template=dir_template,
+                    disc_dir_template=disc_dir_template,
+                    default_dir_layout=default_dir_layout,
+                    codec=codec_tag,
+                    quality=quality_tag,
+                    explicit_tag=explicit_tag,
+                    clean_tag=clean_tag,
+                    apple_master_tag=apple_master_tag,
+                )
+
+            single_resolver = _resolve_single_target
+        else:
+            target = _resolve_single_output(
+                out, adam_id, link.kind,
+                track=single_meta,
+                name_template=single_name_template,
+                dir_template=dir_template,
+                disc_dir_template=disc_dir_template,
+                default_dir_layout=default_dir_layout,
+                explicit_tag=explicit_tag,
+                clean_tag=clean_tag,
+                apple_master_tag=apple_master_tag,
+            )
         lease_summary = None
         try:
             self._start_lease(ctx)
@@ -2376,6 +2929,7 @@ class Runtime:
                 faststart=faststart,
                 concurrency=concurrency,
                 video_quality=video_quality,
+                target_resolver=single_resolver,
             )
         finally:
             lease_summary = self._stop_lease(ctx)
@@ -2418,6 +2972,9 @@ class Runtime:
         dir_template: str | None = None,
         playlist_dir_template: str | None = None,
         disc_dir_template: str | None = None,
+        explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+        clean_tag: str = DEFAULT_CLEAN_TAG,
+        apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
         default_dir_layout: bool | None = None,
         fetch_lyrics: bool = True,
         source: str = 'subplayback',
@@ -2447,6 +3004,9 @@ class Runtime:
             validate_dir_template(playlist_dir_template)
         if disc_dir_template is not None:
             disc_dir_template = validate_disc_dir_template(disc_dir_template)
+        explicit_tag = validate_template_tag(explicit_tag, option='explicit_tag')
+        clean_tag = validate_template_tag(clean_tag, option='clean_tag')
+        apple_master_tag = validate_template_tag(apple_master_tag, option='apple_master_tag')
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         ctx = self._prepare_run_context(
             store_state=store_state,
@@ -2590,31 +3150,126 @@ class Runtime:
             try:
                 if tracks:
                     self._start_lease(ctx)
+                station_playlist_naming = name_template is None and playlist_name_template is not None
+                station_template = playlist_name_template if (name_template is None and playlist_name_template is not None) else effective_template
+                is_default_layout = (out is None) if default_dir_layout is None else bool(default_dir_layout)
+                station_needs_stream = any(
+                    template_uses_deferred_fields(tmpl)
+                    for tmpl in (dir_template, playlist_dir_template, station_template)
+                )
+                station_dir_tmpl = _effective_dir_template(
+                    'playlist',
+                    is_default=is_default_layout,
+                    dir_template=dir_template,
+                    playlist_dir_template=playlist_dir_template,
+                    playlist_name=station_info.name if station_playlist_naming else None,
+                )
+                station_group_key = _dir_group_key(
+                    None,
+                    'playlist',
+                    collection_id=station_info.station_id,
+                    playlist_name=station_info.name if station_playlist_naming else None,
+                )
+                station_dir_group_tags: dict[tuple[Any, ...], tuple[str, str]] = {}
+                station_prefetched: dict[int, _PrefetchedTrackStream] = {}
+                if template_uses_stream_fields(station_dir_tmpl) and len(tracks) > 1:
+                    station_probe_items = [
+                        (
+                            pos,
+                            StoreLink(
+                                kind='music-video' if tr.kind in ('music-video', 'music-videos') else 'song',
+                                resource_id=tr.adam_id,
+                                storefront=station_info.storefront,
+                                url=station_url,
+                                track_id=tr.adam_id,
+                            ),
+                            tr.adam_id,
+                            station_group_key,
+                            True,
+                        )
+                        for pos, tr in enumerate(tracks, 1)
+                    ]
+                    station_dir_group_tags, station_prefetched = self._prefetch_dir_group_tags(
+                        ctx,
+                        station_probe_items,
+                        quality=quality,
+                        quality_priority=(),
+                        video_quality=video_quality,
+                        song_concurrency=1,
+                        lease=lease,
+                    )
                 for pos, track in enumerate(tracks, 1):
                     self._renew_lease_if_needed(ctx)
-                    station_playlist_naming = name_template is None and playlist_name_template is not None
-                    station_template = playlist_name_template if (name_template is None and playlist_name_template is not None) else effective_template
-                    is_default_layout = (out is None) if default_dir_layout is None else bool(default_dir_layout)
-                    target = _unique_batch_target(
-                        _track_output_dir(
-                            out_dir, track, 'playlist',
-                            is_default=is_default_layout, dir_template=dir_template,
-                            playlist_dir_template=playlist_dir_template,
-                            disc_dir_template=disc_dir_template,
+                    station_resolved: list[Path] = []
+                    station_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
+                    if station_needs_stream:
+                        target = out_dir
+
+                        def _resolve_station_target(
+                            codec_tag: str,
+                            quality_tag: str,
+                            resolved_track: CatalogTrack | None = None,
+                        ) -> Path:
+                            naming_track = resolved_track if resolved_track is not None else track
+                            dir_codec, dir_quality = (
+                                station_dir_group_tags.get(station_group_key, (codec_tag, quality_tag))
+                                if station_group_key is not None
+                                else (codec_tag, quality_tag)
+                            )
+                            t_dir = _track_output_dir(
+                                out_dir, naming_track, 'playlist',
+                                is_default=is_default_layout, dir_template=dir_template,
+                                playlist_dir_template=playlist_dir_template,
+                                disc_dir_template=disc_dir_template,
+                                playlist_name=station_info.name if station_playlist_naming else None,
+                                codec=dir_codec, quality=dir_quality,
+                                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                apple_master_tag=apple_master_tag,
+                            )
+                            resolved = _unique_batch_target(
+                                t_dir, naming_track, station_template, local_used_names,
+                                playlist_index=pos if station_playlist_naming else None,
+                                playlist_name=station_info.name if station_playlist_naming else None,
+                                codec=codec_tag, quality=quality_tag,
+                                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                apple_master_tag=apple_master_tag,
+                            )
+                            station_resolved.append(resolved)
+                            return resolved
+
+                        station_resolver = _resolve_station_target
+                        _log.info(
+                            'track {}/{}: id={}{}',
+                            pos,
+                            len(tracks),
+                            track.adam_id,
+                            f' title={track.title!r}' if track.title else '',
+                        )
+                    else:
+                        target = _unique_batch_target(
+                            _track_output_dir(
+                                out_dir, track, 'playlist',
+                                is_default=is_default_layout, dir_template=dir_template,
+                                playlist_dir_template=playlist_dir_template,
+                                disc_dir_template=disc_dir_template,
+                                playlist_name=station_info.name if station_playlist_naming else None,
+                                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                apple_master_tag=apple_master_tag,
+                            ),
+                            track, station_template, local_used_names,
+                            playlist_index=pos if station_playlist_naming else None,
                             playlist_name=station_info.name if station_playlist_naming else None,
-                        ),
-                        track, station_template, local_used_names,
-                        playlist_index=pos if station_playlist_naming else None,
-                        playlist_name=station_info.name if station_playlist_naming else None,
-                    )
-                    _log.info(
-                        'track {}/{}: id={}{} -> {}',
-                        pos,
-                        len(tracks),
-                        track.adam_id,
-                        f' title={track.title!r}' if track.title else '',
-                        target,
-                    )
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
+                        )
+                        _log.info(
+                            'track {}/{}: id={}{} -> {}',
+                            pos,
+                            len(tracks),
+                            track.adam_id,
+                            f' title={track.title!r}' if track.title else '',
+                            target,
+                        )
                     track_link = StoreLink(
                         kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
                         resource_id=track.adam_id,
@@ -2638,6 +3293,8 @@ class Runtime:
                             faststart=faststart,
                             concurrency=concurrency_val,
                             video_quality=video_quality,
+                            target_resolver=station_resolver,
+                            prefetched=station_prefetched.get(pos),
                         )
                         succeeded.append({
                             'index': pos,
@@ -2664,7 +3321,7 @@ class Runtime:
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
-                            'output': str(target),
+                            'output': str(station_resolved[-1]) if station_resolved else str(target),
                             'error_type': type(exc).__name__,
                             'error': str(exc),
                         })
@@ -3018,6 +3675,9 @@ class Runtime:
                   dir_template: str | None = None,
                   playlist_dir_template: str | None = None,
                   disc_dir_template: str | None = None,
+                  explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+                  clean_tag: str = DEFAULT_CLEAN_TAG,
+                  apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
                   default_dir_layout: bool | None = None,
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
@@ -3063,6 +3723,9 @@ class Runtime:
             validate_dir_template(playlist_dir_template)
         if disc_dir_template is not None:
             disc_dir_template = validate_disc_dir_template(disc_dir_template)
+        explicit_tag = validate_template_tag(explicit_tag, option='explicit_tag')
+        clean_tag = validate_template_tag(clean_tag, option='clean_tag')
+        apple_master_tag = validate_template_tag(apple_master_tag, option='apple_master_tag')
         effective_template = DEFAULT_NAME_TEMPLATE if name_template is None else name_template
         url_list = [u.strip() for u in (urls or ()) if isinstance(u, str) and u.strip()]
         if not url_list:
@@ -3105,8 +3768,14 @@ class Runtime:
         queue_kinds: list[str] = []
         queue_playlists: list[str] = []
         queue_playlist_indices: list[int | None] = []
+        queue_collection_indices: list[int | None] = []
+        playlist_collections: dict[int, CatalogCollection] = {}
         station_links: list[StoreLink] = []
         parsed_links: list[StoreLink] = []
+        batch_needs_stream_tags = any(
+            template_uses_deferred_fields(tmpl)
+            for tmpl in (dir_template, playlist_dir_template, effective_template, playlist_name_template)
+        )
 
         for raw_url in url_list:
             try:
@@ -3151,6 +3820,9 @@ class Runtime:
                     **collection.to_dict(),
                     'selected_tracks': len(selected),
                 })
+                col_idx = len(collections) - 1
+                if collection.kind == 'playlist' and selected:
+                    playlist_collections[col_idx] = collection
                 _log.info(
                     'catalog: {} {} ({}) -> {}/{} tracks via {}',
                     collection.kind,
@@ -3172,16 +3844,20 @@ class Runtime:
                     queue_kinds.append(collection.kind)
                     queue_playlists.append(collection.title if collection.kind == 'playlist' else '')
                     queue_playlist_indices.append(col_pos if collection.kind == 'playlist' else None)
-                    queue_dirs.append(
-                        _track_output_dir(
-                            out_dir, track, collection.kind,
-                            is_default=is_default_layout, dir_template=dir_template,
-                            playlist_dir_template=playlist_dir_template,
-                            disc_dir_template=disc_dir_template,
-                            playlist_name=collection.title if collection.kind == 'playlist' else None,
+                    queue_collection_indices.append(col_idx)
+                    if not batch_needs_stream_tags:
+                        queue_dirs.append(
+                            _track_output_dir(
+                                out_dir, track, collection.kind,
+                                is_default=is_default_layout, dir_template=dir_template,
+                                playlist_dir_template=playlist_dir_template,
+                                disc_dir_template=disc_dir_template,
+                                playlist_name=collection.title if collection.kind == 'playlist' else None,
+                                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                apple_master_tag=apple_master_tag,
+                            )
                         )
-                    )
-                if collection.kind == 'playlist' and selected:
+                if collection.kind == 'playlist' and selected and not batch_needs_stream_tags:
                     playlist_cover = _write_collection_cover(
                         _track_output_dir(
                             out_dir, selected[0], collection.kind,
@@ -3189,6 +3865,8 @@ class Runtime:
                             playlist_dir_template=playlist_dir_template,
                             disc_dir_template=disc_dir_template,
                             playlist_name=collection.title,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
                         ),
                         collection, ctx, artwork_size=artwork_size,
                         artwork_format=artwork_format, overwrite=overwrite,
@@ -3206,17 +3884,21 @@ class Runtime:
                 queue_kinds.append(single_kind)
                 queue_playlists.append('')
                 queue_playlist_indices.append(None)
-                queue_dirs.append(
-                    _track_output_dir(
-                        out_dir,
-                        single_meta if single_meta is not None else CatalogTrack(adam_id=adam_id, kind=single_kind),
-                        single_kind,
-                        is_default=is_default_layout,
-                        dir_template=dir_template,
-                        playlist_dir_template=playlist_dir_template,
-                        disc_dir_template=disc_dir_template,
+                queue_collection_indices.append(None)
+                if not batch_needs_stream_tags:
+                    queue_dirs.append(
+                        _track_output_dir(
+                            out_dir,
+                            single_meta if single_meta is not None else CatalogTrack(adam_id=adam_id, kind=single_kind),
+                            single_kind,
+                            is_default=is_default_layout,
+                            dir_template=dir_template,
+                            playlist_dir_template=playlist_dir_template,
+                            disc_dir_template=disc_dir_template,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
+                        )
                     )
-                )
 
         prefetch_pairs = [
             (track_link, adam_id)
@@ -3231,35 +3913,135 @@ class Runtime:
             if queue:
                 self._start_lease(ctx)
 
-            # Assign duplicate names before dispatch, just as for a single collection.
-            targets = []
-            for index, (_, adam_id, track_meta, kind) in enumerate(queue):
-                naming_track = track_meta if track_meta is not None else CatalogTrack(adam_id=adam_id, kind=kind)
-                item_playlist = queue_kinds[index] == 'playlist'
-                item_template = effective_template
-                if item_playlist and name_template is None:
-                    item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
-                targets.append(_unique_batch_target(
-                    queue_dirs[index], naming_track, item_template, used_names,
-                    playlist_index=queue_playlist_indices[index] if item_playlist else None,
-                    playlist_name=(queue_playlists[index] or None) if item_playlist else None,
+            batch_group_keys: list[tuple[Any, ...] | None] = []
+            batch_probe_items: list[tuple[int, StoreLink, str, tuple[Any, ...] | None, bool]] = []
+            for pos, (track_link, adam_id, track_meta, _kind) in enumerate(queue, 1):
+                item_kind = queue_kinds[pos - 1]
+                item_playlist = item_kind == 'playlist'
+                item_playlist_name = (queue_playlists[pos - 1] or None) if item_playlist else None
+                item_dir_tmpl = _effective_dir_template(
+                    item_kind,
+                    is_default=is_default_layout,
+                    dir_template=dir_template,
+                    playlist_dir_template=playlist_dir_template,
+                    playlist_name=item_playlist_name,
+                )
+                item_group_key = _dir_group_key(
+                    track_meta,
+                    item_kind,
+                    collection_index=queue_collection_indices[pos - 1],
+                    playlist_name=item_playlist_name,
+                )
+                batch_group_keys.append(item_group_key)
+                batch_probe_items.append((
+                    pos,
+                    track_link,
+                    adam_id,
+                    item_group_key,
+                    template_uses_stream_fields(item_dir_tmpl),
                 ))
-            if overwrite:
+            batch_dir_group_tags: dict[tuple[Any, ...], tuple[str, str]] = {}
+            batch_prefetched: dict[int, _PrefetchedTrackStream] = {}
+            if batch_needs_stream_tags and len(queue) > 1:
+                batch_dir_group_tags, batch_prefetched = self._prefetch_dir_group_tags(
+                    ctx,
+                    batch_probe_items,
+                    quality=quality,
+                    quality_priority=ctx.get('quality_priority', ()),
+                    video_quality=video_quality,
+                    song_concurrency=song_concurrency,
+                    lease=lease,
+                )
+
+            # Assign duplicate names before dispatch, just as for a single collection.
+            targets: list[Path] = []
+            if batch_needs_stream_tags:
+                targets = [out_dir] * len(queue)
+            else:
+                for index, (_, adam_id, track_meta, kind) in enumerate(queue):
+                    naming_track = _batch_naming_track(track_meta, adam_id, kind)
+                    item_playlist = queue_kinds[index] == 'playlist'
+                    item_template = effective_template
+                    if item_playlist and name_template is None:
+                        item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
+                    targets.append(_unique_batch_target(
+                        queue_dirs[index], naming_track, item_template, used_names,
+                        playlist_index=queue_playlist_indices[index] if item_playlist else None,
+                        playlist_name=(queue_playlists[index] or None) if item_playlist else None,
+                        explicit_tag=explicit_tag, clean_tag=clean_tag,
+                        apple_master_tag=apple_master_tag,
+                    ))
+            if overwrite and not batch_needs_stream_tags:
                 ctx['cover_positions'] = {path: pos for pos, path in enumerate(targets)}
 
-            def _run_queue_item(pos, track_link, adam_id, track_meta, kind):
+            def _run_queue_item(pos, track_link, adam_id, track_meta, kind, *, reserve):
                 self._renew_lease_if_needed(ctx)
                 title = track_meta.title if track_meta is not None else ''
-                item_playlist = queue_kinds[pos - 1] == 'playlist'
+                item_kind = queue_kinds[pos - 1]
+                item_playlist = item_kind == 'playlist'
                 target = targets[pos - 1]
-                _log.info(
-                    'track {}/{}: id={}{} -> {}',
-                    pos,
-                    len(queue),
-                    adam_id,
-                    f' title={title!r}' if title else '',
-                    target,
-                )
+                item_group_key = batch_group_keys[pos - 1]
+                resolved_holder: list[Path] = []
+                resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
+                if batch_needs_stream_tags:
+                    item_template = effective_template
+                    if item_playlist and name_template is None:
+                        item_template = playlist_name_template or DEFAULT_PLAYLIST_NAME_TEMPLATE
+                    item_playlist_name = (queue_playlists[pos - 1] or None) if item_playlist else None
+                    item_playlist_index = queue_playlist_indices[pos - 1] if item_playlist else None
+
+                    def _resolve_batch_target(
+                        codec_tag: str,
+                        quality_tag: str,
+                        resolved_track: CatalogTrack | None = None,
+                    ) -> Path:
+                        naming_track = _batch_naming_track(resolved_track or track_meta, adam_id, kind)
+                        dir_codec, dir_quality = (
+                            batch_dir_group_tags.get(item_group_key, (codec_tag, quality_tag))
+                            if item_group_key is not None
+                            else (codec_tag, quality_tag)
+                        )
+                        t_dir = _track_output_dir(
+                            out_dir, naming_track, item_kind,
+                            is_default=is_default_layout, dir_template=dir_template,
+                            playlist_dir_template=playlist_dir_template,
+                            disc_dir_template=disc_dir_template,
+                            playlist_name=item_playlist_name,
+                            codec=dir_codec, quality=dir_quality,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
+                        )
+                        with reserve(pos):
+                            resolved = _unique_batch_target(
+                                t_dir, naming_track, item_template, used_names,
+                                playlist_index=item_playlist_index,
+                                playlist_name=item_playlist_name,
+                                codec=codec_tag, quality=quality_tag,
+                                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                apple_master_tag=apple_master_tag,
+                            )
+                            if overwrite:
+                                ctx.setdefault('cover_positions', {})[resolved] = pos - 1
+                            resolved_holder.append(resolved)
+                            return resolved
+
+                    resolver = _resolve_batch_target
+                    _log.info(
+                        'track {}/{}: id={}{}',
+                        pos,
+                        len(queue),
+                        adam_id,
+                        f' title={title!r}' if title else '',
+                    )
+                else:
+                    _log.info(
+                        'track {}/{}: id={}{} -> {}',
+                        pos,
+                        len(queue),
+                        adam_id,
+                        f' title={title!r}' if title else '',
+                        target,
+                    )
                 try:
                     result = self._execute_track_with_fallback(
                         ctx, link=track_link, adam_id=adam_id,
@@ -3272,6 +4054,8 @@ class Runtime:
                         concurrency=concurrency,
                         video_quality=video_quality,
                         write_track_cover=not item_playlist,
+                        target_resolver=resolver,
+                        prefetched=batch_prefetched.get(pos),
                     )
                     return 'ok', {
                         'index': pos,
@@ -3296,15 +4080,38 @@ class Runtime:
                         'url': track_link.url,
                         'adam_id': adam_id,
                         'title': title,
-                        'output': str(target),
+                        'output': str(resolved_holder[-1]) if resolved_holder else str(target),
                         'error_type': type(exc).__name__,
                         'error': str(exc),
                     }
 
             for state, payload in _run_song_jobs(
                 queue, _run_queue_item, song_concurrency=song_concurrency, lease=lease,
+                ordered_targets=batch_needs_stream_tags,
             ):
                 (succeeded if state == 'ok' else failed).append(payload)
+            if batch_needs_stream_tags and playlist_collections:
+                for col_idx, col_obj in playlist_collections.items():
+                    col_dirs = list(dict.fromkeys(
+                        Path(item['output']).parent
+                        for item in succeeded
+                        if item.get('output')
+                        and 1 <= int(item.get('index') or 0) <= len(queue_collection_indices)
+                        and queue_collection_indices[int(item['index']) - 1] == col_idx
+                    ))
+                    playlist_cover = None
+                    for col_dir in col_dirs:
+                        written_cover = _write_collection_cover(
+                            col_dir, col_obj, ctx, artwork_size=artwork_size,
+                            artwork_format=artwork_format, overwrite=overwrite,
+                        )
+                        if written_cover and playlist_cover is None:
+                            playlist_cover = written_cover
+                    if playlist_cover:
+                        for previous in collections[:col_idx]:
+                            if previous.get('artwork_sidecar') == playlist_cover:
+                                previous.pop('artwork_sidecar', None)
+                        collections[col_idx]['artwork_sidecar'] = playlist_cover
         finally:
             lease_summary = self._stop_lease(ctx)
 
@@ -3341,6 +4148,9 @@ class Runtime:
                     dir_template=dir_template,
                     playlist_dir_template=playlist_dir_template,
                     disc_dir_template=disc_dir_template,
+                    explicit_tag=explicit_tag,
+                    clean_tag=clean_tag,
+                    apple_master_tag=apple_master_tag,
                     default_dir_layout=is_default_layout,
                     fetch_lyrics=fetch_lyrics and media_outputs.embed_lyrics,
                     source=source,
@@ -3433,14 +4243,47 @@ class Runtime:
         }
 
 
-def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool):
+def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool, ordered_targets: bool):
     """Yield results in input order. Lease renewals must stay serial."""
     if lease or song_concurrency == 1 or len(items) <= 1:
         for pos, item in enumerate(items, 1):
-            yield run_item(pos, *item)
+            yield run_item(pos, *item, reserve=nullcontext)
         return
 
     from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+
+    # Dispatch and downloads run concurrently. Only the filename reservation
+    # must follow input order so collisions match the serial dry-run.
+    condition = threading.Condition()
+    next_pos = 1
+    finished: set[int] = set()
+
+    def advance(pos):
+        nonlocal next_pos
+        if pos < next_pos:
+            return
+        finished.add(pos)
+        while next_pos in finished:
+            finished.remove(next_pos)
+            next_pos += 1
+        condition.notify_all()
+
+    @contextmanager
+    def reserve(pos):
+        with condition:
+            condition.wait_for(lambda: pos <= next_pos)
+            yield
+            advance(pos)
+
+    def run(pos, *item):
+        try:
+            return run_item(pos, *item, reserve=reserve)
+        finally:
+            # A failed dispatch must free its worker even if an earlier track
+            # has not reached the resolver yet.
+            if ordered_targets:
+                with condition:
+                    advance(pos)
 
     # Only submit work for free slots. On Ctrl+C the remaining items have
     # never entered the executor, so shutdown only waits for active tracks.
@@ -3455,7 +4298,7 @@ def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool):
                 if job is None:
                     break
                 pos, item = job
-                pending[pool.submit(run_item, pos, *item)] = pos
+                pending[pool.submit(run, pos, *item)] = pos
             if not pending:
                 break
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
@@ -3834,6 +4677,17 @@ def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack |
         artists=primary.artists or fallback.artists,
         album_artists=() if is_compilation else (primary.album_artists or fallback.album_artists),
         is_compilation=is_compilation,
+        is_apple_digital_master=primary.is_apple_digital_master or fallback.is_apple_digital_master,
+        album_content_rating=(
+            primary.album_content_rating
+            if primary.album_content_rating is not None
+            else fallback.album_content_rating
+        ),
+        album_is_apple_digital_master=(
+            primary.album_is_apple_digital_master
+            if primary.album_is_apple_digital_master is not None
+            else fallback.album_is_apple_digital_master
+        ),
     )
 
 
@@ -3854,6 +4708,11 @@ def _track_filename(
     playlist_index: int | None = None,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> str:
     ext = '.mp4' if kind in ('music-video', 'music-videos') else '.m4a'
     if name_template is not None:
@@ -3863,8 +4722,22 @@ def _track_filename(
             playlist_index=playlist_index,
             playlist_name=playlist_name or None,
             playlist_artist=playlist_artist or None,
+            codec=codec,
+            quality=quality,
+            explicit_tag=explicit_tag,
+            clean_tag=clean_tag,
+            apple_master_tag=apple_master_tag,
         )
     return f'{adam_id}{ext}'
+
+
+def _batch_naming_track(track: CatalogTrack | None, adam_id: str, kind: str) -> CatalogTrack:
+    """Dispatch-only metadata defaults to songs even for a music-video link."""
+    if track is None:
+        return CatalogTrack(adam_id=adam_id, kind=kind)
+    if kind in ('music-video', 'music-videos') and track.kind != kind:
+        return replace(track, kind=kind)
+    return track
 
 
 def _unique_batch_target(
@@ -3876,10 +4749,17 @@ def _unique_batch_target(
     playlist_index: int | None = None,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> Path:
     name = _track_filename(
         track.adam_id, track.kind, track=track, name_template=name_template,
         playlist_index=playlist_index, playlist_name=playlist_name, playlist_artist=playlist_artist,
+        codec=codec, quality=quality,
+        explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
     )
     dir_key = out_dir.as_posix().lower()
     key = f'{dir_key}\x00{name.lower()}'
@@ -3949,16 +4829,25 @@ def _resolve_single_output(
     dir_template: str | None = None,
     disc_dir_template: str | None = None,
     default_dir_layout: bool | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> Path:
     is_default = (out is None) if default_dir_layout is None else bool(default_dir_layout)
 
     def _apply_single_subdir(base: Path) -> Path:
         if kind in ('music-video', 'music-videos'):
             return base / 'music-videos' if is_default else base
-        if dir_template is not None and track is not None:
-            sub = format_dir_name(track, template=dir_template)
+        if dir_template is not None and (track is not None or codec or quality):
+            target_track = track if track is not None else CatalogTrack(adam_id=adam_id, kind=kind)
+            sub = format_dir_name(
+                target_track, template=dir_template, codec=codec, quality=quality,
+                explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
+            )
             target_dir = base / sub if sub else base
-            if disc_dir_template:
+            if disc_dir_template and track is not None:
                 disc_sub = format_disc_dir_name(track, template=disc_dir_template)
                 if disc_sub:
                     target_dir = target_dir / disc_sub
@@ -3967,14 +4856,20 @@ def _resolve_single_output(
 
     if out is None:
         base = _apply_single_subdir(Path('downloads'))
-        return base / _track_filename(adam_id, kind, track=track, name_template=name_template)
+        return base / _track_filename(
+            adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
+            explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
+        )
     raw = str(out)
     path = Path(raw).expanduser()
     as_dir = raw.endswith(('/', '\\')) or path.is_dir() or (bool(default_dir_layout) and not path.suffix)
     if as_dir:
         target_dir = _apply_single_subdir(path)
         target_dir.mkdir(parents=True, exist_ok=True)
-        return target_dir / _track_filename(adam_id, kind, track=track, name_template=name_template)
+        return target_dir / _track_filename(
+            adam_id, kind, track=track, name_template=name_template, codec=codec, quality=quality,
+            explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
+        )
     return path
 
 
@@ -3996,6 +4891,65 @@ def _append_disc_subdir(base: Path, track: CatalogTrack, disc_dir_template: str 
     return base / disc_sub if disc_sub else base
 
 
+def _effective_dir_template(
+    collection_kind: str,
+    *,
+    is_default: bool,
+    dir_template: str | None = None,
+    playlist_dir_template: str | None = None,
+    playlist_name: str | None = None,
+) -> str | None:
+    """Return the active directory template for ``collection_kind``, or ``None``."""
+    if not is_default and dir_template is None and playlist_dir_template is None:
+        return None
+    if is_default and collection_kind in ('music-video', 'music-videos'):
+        return None
+    if collection_kind == 'playlist':
+        if playlist_dir_template is not None:
+            return playlist_dir_template
+        if dir_template is not None and ('{playlist' in dir_template or not is_default):
+            return dir_template
+        if playlist_name:
+            return DEFAULT_PLAYLIST_DIR_TEMPLATE
+        return None
+    if collection_kind in ('album', 'artist'):
+        return DEFAULT_DIR_TEMPLATE if dir_template is None else dir_template
+    if collection_kind in ('song', 'songs', 'isrc') and dir_template is not None:
+        return dir_template
+    return None
+
+
+def _dir_group_key(
+    track: CatalogTrack | None,
+    collection_kind: str,
+    *,
+    collection_index: int | None = None,
+    collection_id: str = '',
+    playlist_name: str | None = None,
+) -> tuple[Any, ...] | None:
+    """Group tracks that should share one folder-level ``(codec, quality)`` tag."""
+    if collection_kind == 'playlist':
+        if collection_index is not None:
+            return ('playlist', collection_index)
+        if collection_id:
+            return ('playlist', collection_id)
+        if playlist_name:
+            return ('playlist_name', playlist_name.casefold())
+        return ('playlist', 0)
+    if collection_kind == 'album':
+        if collection_index is not None:
+            return ('album_col', collection_index)
+        if collection_id:
+            return ('album', collection_id)
+    if track is not None:
+        if track.album_id:
+            return ('album', track.album_id)
+        if track.album:
+            album_artist = (track.album_artist or track.artist or '').strip().casefold()
+            return ('album_name', album_artist, track.album.strip().casefold())
+    return None
+
+
 def _track_output_dir(
     base: Path,
     track: CatalogTrack,
@@ -4007,6 +4961,11 @@ def _track_output_dir(
     disc_dir_template: str | None = None,
     playlist_name: str | None = None,
     playlist_artist: str | None = None,
+    codec: str | None = None,
+    quality: str | None = None,
+    explicit_tag: str = DEFAULT_EXPLICIT_TAG,
+    clean_tag: str = DEFAULT_CLEAN_TAG,
+    apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
 ) -> Path:
     """Resolve a collection track's directory using default layout or explicit templates."""
     if not is_default and dir_template is None and playlist_dir_template is None:
@@ -4015,26 +4974,29 @@ def _track_output_dir(
         return base
     if is_default and collection_kind in ('music-video', 'music-videos'):
         return base / 'music-videos'
+    template = _effective_dir_template(
+        collection_kind,
+        is_default=is_default,
+        dir_template=dir_template,
+        playlist_dir_template=playlist_dir_template,
+        playlist_name=playlist_name,
+    )
+    if template is None:
+        return base
     if collection_kind == 'playlist':
-        if playlist_dir_template is not None:
-            template = playlist_dir_template
-        elif dir_template is not None and ('{playlist' in dir_template or not is_default):
-            template = dir_template
-        elif playlist_name:
-            template = DEFAULT_PLAYLIST_DIR_TEMPLATE
-        else:
-            return base
-        name = format_dir_name(track, template=template, playlist_name=playlist_name, playlist_artist=playlist_artist)
+        name = format_dir_name(
+            track, template=template, playlist_name=playlist_name, playlist_artist=playlist_artist,
+            codec=codec, quality=quality, tag='',
+            explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
+        )
         if name:
             return base / name
         return base
-    if collection_kind in ('album', 'artist'):
-        template = DEFAULT_DIR_TEMPLATE if dir_template is None else dir_template
-        name = format_dir_name(track, template=template)
-        target = base / name if name else base
-        return _append_disc_subdir(target, track, disc_dir_template)
-    if collection_kind in ('song', 'songs', 'isrc') and dir_template is not None:
-        name = format_dir_name(track, template=dir_template)
+    if collection_kind in ('album', 'artist', 'song', 'songs', 'isrc'):
+        name = format_dir_name(
+            track, template=template, codec=codec, quality=quality,
+            explicit_tag=explicit_tag, clean_tag=clean_tag, apple_master_tag=apple_master_tag,
+        )
         target = base / name if name else base
         return _append_disc_subdir(target, track, disc_dir_template)
     return base

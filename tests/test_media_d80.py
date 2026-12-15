@@ -38,7 +38,7 @@ class MediaD80BindingTests(_MediaD80TestBase):
         self.assertIsNone(classic.media_d80())
         self.assertIsNone(classic._MEDIA_D80)
         with self.assertRaises(MediaError):
-            classic._fill_audio_d80_slot(bytearray(512))
+            classic._require_slot_seed(None)
 
     def test_set_expects_384_bytes(self) -> None:
         seed = _seed()
@@ -52,25 +52,16 @@ class MediaD80BindingTests(_MediaD80TestBase):
             classic.set_media_d80(b"\x00" * 383)
 
     def test_slot_fill_uses_explicit_or_bound_seed(self) -> None:
-        sd = classic._AUD_SLOTS["d80"]
         custom = _seed(0x10)
         classic.set_media_d80(custom)
-        custom_slot = bytearray(512)
-        classic._fill_audio_d80_slot(custom_slot)
-        expected = bytearray(512)
-        for i in range(512):
-            expected[i] = classic._MEDIA_D80[i] ^ (((-31 * (sd + i)) & 0xFF) ^ 0xBB)
-        self.assertEqual(custom_slot, expected)
+        self.assertEqual(classic._require_slot_seed(None), custom + bytes(128))
 
         explicit = _seed(0x70)
-        explicit_slot = bytearray(512)
-        classic._fill_audio_d80_slot(explicit_slot, explicit)
-        self.assertNotEqual(explicit_slot, custom_slot)
-        explicit_padded = explicit + bytes(128)
-        for i in range(512):
-            self.assertEqual(
-                explicit_slot[i], explicit_padded[i] ^ (((-31 * (sd + i)) & 0xFF) ^ 0xBB)
-            )
+        self.assertEqual(classic._require_slot_seed(explicit), explicit + bytes(128))
+        self.assertNotEqual(
+            classic._run_audio_vm(bytes(16), bytes(320))[0],
+            classic._run_audio_vm(bytes(16), bytes(320), seed=explicit)[0],
+        )
 
     def test_load_file_binds_and_rejects_wrong_size(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
