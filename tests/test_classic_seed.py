@@ -376,5 +376,53 @@ class AccountMaterialTests(unittest.TestCase):
             classic_sids._IMAGE = saved_image
 
 
+class ClassicSeedExpandTests(unittest.TestCase):
+    def test_lifted_derive_seed_matches_golden_vectors_and_removes_ir(self) -> None:
+        import hashlib
+        from hiro import classic_seed_expand
+
+        ir_path = Path(classic_seed_expand.__file__).resolve().parent / "data" / "classic_expand_ir.xz"
+        self.assertFalse(ir_path.exists())
+
+        out_zeros = classic_seed_expand.derive_seed(bytes(16), bytes(384), bytes(60), 0, 0)
+        self.assertEqual(len(out_zeros), 384)
+        self.assertEqual(
+            hashlib.sha256(out_zeros).hexdigest(),
+            "6eac89a7502a3217cbf0ab16c4219f1e298eb86b064040c405f50756817dbde7",
+        )
+        # Timestamp does not affect the deterministic 384-byte seed output.
+        self.assertEqual(
+            classic_seed_expand.derive_seed(
+                bytes(16), bytes(384), bytes(60), 0, 0, timestamp=0x123456789ABCDEF0
+            ),
+            out_zeros,
+        )
+
+        mask = classic_seed._DESCRIPTOR_META_MASK
+        out_ramp = classic_seed_expand.derive_seed(
+            bytes(range(16)),
+            bytes(i & 0xFF for i in range(384)),
+            bytes(range(60)),
+            0x01020304 ^ mask,
+            0x1122334455 ^ mask,
+        )
+        self.assertEqual(
+            hashlib.sha256(out_ramp).hexdigest(),
+            "c461ed1ccd5d6f87fb73c15149d7b1b907f5df25443f7304a1ef666d057a680e",
+        )
+
+    def test_lifted_derive_seed_validates_input_types_and_lengths(self) -> None:
+        from hiro import classic_seed_expand
+
+        with self.assertRaises(ValueError):
+            classic_seed_expand.derive_seed(bytes(15), bytes(384), bytes(60), 0, 0)
+        with self.assertRaises(ValueError):
+            classic_seed_expand.derive_seed(bytes(16), bytes(383), bytes(60), 0, 0)
+        with self.assertRaises(ValueError):
+            classic_seed_expand.derive_seed(bytes(16), bytes(384), bytes(59), 0, 0)
+        with self.assertRaises(TypeError):
+            classic_seed_expand.derive_seed("bad", bytes(384), bytes(60), 0, 0)  # type: ignore[arg-type]
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
