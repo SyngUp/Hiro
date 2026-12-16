@@ -107,6 +107,10 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         last_iv = bytes(range(16, 32))
         blob = _make_fake_sinf2(last_iv, b"A" * 16, b"B" * 320, extra_iv=first_iv)
         self.assertEqual(classic.iv_from_sinf2(blob), last_iv)
+        # Spurious 04 10 inside encrypted payload or trailing signature must not override the real IV.
+        spurious_body = b"\x04\x10" + bytes(range(100, 116)) + b"B" * 302
+        blob_spurious = _make_fake_sinf2(last_iv, b"A" * 16, spurious_body) + b"\x04\x10" + bytes(range(200, 216))
+        self.assertEqual(classic.iv_from_sinf2(blob_spurious), last_iv)
         with self.assertRaises(MediaError):
             classic.iv_from_sinf2(b"no-iv-marker")
         with self.assertRaises(MediaError):
@@ -169,24 +173,38 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
         recovered = classic._decode_audio_rk88(rk88)
         self.assertEqual(recovered, key_expected)
 
-    def test_video_vm_executes_from_bundled_tables(self) -> None:
-        # Verify lifted pure-Python video key derivation matches the reference VM1 vector and supports custom d80.
-        d98, steps = classic._run_video_vm(bytes(range(16)), bytes(320))
-        self.assertEqual(len(d98), 320)
-        self.assertEqual(steps, 0)
-        self.assertEqual(
-            hashlib.sha256(d98).hexdigest(),
-            "8aa458d888ff28a82ca972f08501ae1f5e91b9b766ca5d8fa1b095345b30ed86",
-        )
-        self.assertEqual(classic._run_video_vm(bytes(range(16)), bytes(320))[0], d98)
-        custom_seed384 = bytes((i * 29 + 11) & 0xFF for i in range(384))
-        d98_384, steps_384 = classic._run_video_vm(bytes(range(16)), bytes(320), d80=custom_seed384)
-        d98_512, steps_512 = classic._run_video_vm(
-            bytes(range(16)), bytes(320), d80=custom_seed384 + bytes(128),
-        )
-        self.assertEqual((len(d98_384), steps_384, steps_512), (320, 0, 0))
-        self.assertEqual(d98_384, d98_512)
-        self.assertNotEqual(d98_384, d98)
+    def test_video_vm_uses_explicit_synthetic_seed(self) -> None:
+        sinf_iv = bytes((i * 3 + 1) & 0xFF for i in range(16))
+        sinf_body = bytes((i * 7 + 11) & 0xFF for i in range(320))
+        seed_a = bytes((0x30 + i) & 0xFF for i in range(384))
+        seed_b = bytes((0x60 + i) & 0xFF for i in range(384))
+        d98_a, steps = classic._run_video_vm(sinf_iv, sinf_body, seed=seed_a)
+        d98_a_512, steps_512 = classic._run_video_vm(sinf_iv, sinf_body, d80=seed_a + bytes(128))
+        d98_b, _steps_b = classic._run_video_vm(sinf_iv, sinf_body, seed=seed_b)
+        self.assertEqual((len(d98_a), len(d98_b), steps, steps_512), (320, 320, 0, 0))
+        self.assertEqual(d98_a, d98_a_512)
+        self.assertEqual(classic._run_video_vm(sinf_iv, sinf_body, seed=seed_a)[0], d98_a)
+        self.assertNotEqual(d98_a, d98_b)
+        with mock.patch.object(classic, "_MEDIA_D80", None):
+            with self.assertRaises(MediaError):
+                classic._run_video_vm(sinf_iv, sinf_body)
+
+    def test_audio_vm_uses_explicit_synthetic_seed(self) -> None:
+        sinf_iv = bytes((i * 5 + 2) & 0xFF for i in range(16))
+        sinf_body = bytes((i * 3 + 29) & 0xFF for i in range(320))
+        seed_a = bytes((0x30 + i) & 0xFF for i in range(384))
+        seed_b = bytes((0x60 + i) & 0xFF for i in range(384))
+        rk88_a, steps = classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_a)
+        rk88_a_512, steps_512 = classic._run_audio_vm(sinf_iv, sinf_body, d80=seed_a + bytes(128))
+        rk88_b, _steps_b = classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_b)
+        self.assertEqual((len(rk88_a), len(rk88_b), steps, steps_512), (88, 88, 0, 0))
+        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk88_a))
+        self.assertEqual(rk88_a, rk88_a_512)
+        self.assertEqual(classic._run_audio_vm(sinf_iv, sinf_body, seed=seed_a)[0], rk88_a)
+        self.assertNotEqual(rk88_a, rk88_b)
+        with mock.patch.object(classic, "_MEDIA_D80", None):
+            with self.assertRaises(MediaError):
+                classic._run_audio_vm(sinf_iv, sinf_body)
 
     def test_text_rk88_algebraic_decoder_roundtrip(self) -> None:
         key_expected = bytes.fromhex("5b28ad9268039fbfe4d3406a2d44e7a1")
@@ -284,43 +302,42 @@ class ClassicSinf2AndAlgebraTests(unittest.TestCase):
             # Explicit text/clcp aliases must route to text VM #3.
             k_c, _iv_c, _st_c = classic.derive_track_key_iv(b_txt, track="clcp")
             self.assertEqual(k_c, b"T" * 16)
+            with self.assertRaises(MediaError):
+                classic.derive_track_key_iv(b_aud, track="video")
+            with self.assertRaises(MediaError):
+                classic.derive_track_key_iv(b_vid, track="audio")
+            with self.assertRaises(MediaError):
+                classic.derive_track_key_iv(b_txt, track="video")
         self.assertEqual(calls, [("video", 0x25), ("text", 0x23), ("audio", 0x24), ("text", 0x23), ("text", 0x23)])
+        with self.assertRaises(MediaError):
+            classic.derive_video_key_iv(b_aud)
+        with self.assertRaises(MediaError):
+            classic.derive_audio_key_iv(b_vid)
 
-    def test_audio_vm_lifted_matches_reference_vector(self) -> None:
-        rk, steps = classic._run_audio_vm(bytes(range(16)), bytes(320))
-        self.assertEqual(len(rk), 88)
-        self.assertEqual(steps, 0)
-        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk))
-        digest = hashlib.sha256(b"".join(w.to_bytes(4, "little") for w in rk)).hexdigest()
-        self.assertEqual(digest, "1e6e2dc870de217eb93335fcea52f899459a60f51ff35dc214f4d3e21dd84463")
-        self.assertEqual(classic._run_audio_vm(bytes(range(16)), bytes(320))[0], rk)
-        custom_seed384 = bytes((i * 23 + 5) & 0xFF for i in range(384))
-        rk_384, s_384 = classic._run_audio_vm(bytes(range(16)), bytes(320), d80=custom_seed384)
-        rk_512, s_512 = classic._run_audio_vm(bytes(range(16)), bytes(320), d80=custom_seed384 + bytes(128))
-        self.assertEqual((len(rk_384), s_384, s_512), (88, 0, 0))
-        self.assertEqual(rk_384, rk_512)
-        self.assertNotEqual(rk_384, rk)
-
-    def test_bundle_contains_vm3_text_runtime(self) -> None:
-        rk, steps = classic._run_text_vm(bytes(range(16)), bytes(320))
-        self.assertEqual(len(rk), 88)
-        self.assertEqual(steps, 0)
-        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk))
-        digest = hashlib.sha256(b"".join(w.to_bytes(4, "little") for w in rk)).hexdigest()
-        self.assertEqual(digest, "e21668f1199d41de518489b4df6fcacbacedc4f07f874f55e7dde0779bcc2719")
-        self.assertEqual(classic._run_text_vm(bytes(range(16)), bytes(320))[0], rk)
-        custom_seed384 = bytes((i * 19 + 7) & 0xFF for i in range(384))
-        rk_384, s_384 = classic._run_text_vm(bytes(range(16)), bytes(320), d80=custom_seed384)
-        rk_512, s_512 = classic._run_text_vm(bytes(range(16)), bytes(320), d80=custom_seed384 + bytes(128))
-        self.assertEqual((len(rk_384), s_384, s_512), (88, 0, 0))
-        self.assertEqual(rk_384, rk_512)
-        self.assertNotEqual(rk_384, rk)
+    def test_text_vm_uses_explicit_synthetic_seed(self) -> None:
+        sinf_iv = bytes((i * 7 + 3) & 0xFF for i in range(16))
+        sinf_body = bytes((i * 11 + 5) & 0xFF for i in range(320))
+        seed_a = bytes((i * 19 + 7) & 0xFF for i in range(384))
+        seed_b = bytes((i * 23 + 13) & 0xFF for i in range(384))
+        rk_a, steps_a = classic._run_text_vm(sinf_iv, sinf_body, seed=seed_a)
+        rk_a_512, steps_512 = classic._run_text_vm(sinf_iv, sinf_body, d80=seed_a + bytes(128))
+        rk_b, _steps_b = classic._run_text_vm(sinf_iv, sinf_body, seed=seed_b)
+        self.assertEqual((len(rk_a), len(rk_b), steps_a, steps_512), (88, 88, 0, 0))
+        self.assertTrue(all(0 <= w <= 0xFFFFFFFF for w in rk_a))
+        self.assertEqual(rk_a, rk_a_512)
+        self.assertEqual(classic._run_text_vm(sinf_iv, sinf_body, seed=seed_a)[0], rk_a)
+        self.assertNotEqual(rk_a, rk_b)
+        with mock.patch.object(classic, "_MEDIA_D80", None):
+            with self.assertRaises(MediaError):
+                classic._run_text_vm(sinf_iv, sinf_body)
 
     def test_b1_dev_sinf2_three_track_regression(self) -> None:
         sample_dir = Path(__file__).resolve().parents[1] / "dev" / "tmp" / "B1-sinfs"
         needed = [sample_dir / f"480p_id{i}.sinf2" for i in (1, 2, 3)]
         if not all(p.is_file() for p in needed):
             self.skipTest("local B1-sinfs regression samples not present")
+        if classic.media_d80() is None:
+            self.skipTest("requires an explicit per-account media_d80 seed")
         sinfs = [(i, (sample_dir / f"480p_id{i}.sinf2").read_bytes()) for i in (1, 2, 3)]
         res = classic.derive_asset_keys(sinfs, is_video=True, include_subtitles=True)
         self.assertEqual(res["video"].key.hex(), "ff5eab6e462f465c3f42a5a3b73af639")
@@ -364,6 +381,65 @@ class ClassicContainerDecryptionTests(unittest.TestCase):
         self.assertEqual([pt_mp4[o : o + s] for o, s in s_samples], [sub_s0])
         # Literal b"drms"/b"sinf" inside mdat must NOT be touched.
         self.assertIn(b"drms" + b"sinf", pt_mp4[v_samples[0][0] : v_samples[0][0] + v_samples[0][1]])
+
+    def test_patch_classic_codec_boxes_rewrites_p608_to_c608(self) -> None:
+        from hiro.media import patch_classic_codec_boxes
+
+        k_a, iv_a = bytes(range(16)), bytes(range(16, 32))
+        k_s, iv_s = bytes(range(32, 48)), bytes(range(48, 64))
+        enc = build_classic_mp4(
+            audio_samples=[b"A" * 32], audio_key=k_a, audio_iv=iv_a,
+            subtitle_samples=[b"S" * 32], subtitle_key=k_s, subtitle_iv=iv_s,
+        )
+        idx = enc.find(b"c608")
+        self.assertGreater(idx, 0)
+        mdat_start = enc.find(b"mdat") + 4
+        mdat_before = enc[mdat_start:]
+        buf = bytearray(enc)
+        buf[idx : idx + 4] = b"p608"
+        counts = patch_classic_codec_boxes(buf)
+        self.assertEqual(counts, {"mp4a": 1, "avc1": 0, "c608": 1, "free": 2})
+        self.assertIn(b"c608", buf[:idx + 4])
+        self.assertNotIn(b"p608", buf[:idx + 4])
+        self.assertEqual(bytes(buf[mdat_start:]), mdat_before)
+
+    def test_patch_classic_codec_boxes_ignores_unrelated_and_unhandled_tracks(self) -> None:
+        from hiro.media import patch_classic_codec_boxes
+        from tests._fixtures_mp4 import build_box
+
+        # Non-sample-entry boxes inside moov must stay byte-for-byte untouched.
+        inner = build_box("free", b"\0\0\0\x08p608")
+        buf = bytearray(build_box("moov", build_box("udta", inner)))
+        counts = patch_classic_codec_boxes(buf)
+        self.assertEqual(counts, {"mp4a": 0, "avc1": 0, "free": 0})
+        self.assertEqual(
+            bytes(buf[-4:]), b"p608"
+        )
+
+        # Decrypting only audio must leave an unprocessed subtitle track intact.
+        k_a, iv_a = bytes(range(16)), bytes(range(16, 32))
+        k_s, iv_s = bytes(range(32, 48)), bytes(range(48, 64))
+        sub_pt = b"SUBTITLE_SAMPLE!" * 2
+        enc = build_classic_mp4(
+            audio_samples=[b"A" * 32], audio_key=k_a, audio_iv=iv_a,
+            subtitle_samples=[sub_pt], subtitle_key=k_s, subtitle_iv=iv_s,
+        )
+        c608_idx = enc.find(b"c608")
+        enc_p = bytearray(enc)
+        enc_p[c608_idx : c608_idx + 4] = b"p608"
+        enc_p = bytes(enc_p)
+        sample_before = list_classic_track_samples(enc_p, b"clcp")[0]
+        enc_sub_before = enc_p[sample_before[0] : sample_before[0] + sample_before[1]]
+
+        pt, stats = decrypt_classic_mp4(enc_p, {"audio": (k_a, iv_a)})
+        self.assertEqual(stats["tracks_decrypted"], {"audio": 1})
+        self.assertEqual(stats["boxes_patched"]["mp4a"], 1)
+        self.assertEqual(stats["boxes_patched"].get("c608", 0), 0)
+        self.assertIn(b"p608", pt[:c608_idx + 4])
+        sample_after = list_classic_track_samples(pt, b"clcp")[0]
+        self.assertEqual(
+            pt[sample_after[0] : sample_after[0] + sample_after[1]], enc_sub_before
+        )
 
     def test_decrypt_classic_mp4_co64_and_keep_boxes(self) -> None:
         k_a, iv_a = bytes(range(16)), bytes(range(16, 32))

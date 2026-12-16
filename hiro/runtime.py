@@ -120,6 +120,7 @@ from .subplayback import (
     lease_stop,
     playlist_url as dispatch_playlist_url,
 )
+from . import subplayback as subplayback_mod
 from .tokens import scrape_developer_token
 from .urls import (
     DEFAULT_APPLE_MASTER_TAG,
@@ -363,6 +364,7 @@ class _PrefetchedTrackStream:
     master_url: str = ''
     variant: Any = None
     variant_url: str = ''
+    sbsync_packet: bytes | None = None
 
 
 @dataclass
@@ -376,6 +378,7 @@ class Runtime:
     store_state_dir: Path | None = None
     backend_name: str = 'port'
     _backend: object = field(default=None, repr=False, compare=False)
+    classic_seed_ctx: Any = field(default=None, repr=False, compare=False)
 
     @classmethod
     def create(cls, state_dir, http=None, clock=None, user_agent=None, proxy=None,
@@ -394,10 +397,57 @@ class Runtime:
             insecure=insecure, retries=retries,
         )
         store_path = Path(store_state).expanduser() if store_state is not None else None
+        from . import classic, classic_seed
+
+        # Build an instance-scoped Classic seed context without mutating global
+        # state so multiple Runtime instances remain isolated under concurrency.
+        material_dirs: list[Path] = []
+        if store_path is not None:
+            material_dirs.append(store_path)
+        if path not in material_dirs:
+            material_dirs.append(path)
+
+        def _first_file(name: str) -> Path | None:
+            for directory in material_dirs:
+                candidate = directory / name
+                if candidate.is_file():
+                    return candidate
+            return None
+
+        fallback_seed: bytes | None = None
+        seed_path = _first_file('media_d80.bin')
+        if seed_path is not None:
+            try:
+                fallback_seed = classic.read_media_d80_file(seed_path)
+            except (OSError, ValueError) as exc:
+                _log.warning('classic: ignoring invalid media_d80.bin: {}', exc)
+        if fallback_seed is None:
+            try:
+                fallback_seed, _ = classic.read_media_d80_env()
+            except (OSError, ValueError) as exc:
+                _log.warning('classic: ignoring invalid HIRO_MEDIA_D80 env override: {}', exc)
+        account_material: tuple[bytes, str, bytes] | None = None
+        for material_dir in material_dirs:
+            sids_path = material_dir / 'IC-Info.sids'
+            device_path = material_dir / 'device.json'
+            if not (sids_path.is_file() and device_path.is_file()):
+                continue
+            try:
+                profile = load_profile(device_path)
+                account_material = classic_seed.validate_account_material(
+                    sids_path.read_bytes(), profile.android_id, profile.state.profile_data,
+                )
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                _log.warning('classic: ignoring account seed inputs: {}', exc)
+            break
+        classic_seed_ctx = classic_seed.ClassicSeedContext(
+            account_material=account_material,
+            fallback_seed=fallback_seed,
+        )
         from .backends.port import DEFAULT_AGENT
         return cls(state_dir=path, http=http, clock=clock,
                    user_agent=user_agent or DEFAULT_AGENT, store_state_dir=store_path,
-                   backend_name=backend)
+                   backend_name=backend, classic_seed_ctx=classic_seed_ctx)
 
     # ---- backend ----
     def backend(self):
@@ -1177,8 +1227,19 @@ class Runtime:
                 cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
                 if cookie_hdr:
                     cdn_headers['Cookie'] = cookie_hdr
+                seed_ctx = self.classic_seed_ctx
+                need_subkeybag = (
+                    seed_ctx is not None
+                    and not seed_ctx.has_account_material
+                    and seed_ctx.fallback_seed is None
+                )
+                is_music_video = link.kind in ('music-video', 'music-videos')
+                bootstrap_keybag = need_subkeybag and is_music_video
                 try:
-                    doc = dispatch_document(client, session, store_profile, adam_id)
+                    doc, sbsync_packet = self._call_dispatch(
+                        client, session, store_profile, adam_id,
+                        bootstrap=bootstrap_keybag,
+                    )
                     if not amd_retried and is_amd_clock_retryable(doc):
                         amd_retried = True
                         _log.warning(
@@ -1186,7 +1247,10 @@ class Runtime:
                             doc.get('customerMessage') or 'AMD-Action',
                             adam_id,
                         )
-                        doc = dispatch_document(client, session, store_profile, adam_id)
+                        doc, sbsync_packet = self._call_dispatch(
+                            client, session, store_profile, adam_id,
+                            bootstrap=bootstrap_keybag,
+                        )
                 except (PlaylistError, FpsError) as exc:
                     failure_info = classify_session_failure(error=exc)
                     if failure_info is not None:
@@ -1195,9 +1259,9 @@ class Runtime:
                     raise
                 hls_url = dispatch_hls_playlist_url(doc)
                 classic_assets = dispatch_classic_assets(doc)
-                if classic_assets and (link.kind in ('music-video', 'music-videos') or not hls_url):
+                if classic_assets and (is_music_video or not hls_url):
                     from .classic import select_classic_asset
-                    prefer_video = link.kind in ('music-video', 'music-videos') or any(a.is_video for a in classic_assets)
+                    prefer_video = is_music_video or any(a.is_video for a in classic_assets)
                     asset = select_classic_asset(classic_assets, video_quality=video_quality, prefer_video=prefer_video)
                     codec_tag, quality_tag = stream_template_tags(classic_asset=asset)
                     rank = stream_template_rank(classic_asset=asset, candidate_index=0)
@@ -1211,6 +1275,7 @@ class Runtime:
                         doc=doc,
                         cdn_headers=cdn_headers,
                         classic_assets=tuple(classic_assets),
+                        sbsync_packet=sbsync_packet,
                     )
                 try:
                     master_url = dispatch_playlist_url(doc)
@@ -1788,7 +1853,16 @@ class Runtime:
             format_bytes(asset.file_size) if asset.file_size else '-',
             ','.join(asset_desc['tracks']) or '-',
         )
-        keys_by_track = derive_asset_keys(asset.sinfs, is_video=asset.is_video, include_subtitles=True)
+        keys_by_track = (
+            derive_asset_keys(
+                asset.sinfs,
+                is_video=asset.is_video,
+                include_subtitles=True,
+                seed_context=self.classic_seed_ctx,
+            )
+            if self.classic_seed_ctx is not None
+            else derive_asset_keys(asset.sinfs, is_video=asset.is_video, include_subtitles=True)
+        )
         _log.info(
             'classic: derived {} track key(s) ({})',
             len(keys_by_track),
@@ -1882,6 +1956,58 @@ class Runtime:
             'fps_cert': ctx.get('fps_cert_info'),
         }
 
+    def _bind_classic_subkeybag(
+        self, doc: dict, sbsync_packet: bytes | None, *, session, store_profile,
+    ) -> bool:
+        """Bind Classic account fields from a full subKeyBag returned by dispatch."""
+        seed_ctx = self.classic_seed_ctx
+        if seed_ctx is None or seed_ctx.has_account_material or sbsync_packet is None:
+            return False
+        from . import sbsync as sbsync_mod
+        from .subplayback import key_bag
+
+        bag = key_bag(doc)
+        if not bag:
+            return False
+        try:
+            mid18 = sbsync_mod.machine_id18_from_guid(getattr(store_profile, 'guid', ''))
+            dsid = int(session.dsid)
+            decrypted = sbsync_mod.decrypt_sbsync(
+                sbsync_packet, dsid=dsid, machine_id18=mid18,
+            )
+            if not decrypted['mac_ok']:
+                _log.warning('classic: ignoring subKeyBag from sbsync with invalid MAC')
+                return False
+            mid60 = bytes(store_profile.state.profile_data)
+            bound = seed_ctx.bind_subkeybag(
+                bag,
+                decrypted['plaintext'],
+                dsid=dsid,
+                mid18=mid18,
+                android_id=store_profile.android_id,
+                mid60=mid60,
+            )
+        except Exception as exc:  # noqa: BLE001 - optional import must not block playback
+            _log.warning(
+                'classic: ignoring subKeyBag account fields ({}: {})',
+                type(exc).__name__, exc,
+            )
+            return False
+        if bound:
+            _log.info('classic: imported account fields from subKeyBag')
+        else:
+            _log.debug('classic: partial subKeyBag carried no new account fields')
+        return bound
+
+    def _call_dispatch(self, client, session, store_profile, adam_id, *, bootstrap: bool) -> tuple[dict, bytes | None]:
+        """Call subPlaybackDispatch and capture the generated sbsync packet."""
+        subplayback_mod.prepare_dispatch_sbsync(bootstrap=bootstrap)
+        try:
+            doc = dispatch_document(client, session, store_profile, adam_id)
+        finally:
+            packet = subplayback_mod.consume_dispatch_sbsync()
+        return doc, packet
+
     def _execute_single_track(
         self,
         ctx: dict,
@@ -1925,9 +2051,17 @@ class Runtime:
             active_prefetched = None
             using_prefetched = cur_prefetched is not None
             if normalized_source == 'subplayback':
+                seed_ctx = self.classic_seed_ctx
+                need_subkeybag = (
+                    seed_ctx is not None
+                    and not seed_ctx.has_account_material
+                    and seed_ctx.fallback_seed is None
+                )
+                is_music_video = link.kind in ('music-video', 'music-videos')
                 if cur_prefetched is not None and cur_prefetched.doc is not None:
                     doc = cur_prefetched.doc
                     cdn_headers = dict(cur_prefetched.cdn_headers)
+                    sbsync_packet = cur_prefetched.sbsync_packet
                 else:
                     cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
                     cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
@@ -1935,8 +2069,12 @@ class Runtime:
                     if cookie_hdr:
                         cdn_headers['Cookie'] = cookie_hdr
 
+                    bootstrap_keybag = need_subkeybag and is_music_video
                     try:
-                        doc = dispatch_document(client, session, store_profile, adam_id)
+                        doc, sbsync_packet = self._call_dispatch(
+                            client, session, store_profile, adam_id,
+                            bootstrap=bootstrap_keybag,
+                        )
                         if not amd_retried and is_amd_clock_retryable(doc):
                             amd_retried = True
                             _log.warning(
@@ -1944,7 +2082,10 @@ class Runtime:
                                 doc.get('customerMessage') or 'AMD-Action',
                                 adam_id,
                             )
-                            doc = dispatch_document(client, session, store_profile, adam_id)
+                            doc, sbsync_packet = self._call_dispatch(
+                                client, session, store_profile, adam_id,
+                                bootstrap=bootstrap_keybag,
+                            )
                     except (PlaylistError, FpsError) as exc:
                         failure_info = classify_session_failure(error=exc)
                         if failure_info is not None:
@@ -1953,7 +2094,12 @@ class Runtime:
                         raise
                 hls_url = dispatch_hls_playlist_url(doc)
                 classic_assets = dispatch_classic_assets(doc)
-                if classic_assets and (link.kind in ('music-video', 'music-videos') or not hls_url):
+                if classic_assets and (is_music_video or not hls_url):
+                    if need_subkeybag:
+                        self._bind_classic_subkeybag(
+                            doc, sbsync_packet, session=session,
+                            store_profile=store_profile,
+                        )
                     classic_result = self._try_execute_classic_assets(
                         ctx,
                         link=link,

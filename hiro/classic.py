@@ -4,9 +4,10 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
 import struct
-from typing import Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .errors import MediaError, PlaylistError
 from .log import get_logger
@@ -23,6 +24,7 @@ __all__ = [
     "is_classic_vm_available",
     "normalize_video_quality",
     "iv_from_sinf2",
+    "sinf2_key_id",
     "sinf2_track_type",
     "parse_video_sinf2",
     "parse_audio_sinf2",
@@ -76,7 +78,12 @@ _VIDEO_FLAVOR_META: dict[str, tuple[str, str]] = {
 
 _IV_TAG = b"\x04\x10"
 _SINF_BLOCK_TAG = b"\x04\x82\x01\x5c"
-_SINF_MAGIC = b"\x05\x00\x00\x02"
+# A 04 82 01 5c block is followed by a 12 B preamble: TT(4 BE) || 00000000(4) || key-id(4).
+# The trailing key id is bound to the FairPlay keybag that answered the dispatch, so it
+# differs per account ("05 00 00 02" for one keybag generation, "05 00 00 06" for another).
+# It must never be matched against a fixed constant: doing so hid the block preamble from
+# other accounts entirely, which silently degraded track-type detection to sinf id guessing.
+_SINF_PREAMBLE_RESERVED = b"\x00\x00\x00\x00"
 _TT_TEXT = 0x23
 _TT_AUDIO = 0x24
 _TT_VIDEO = 0x25
@@ -88,17 +95,91 @@ _TT_TO_TRACK: dict[int, str] = {
 
 _MASK32 = 0xFFFFFFFF
 
-# Shared static 384-byte seed buffer consumed by both video and audio Classic VMs.
-_D80_CONST = bytes.fromhex(
-    "3f6fec3ebff9190a42903e7af3d2398439232a3c9fce1d84b848bb3b97df847874c7f0e97582830120cf169fc037b831"
-    "11dafe082fe916b3b3170011cb7fae8a054e0d36a13660a6eac52c5d138fee60d3de2654174bcf1fd235d9db8b9a8ff0"
-    "54a60ca2e623e2dc757f31e4cc547435f62c491317d02bc7f8d149d1f9b0b596aa98e1e428faa88f4330a69d66d20339"
-    "55f1f4c3a05159a0d22d9c498e05437c91ee58d194f133084001ed7f77d8ec6f142b1c921edc82047b227c139af8bc39"
-    "6e716a5edc4221cacc8f6cb99355cb056f7b1de56573aa8dfc8eaa03cea6bd2de7cd46847bdc8e919e6104e354a59767"
-    "39f2d1f12d0ba9c64e940fc5bbac712625eb1e0321fb38cace7861577a644e4a44b546446c05e92f900a82021b805733"
-    "7aa5c5fdabcc86d9cea0ff82ef3ee3417932b3702f4d2abda49ad937442017ab3b422215596425ff92810d367f521944"
-    "6106a57df8c27c04648f43c720660b1c6b2147e226c1b5d3f05e38d25562f955c10f884d25eb5a8106bbeada7942737b"
-) + bytes(128)
+# Per-account Classic media VM seed (384 B, padded to a 512 B VM slot image).
+#
+# The Classic video (TT=0x25), audio (TT=0x24), and subtitle (TT=0x23) key derivations
+# all start from a per-account 384-byte seed derived from the account's FairPlay keybag
+# (IC-Info.sids -> (x16, C384) -> seed expansion). No real account seed is embedded
+# in source code; callers supply either an instance-scoped ``ClassicSeedContext``
+# (bound by ``Runtime.create`` / CLI ``--state``), process-level account material
+# via ``classic_seed.set_account_material()``, or an explicit captured seed via
+# ``set_media_d80()`` / ``HIRO_MEDIA_D80`` / ``HIRO_MEDIA_D80_FILE``.
+MEDIA_D80_SIZE = 384
+_MEDIA_D80_SLOT = 512
+_MEDIA_D80: bytes | None = None
+
+
+def set_media_d80(seed: bytes | bytearray | memoryview) -> None:
+    """Bind the process-level fallback 384-byte media VM seed."""
+    raw = bytes(seed)
+    if len(raw) not in (MEDIA_D80_SIZE, _MEDIA_D80_SLOT):
+        raise ValueError(
+            f"media d80 seed must be {MEDIA_D80_SIZE} bytes, got {len(raw)}"
+        )
+    global _MEDIA_D80
+    _MEDIA_D80 = raw[:MEDIA_D80_SIZE].ljust(_MEDIA_D80_SLOT, b"\x00")
+
+
+def media_d80() -> bytes | None:
+    """Return the process-level 384-byte fallback seed, or ``None`` if unset."""
+    return None if _MEDIA_D80 is None else _MEDIA_D80[:MEDIA_D80_SIZE]
+
+
+def load_media_d80_file(path: str | os.PathLike[str]) -> bytes:
+    """Read a 384-byte seed from ``path``, bind it at process level, and return it."""
+    raw = read_media_d80_file(path)
+    set_media_d80(raw)
+    return raw
+
+
+def read_media_d80_file(path: str | os.PathLike[str]) -> bytes:
+    """Read and validate a 384-byte Classic media VM seed from ``path`` without mutating globals."""
+    raw = Path(path).read_bytes()
+    if len(raw) not in (MEDIA_D80_SIZE, _MEDIA_D80_SLOT):
+        raise ValueError(
+            f"media d80 seed must be {MEDIA_D80_SIZE} bytes, got {len(raw)}"
+        )
+    return raw[:MEDIA_D80_SIZE]
+
+
+def read_media_d80_env() -> tuple[bytes | None, str | None]:
+    """Read a 384-byte fallback seed from ``HIRO_MEDIA_D80`` or ``HIRO_MEDIA_D80_FILE``."""
+    hexed = os.environ.get("HIRO_MEDIA_D80", "").strip()
+    if hexed:
+        raw = bytes.fromhex(hexed)
+        if len(raw) not in (MEDIA_D80_SIZE, _MEDIA_D80_SLOT):
+            raise ValueError(
+                f"HIRO_MEDIA_D80 must decode to {MEDIA_D80_SIZE} bytes, got {len(raw)}"
+            )
+        return raw[:MEDIA_D80_SIZE], "env:HIRO_MEDIA_D80"
+    path = os.environ.get("HIRO_MEDIA_D80_FILE", "").strip()
+    if path:
+        return read_media_d80_file(path), "env:HIRO_MEDIA_D80_FILE"
+    return None, None
+
+
+def reset_media_d80() -> None:
+    """Reset the process-level fallback media seed (re-applying any valid env override)."""
+    global _MEDIA_D80
+    _MEDIA_D80 = None
+    try:
+        _apply_media_d80_env()
+    except (OSError, ValueError):
+        pass
+
+
+def _apply_media_d80_env() -> None:
+    """Bind the seed from ``HIRO_MEDIA_D80`` (hex) or ``HIRO_MEDIA_D80_FILE``."""
+    seed, _src = read_media_d80_env()
+    if seed is not None:
+        set_media_d80(seed)
+
+
+try:
+    _apply_media_d80_env()
+except (OSError, ValueError):
+    # A malformed override must not break import; leave fallback seed unset.
+    pass
 
 # Standard AES-128 S-box & round constants for algebraic schedule verification.
 _SBOX = (
@@ -295,10 +376,121 @@ def _apply_diag8(mats_by_shift: Mapping[int, Sequence[int]], w: int) -> int:
 
 
 # ---- sinf2 parsing ----
+_PKCS7_DATA_OID = b"\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01"
+
+
+def _read_der_tlv(data: bytes, pos: int, end: int) -> tuple[int, int, int, int] | None:
+    """Return ``(tag, val_start, val_end, next_pos)`` for one DER TLV or ``None``."""
+    if pos + 2 > end:
+        return None
+    tag = data[pos]
+    lb = data[pos + 1]
+    off = pos + 2
+    if lb < 0x80:
+        length = lb
+    else:
+        n = lb & 0x7F
+        if n == 0 or n > 4 or off + n > end:
+            return None
+        length = int.from_bytes(data[off : off + n], "big")
+        off += n
+    val_end = off + length
+    if val_end > end:
+        return None
+    return tag, off, val_end, val_end
+
+
+def _iter_der_children(data: bytes, start: int, end: int) -> list[tuple[int, int, int]]:
+    items: list[tuple[int, int, int]] = []
+    pos = start
+    while pos < end:
+        tlv = _read_der_tlv(data, pos, end)
+        if tlv is None:
+            return []
+        tag, vs, ve, pos = tlv
+        items.append((tag, vs, ve))
+    return items
+
+
+def _parse_sinf2_der_metadata(data: bytes) -> tuple[bool, bytes | None, int | None, bytes | None]:
+    """Extract ``(is_pkcs7_meta, fourcc, user_id, iv16)`` from a PKCS#7 SignedData sinf2 payload."""
+    der_start = 0
+    if len(data) >= 26 and data[4:8] == b"UUID" and data[24] == 0x30:
+        der_start = 24
+    elif not data or data[0] != 0x30:
+        return False, None, None, None
+
+    outer = _read_der_tlv(data, der_start, len(data))
+    if outer is None or outer[0] != 0x30:
+        return False, None, None, None
+    ci_children = _iter_der_children(data, outer[1], outer[2])
+    if len(ci_children) < 2 or ci_children[1][0] != 0xA0:
+        return False, None, None, None
+    sd_tlv = _read_der_tlv(data, ci_children[1][1], ci_children[1][2])
+    if sd_tlv is None or sd_tlv[0] != 0x30:
+        return False, None, None, None
+
+    inner_set: tuple[int, int] | None = None
+    for tag, vs, ve in _iter_der_children(data, sd_tlv[1], sd_tlv[2]):
+        if tag != 0x30:
+            continue
+        ec_children = _iter_der_children(data, vs, ve)
+        if (
+            len(ec_children) >= 2
+            and ec_children[0][0] == 0x06
+            and data[ec_children[0][1] : ec_children[0][2]] == _PKCS7_DATA_OID
+            and ec_children[1][0] == 0xA0
+        ):
+            oct_tlv = _read_der_tlv(data, ec_children[1][1], ec_children[1][2])
+            if oct_tlv is None or oct_tlv[0] != 0x04:
+                continue
+            set_tlv = _read_der_tlv(data, oct_tlv[1], oct_tlv[2])
+            if set_tlv is not None and set_tlv[0] == 0x31:
+                inner_set = (set_tlv[1], set_tlv[2])
+                break
+    if inner_set is None:
+        return False, None, None, None
+
+    for tag, vs, ve in _iter_der_children(data, inner_set[0], inner_set[1]):
+        if tag != 0x30:
+            continue
+        rec = _iter_der_children(data, vs, ve)
+        if len(rec) < 3 or rec[0][0] != 0x02 or rec[1][0] != 0x02 or rec[2][0] != 0x04:
+            continue
+        rec_type = int.from_bytes(data[rec[0][1] : rec[0][2]], "big")
+        rec_ver = int.from_bytes(data[rec[1][1] : rec[1][2]], "big")
+        if rec_type != 1 or rec_ver != 1:
+            continue
+        meta_tlv = _read_der_tlv(data, rec[2][1], rec[2][2])
+        if meta_tlv is None or meta_tlv[0] != 0x30:
+            return True, None, None, None
+        fields = _iter_der_children(data, meta_tlv[1], meta_tlv[2])
+        if len(fields) < 2 or fields[0][0] != 0x02 or fields[1][0] != 0x02:
+            return True, None, None, None
+        fourcc = data[fields[0][1] : fields[0][2]]
+        user_id = int.from_bytes(data[fields[1][1] : fields[1][2]], "big")
+        iv16: bytes | None = None
+        for f_tag, f_vs, f_ve in reversed(fields):
+            if f_tag == 0x04 and (f_ve - f_vs) == 16:
+                iv16 = data[f_vs:f_ve]
+                break
+        return True, fourcc, user_id, iv16
+    return True, None, None, None
+
+
 def iv_from_sinf2(sinf2_bytes: bytes) -> bytes:
-    """Extract the 16-byte plaintext IV from the last 04 10 OCTET STRING in sinf2."""
+    """Extract the 16-byte plaintext IV from a Classic sinf2 payload."""
     data = bytes(sinf2_bytes)
-    last = data.rfind(_IV_TAG)
+    is_pkcs7_meta, _fourcc, _user_id, der_iv = _parse_sinf2_der_metadata(data)
+    if is_pkcs7_meta:
+        if der_iv is not None:
+            return der_iv
+        raise MediaError("sinf2 PKCS#7 metadata does not contain a 16-byte IV")
+    block_pos, _ = _find_sinf_block(data)
+    if block_pos >= 0:
+        last = data.rfind(_IV_TAG, 0, block_pos)
+    else:
+        last = data.rfind(_IV_TAG)
     if last < 0:
         raise MediaError("sinf2 does not contain a 16-byte IV marker (04 10)")
     iv = data[last + 2 : last + 18]
@@ -316,11 +508,22 @@ def _find_sinf_block(data: bytes) -> tuple[int, int | None]:
             break
         if first_valid < 0:
             first_valid = pos
-        if data[pos + 12 : pos + 16] == _SINF_MAGIC:
-            tt = struct.unpack_from(">I", data, pos + 4)[0]
-            return pos, (tt if tt in _TT_TO_TRACK else None)
+        if data[pos + 8 : pos + 12] != _SINF_PREAMBLE_RESERVED:
+            start = pos + 1
+            continue
+        tt = struct.unpack_from(">I", data, pos + 4)[0]
+        if tt in _TT_TO_TRACK:
+            return pos, tt
         start = pos + 1
     return first_valid, None
+
+
+def sinf2_key_id(sinf2_bytes: bytes) -> bytes | None:
+    """Return the 4 B FairPlay key id carried by the sinf2 block preamble, if present."""
+    pos, _tt = _find_sinf_block(bytes(sinf2_bytes))
+    if pos < 0 or pos + 352 > len(sinf2_bytes):
+        return None
+    return bytes(sinf2_bytes[pos + 12 : pos + 16])
 
 
 def sinf2_track_type(sinf2_bytes: bytes) -> int | None:
@@ -640,25 +843,38 @@ def _vid_aes_cbc_decrypt(iv16: bytes, body320: bytes, rks: tuple[tuple[int, int,
     return bytes(out)
 
 
+def _require_slot_seed(seed: bytes | None) -> bytes:
+    if seed is not None:
+        raw = bytes(seed)
+        if len(raw) not in (MEDIA_D80_SIZE, _MEDIA_D80_SLOT):
+            raise MediaError(f"media d80 seed must be {MEDIA_D80_SIZE} bytes", length=len(raw))
+        return raw[:MEDIA_D80_SIZE].ljust(_MEDIA_D80_SLOT, b"\x00")
+    if _MEDIA_D80 is not None:
+        return _MEDIA_D80
+    raise MediaError(
+        "Classic media seed is not configured for this account "
+        "(provide IC-Info.sids + device.json, <state>/media_d80.bin, or --d80)"
+    )
+
+
 def _run_video_vm(
     sinf_iv: bytes,
     sinf_body: bytes,
     *,
-    d80: bytes = _D80_CONST,
+    d80: bytes | None = None,
+    seed: bytes | None = None,
     max_steps: int = 2_000_000,
 ) -> tuple[bytes, int]:
     del max_steps
     iv = bytes(sinf_iv)
     body = bytes(sinf_body)
-    seed = bytes(d80)
+    slot_seed = _require_slot_seed(seed if seed is not None else d80)
     if len(iv) != 16:
         raise ValueError(f"sinf_iv must be 16 bytes, got {len(iv)}")
     if len(body) < 320:
         raise ValueError(f"sinf_body must be at least 320 bytes, got {len(body)}")
-    if len(seed) not in (384, 512):
-        raise ValueError(f"d80 must be 384 or 512 bytes, got {len(seed)}")
 
-    rks = _vid_derive_rks_eq_words(seed[:384])
+    rks = _vid_derive_rks_eq_words(slot_seed[:MEDIA_D80_SIZE])
     p = _vid_aes_cbc_decrypt(iv, body[:320], rks)
 
     w0, w1, w2, w3 = struct.unpack_from(">4I", p, 0)
@@ -762,7 +978,16 @@ def _d98_to_k0(d98_bytes: bytes) -> bytes:
             vec[pc] = rows[idx][fc]
         basis.append([sum(vec[col * 8 + row] << row for row in range(8)) for col in range(8)])
 
-    if not basis or len(basis) > 12:
+    if not basis:
+        # The output stops satisfying the AES-128 key-schedule relations whenever the
+        # d80 seed it ran with belongs to a different FairPlay keybag than the sinf2. The
+        # seed is per-account key material, not a library constant.
+        raise MediaError(
+            "video sinf2 was not wrapped for this account's FairPlay keybag "
+            "(no AES-128 key-schedule solution; seed/keybag mismatch)",
+            dim=0,
+        )
+    if len(basis) > 12:
         raise MediaError("unexpected GF(2) nullspace dimension for video sinf2", dim=len(basis))
 
     matches: list[bytes] = []
@@ -781,11 +1006,46 @@ def _d98_to_k0(d98_bytes: bytes) -> bytes:
     return matches[0]
 
 
-def derive_video_key_iv(sinf2_bytes: bytes) -> tuple[bytes, bytes, int]:
+def _resolve_media_seed(sinf2_bytes: bytes, *, seed_context: Any = None) -> bytes:
+    """Return the per-account 384-byte seed for ``sinf2_bytes`` or raise ``MediaError``."""
+    from . import classic_seed
+
+    if seed_context is not None:
+        try:
+            seed = seed_context.resolve_seed(sinf2_bytes)
+        except Exception as exc:
+            raise MediaError("classic account seed derivation failed", detail=str(exc)) from exc
+        if seed is not None:
+            return seed
+        raise MediaError(
+            "Classic media seed is not configured for this account "
+            "(provide IC-Info.sids + device.json, <state>/media_d80.bin, or --d80)"
+        )
+    if classic_seed.account_material_bound():
+        try:
+            seed = classic_seed.resolve_seed_for_sinf2(sinf2_bytes)
+        except Exception as exc:
+            raise MediaError("classic account seed derivation failed", detail=str(exc)) from exc
+        if seed is not None:
+            return seed
+    if _MEDIA_D80 is not None:
+        return _MEDIA_D80[:MEDIA_D80_SIZE]
+    raise MediaError(
+        "Classic media seed is not configured for this account "
+        "(provide IC-Info.sids + device.json, <state>/media_d80.bin, or --d80)"
+    )
+
+
+def derive_video_key_iv(sinf2_bytes: bytes, *, seed_context: Any = None) -> tuple[bytes, bytes, int]:
     """Derive (key16, iv16, vm_steps) for a Classic video track from its sinf2 payload."""
+    tt = sinf2_track_type(sinf2_bytes)
+    if tt is not None and tt != _TT_VIDEO:
+        raise MediaError("sinf2 track type is not video", track_type=tt)
     iv = iv_from_sinf2(sinf2_bytes)
     sinf_iv, sinf_body = parse_video_sinf2(sinf2_bytes)
-    d98, steps = _run_video_vm(sinf_iv, sinf_body)
+    d98, steps = _run_video_vm(
+        sinf_iv, sinf_body, seed=_resolve_media_seed(sinf2_bytes, seed_context=seed_context)
+    )
     key = _d98_to_k0(d98)
     return key, iv, steps
 
@@ -856,7 +1116,12 @@ def _find_rk88_chains(groups: list[list[int]], reps: list[int]) -> list[list[int
                 indeg[b] = indeg.get(b, 0) + 1
                 total_edges += 1
     if total_edges == 0:
-        raise MediaError("audio RK88 chain has no valid edges (wrong VM or track type)", edges=0, starts=0)
+        raise MediaError(
+            "audio sinf2 was not wrapped for this account's FairPlay keybag "
+            "(RK88 chain has no valid edges; seed/keybag mismatch)",
+            edges=0,
+            starts=0,
+        )
     starts = [r for r in adj if indeg.get(r, 0) == 0]
     if len(starts) == 1 and all(len(vs) == 1 for vs in adj.values()):
         chain = [starts[0]]
@@ -1054,21 +1319,20 @@ def _run_text_vm(
     sinf_iv: bytes,
     sinf_body: bytes,
     *,
-    d80: bytes = _D80_CONST,
+    d80: bytes | None = None,
+    seed: bytes | None = None,
     max_steps: int = 10_000_000,
 ) -> tuple[list[int], int]:
     del max_steps
     iv = bytes(sinf_iv)
     body = bytes(sinf_body)
-    seed = bytes(d80)
+    slot_seed = _require_slot_seed(seed if seed is not None else d80)
     if len(iv) != 16:
         raise ValueError(f"sinf_iv must be 16 bytes, got {len(iv)}")
     if len(body) < 320:
         raise ValueError(f"sinf_body must be at least 320 bytes, got {len(body)}")
-    if len(seed) not in (384, 512):
-        raise ValueError(f"d80 must be 384 or 512 bytes, got {len(seed)}")
 
-    eq_rks = _text_derive_eq_rks(seed[:384])
+    eq_rks = _text_derive_eq_rks(slot_seed[:MEDIA_D80_SIZE])
     h2_pre = _vid_aes_cbc_decrypt(iv, body[:320], eq_rks)
 
     h2 = bytearray(h2_pre[p] for p in _TEXT_PERM)
@@ -1117,10 +1381,18 @@ def _run_text_vm(
     return rk, 0
 
 
-def derive_text_key_iv(sinf2_bytes: bytes, *, max_steps: int = 10_000_000) -> tuple[bytes, bytes, int]:
+def derive_text_key_iv(
+    sinf2_bytes: bytes, *, max_steps: int = 10_000_000, seed_context: Any = None
+) -> tuple[bytes, bytes, int]:
     """Derive (key16, iv16, block_steps) for a Classic text/subtitle track (TT=0x23)."""
+    tt = sinf2_track_type(sinf2_bytes)
+    if tt is not None and tt != _TT_TEXT:
+        raise MediaError("sinf2 track type is not text/subtitle", track_type=tt)
     iv, sinf_iv, sinf_body = parse_audio_sinf2(sinf2_bytes)
-    rk, steps = _run_text_vm(sinf_iv, sinf_body, max_steps=max_steps)
+    rk, steps = _run_text_vm(
+        sinf_iv, sinf_body, max_steps=max_steps,
+        seed=_resolve_media_seed(sinf2_bytes, seed_context=seed_context),
+    )
     key = _decode_text_rk88(rk)
     return key, iv, steps
 
@@ -1323,21 +1595,20 @@ def _run_audio_vm(
     sinf_iv: bytes,
     sinf_body: bytes,
     *,
-    d80: bytes = _D80_CONST,
+    d80: bytes | None = None,
+    seed: bytes | None = None,
     max_steps: int = 5_000_000,
 ) -> tuple[list[int], int]:
     del max_steps
     iv = bytes(sinf_iv)
     body = bytes(sinf_body)
-    seed = bytes(d80)
+    slot_seed = _require_slot_seed(seed if seed is not None else d80)
     if len(iv) != 16:
         raise ValueError(f"sinf_iv must be 16 bytes, got {len(iv)}")
     if len(body) < 320:
         raise ValueError(f"sinf_body must be at least 320 bytes, got {len(body)}")
-    if len(seed) not in (384, 512):
-        raise ValueError(f"d80 must be 384 or 512 bytes, got {len(seed)}")
 
-    eq_rks = _aud_derive_eq_rks(seed[:384])
+    eq_rks = _aud_derive_eq_rks(slot_seed[:MEDIA_D80_SIZE])
     raw = _vid_aes_cbc_decrypt(iv, body[:320], eq_rks)
 
     stm = _aud_prng_stream_304(raw[:16])
@@ -1377,31 +1648,48 @@ def _run_audio_vm(
     return out, 0
 
 
-def derive_audio_key_iv(sinf2_bytes: bytes, *, max_steps: int = 5_000_000) -> tuple[bytes, bytes, int]:
+def derive_audio_key_iv(
+    sinf2_bytes: bytes, *, max_steps: int = 5_000_000, seed_context: Any = None
+) -> tuple[bytes, bytes, int]:
     """Derive (key16, iv16, block_steps) for a Classic audio (TT=0x24) or subtitle (TT=0x23) track from sinf2."""
-    if sinf2_track_type(sinf2_bytes) == _TT_TEXT:
+    tt = sinf2_track_type(sinf2_bytes)
+    if tt == _TT_TEXT:
+        if seed_context is not None:
+            return derive_text_key_iv(sinf2_bytes, max_steps=max(max_steps, 10_000_000), seed_context=seed_context)
         return derive_text_key_iv(sinf2_bytes, max_steps=max(max_steps, 10_000_000))
+    if tt is not None and tt != _TT_AUDIO:
+        raise MediaError("sinf2 track type is not audio", track_type=tt)
     iv, sinf_iv, sinf_body = parse_audio_sinf2(sinf2_bytes)
-    rk, steps = _run_audio_vm(sinf_iv, sinf_body, max_steps=max_steps)
+    rk, steps = _run_audio_vm(
+        sinf_iv, sinf_body, max_steps=max_steps,
+        seed=_resolve_media_seed(sinf2_bytes, seed_context=seed_context),
+    )
     key = _decode_audio_rk88(rk)
     return key, iv, steps
 
 
-def derive_track_key_iv(sinf2_bytes: bytes, track: str = "audio") -> tuple[bytes, bytes, int]:
+def derive_track_key_iv(
+    sinf2_bytes: bytes, track: str = "audio", *, seed_context: Any = None
+) -> tuple[bytes, bytes, int]:
     """Derive (key16, iv16, steps) for a Classic track (audio, video, or subtitle/text/clcp)."""
     normalized = track.strip().lower()
     if normalized not in ("video", "audio", "subtitle", "text", "clcp"):
         raise ValueError("track must be 'audio', 'video', or 'subtitle'")
     tt = sinf2_track_type(sinf2_bytes)
+    expected = _TT_TO_TRACK.get(tt) if tt is not None else None
+    requested = {"text": "subtitle", "clcp": "subtitle"}.get(normalized, normalized)
+    if expected is not None and requested != expected and not (expected == "subtitle" and normalized == "audio"):
+        raise MediaError("sinf2 track type does not match requested track", track=normalized, track_type=tt)
+    kwargs: dict[str, Any] = {"seed_context": seed_context} if seed_context is not None else {}
     if tt == _TT_TEXT:
-        return derive_text_key_iv(sinf2_bytes)
+        return derive_text_key_iv(sinf2_bytes, **kwargs)
     if tt == _TT_AUDIO:
-        return derive_audio_key_iv(sinf2_bytes)
+        return derive_audio_key_iv(sinf2_bytes, **kwargs)
     if normalized == "video":
-        return derive_video_key_iv(sinf2_bytes)
+        return derive_video_key_iv(sinf2_bytes, **kwargs)
     if normalized in ("subtitle", "text", "clcp"):
-        return derive_text_key_iv(sinf2_bytes)
-    return derive_audio_key_iv(sinf2_bytes)
+        return derive_text_key_iv(sinf2_bytes, **kwargs)
+    return derive_audio_key_iv(sinf2_bytes, **kwargs)
 
 
 def _resolve_sinf_tracks(
@@ -1439,6 +1727,7 @@ def derive_asset_keys(
     *,
     is_video: bool = True,
     include_subtitles: bool = True,
+    seed_context: Any = None,
 ) -> dict[str, TrackKeyMaterial]:
     """Derive AES-128 keys/IVs for every track declared in a Classic asset sinfs list."""
     normalized_entries: list[tuple[int, bytes]] = []
@@ -1459,8 +1748,18 @@ def derive_asset_keys(
     for tid, track, sinf2 in _resolve_sinf_tracks(normalized_entries, is_video=is_video):
         if track == "subtitle" and not include_subtitles:
             continue
-        _log.info("classic: deriving %s key via sinf2 VM (id=%d)...", track, tid)
-        key, iv, steps = derive_track_key_iv(sinf2, track)
+        kid = sinf2_key_id(sinf2)
+        _log.info(
+            "classic: deriving %s key via sinf2 VM (id=%d, key_id=%s)...",
+            track,
+            tid,
+            kid.hex() if kid else "?",
+        )
+        key, iv, steps = (
+            derive_track_key_iv(sinf2, track, seed_context=seed_context)
+            if seed_context is not None
+            else derive_track_key_iv(sinf2, track)
+        )
         results[track] = TrackKeyMaterial(track_id=tid, track=track, key=key, iv=iv, steps=steps)
     if not results:
         raise MediaError("Classic asset had no supported track sinf2 entries")
