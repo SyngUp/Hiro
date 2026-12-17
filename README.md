@@ -222,7 +222,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--overwrite` | Overwrite existing output files (refused by default) |
 | `--concurrency <N>` | Segment download concurrency, `1`–`8` (default: `4`) |
 | `--song-concurrency <N>` | Concurrent tracks for a single collection URL or a multi-URL batch, `1`–`8` (default: `4`). Use `1` for serial downloads. `--lease` always runs tracks serially. Ctrl+C stops scheduling new tracks and waits for active tracks to finish. |
-| `--no-alac-repair` | Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks |
+| `--no-alac-repair` | Skip the automatic ALAC damaged-frame scan, repair, and `----:com.apple.iTunes:AlacBroken` diagnostic tag applied to damaged lossless tracks |
 | `--ffmpeg-verify` | Decode the finished file once with `ffmpeg` (when installed) to prove it plays |
 | `--lyrics-format <fmt>` | Lyrics tag and sidecar format: `lrc` (default), `plain`, `karaoke`, or `ttml` |
 | `--save-sidecars` / `--no-sidecars` | Write lyrics and cover sidecar files next to each downloaded track (default: enabled) |

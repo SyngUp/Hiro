@@ -103,7 +103,7 @@ artwork_sidecar = true   # Save a separate cover image, including playlist cover
 save_playlist = false    # Export playlist.m3u8 for batch/collection runs
 progressive = true       # Defragment fMP4 into seekable progressive M4A/MP4
 faststart = true         # Place moov box before mdat
-alac_repair = true       # Scan and repair damaged ALAC escape frames
+alac_repair = true       # Scan, repair, and tag damaged ALAC escape frames (----:com.apple.iTunes:AlacBroken)
 # ffmpeg_verify = false  # Verify decoded audio stream via ffmpeg if installed
 
 # ---------------------------------------------------------------------------

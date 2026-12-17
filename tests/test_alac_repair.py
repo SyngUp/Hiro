@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
 from pathlib import Path
 import shutil
@@ -12,11 +13,19 @@ import unittest
 
 from hiro.alac_repair import (
     ALACConfig,
+    DamagedFrame,
+    FrameRepairRecord,
+    MAC_EPOCH_UNIX_OFFSET,
+    MAX_ALAC_BROKEN_FRAMES,
+    RepairReport,
+    ScanResult,
     _BitReader,
     _decode_packet_bits,
     _decode_rice_block,
     decode_alac_packet,
     escape_frame_ok,
+    extract_package_info,
+    format_alac_broken_tag,
     is_chunk_size_signature,
     parse_alac_packets,
     repair_alac_bytes,
@@ -497,6 +506,169 @@ class TestAlacRiceClampRegression(unittest.TestCase):
         self.assertEqual(left, [0, 0, -32768, 2500])
         self.assertEqual(end_bit, expected_end_bit)
         self.assertEqual(decode_alac_packet(pkt, cfg)[0], [0, 0, -32768, 2500])
+
+
+class TestAlacBrokenTagAndPackageInfo(unittest.TestCase):
+    @staticmethod
+    def _dummy_damaged(frame_index: int, *, invisible: bool = False) -> DamagedFrame:
+        return DamagedFrame(
+            frame_index=frame_index,
+            offset=0,
+            size=16388,
+            bit_depth=16,
+            channels=2,
+            sample_rate=44100,
+            sample_count=4096,
+            tail4=b"\x00\x5f\x2d\xfd" if invisible else b"\x50\x80\x00\x00",
+            tail4_le32=0,
+            escape_ok=False,
+            chunk_size_match=not invisible,
+            invisible_to_end_check=invisible,
+            corrupted_l=0,
+            corrupted_r=0,
+            l_anchor_range=None,
+            r_sign_bit=None,
+        )
+
+    @staticmethod
+    def _dummy_record(frame_index: int, method: str) -> FrameRepairRecord:
+        return FrameRepairRecord(
+            frame_index=frame_index,
+            offset=0,
+            size=16388,
+            bit_depth=16,
+            method=method,
+            bit_perfect=False,
+            corrupted_l=0,
+            corrupted_r=0,
+            repaired_l=0,
+            repaired_r=0,
+            old_tail4=b"\x50\x80\x00\x00",
+            new_tail4=b"\x00\x00\x01\xc0",
+            channel_correlation=0.0,
+            candidates_evaluated=0,
+            cost_before=0.0,
+            cost_after=0.0,
+            elapsed_ms=0.1,
+        )
+
+    def test_extract_package_info_cases(self) -> None:
+        want_dt = datetime(2024, 5, 12, 8, 30, 0, tzinfo=timezone.utc)
+        mac_secs = int(want_dt.timestamp()) + MAC_EPOCH_UNIX_OFFSET
+        cases = (
+            (
+                "v0_fullbox_swre",
+                0,
+                mac_secs,
+                b"\x00\x00\x00\x00\x55\xc4Apple Core Media 1.25.36.42\x00",
+                "2024-05-12T08:30:00Z",
+                "Apple Core Media 1.25.36.42",
+            ),
+            (
+                "v1_compact_und_swre",
+                1,
+                mac_secs,
+                b"\x55\xc41.25.36.42",
+                "2024-05-12T08:30:00Z",
+                "1.25.36.42",
+            ),
+            (
+                "plain_ascii_swre_not_stripped",
+                0,
+                0,
+                b"ApplePackager 2.0\x00",
+                "",
+                "ApplePackager 2.0",
+            ),
+            ("no_udta", 0, mac_secs, None, "2024-05-12T08:30:00Z", ""),
+            ("invalid_utf8_swre", 0, 0, b"\x00\x00\x00\x00\x55\xc4\xff\xfe", "", ""),
+        )
+        for name, ver, creation, swre, want_time, want_pkg in cases:
+            with self.subTest(case=name):
+                if ver == 1:
+                    mvhd = _box("mvhd", b"\x01\x00\x00\x00" + struct.pack(">Q", creation) + b"\x00" * 20)
+                else:
+                    mvhd = _box("mvhd", b"\x00\x00\x00\x00" + struct.pack(">I", creation) + b"\x00" * 12)
+                children = mvhd + (_box("udta", _box("swre", swre)) if swre is not None else b"")
+                info = extract_package_info(_box("moov", children))
+                self.assertEqual(info.packaged_at, want_time)
+                self.assertEqual(info.packager, want_pkg)
+
+    def test_format_alac_broken_tag_matches_amdl_contract(self) -> None:
+        cfg = ALACConfig(4096, 0, 16, 40, 10, 14, 2, 255, 16388, 0, 44100)
+        checked = datetime(2026, 12, 15, 20, 55, 0, tzinfo=timezone.utc)
+        self.assertEqual(format_alac_broken_tag(None, checked_at=checked), "")
+        self.assertEqual(
+            format_alac_broken_tag(ScanResult(cfg, "mp4", 10, 1, ()), checked_at=checked),
+            "",
+        )
+
+        damaged = (
+            self._dummy_damaged(124, invisible=False),
+            self._dummy_damaged(658, invisible=True),
+        )
+        report_end_only = RepairReport(
+            config=cfg,
+            container_kind="mp4",
+            total_frames=2108,
+            escape_frames=25,
+            damaged_count=2,
+            repaired_count=2,
+            records=(
+                self._dummy_record(124, "end_tag_only"),
+                self._dummy_record(658, "end_tag_only"),
+            ),
+            damaged_frames=damaged,
+            packaged_at="2024-01-01T00:00:00Z",
+            packager="Apple;Pack=1.25",
+        )
+        # Exact AMDL golden vector (with by="amdl" and no conceal).
+        self.assertEqual(
+            format_alac_broken_tag(report_end_only, checked_at=checked, by="amdl"),
+            "result=damaged; noEnd=1; hidden=1; oversize=0; frames=2108; escapes=25; "
+            "format=16/44100; bad=#124@11.517:noEnd,#658@61.115:hidden; "
+            "packaged=2024-01-01T00:00:00Z; packager=Apple Pack 1.25; "
+            "endTagRepair=on; checked=2026-12-15T20:55:00Z; by=amdl",
+        )
+
+        # Hiro VAR concealment sets endTagRepair=on; conceal=on; ...; by=hiro.
+        report_concealed = RepairReport(
+            config=cfg,
+            container_kind="mp4",
+            total_frames=2108,
+            escape_frames=25,
+            damaged_count=2,
+            repaired_count=2,
+            records=(
+                self._dummy_record(124, "16bit_anchored_bruteforce_var2"),
+                self._dummy_record(658, "16bit_anchored_bruteforce_var2"),
+            ),
+            damaged_frames=damaged,
+            packaged_at="2024-01-01T00:00:00Z",
+            packager="Apple;Pack=1.25",
+        )
+        got_hiro = format_alac_broken_tag(report_concealed, checked_at=checked)
+        self.assertIn("endTagRepair=on; conceal=on; checked=2026-12-15T20:55:00Z; by=hiro", got_hiro)
+
+        # Scan-only (untouched) emits endTagRepair=off without conceal=on.
+        scan_only = ScanResult(
+            cfg, "mp4", 2108, 25, damaged,
+            packaged_at="2024-01-01T00:00:00Z", packager="Apple;Pack=1.25",
+        )
+        got_scan = format_alac_broken_tag(scan_only, checked_at=checked)
+        self.assertIn("endTagRepair=off; checked=2026-12-15T20:55:00Z; by=hiro", got_scan)
+        self.assertNotIn("conceal=on", got_scan)
+
+        # >50 damaged frames truncates bad= with ",…".
+        many = tuple(self._dummy_damaged(i) for i in range(MAX_ALAC_BROKEN_FRAMES + 10))
+        cfg48 = ALACConfig(4096, 0, 24, 40, 10, 14, 2, 255, 24580, 0, 48000)
+        got_many = format_alac_broken_tag(
+            ScanResult(cfg48, "mp4", 100, 60, many),
+            end_tag_repaired=True,
+            checked_at=checked,
+        )
+        self.assertIn("noEnd=60; hidden=0; oversize=0;", got_many)
+        self.assertIn(",\u2026; endTagRepair=on;", got_many)
 
 
 if __name__ == "__main__":

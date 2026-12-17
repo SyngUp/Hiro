@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import struct
 import tempfile
@@ -11,11 +12,12 @@ from pathlib import Path
 from unittest import mock
 
 from hiro import cli
-from hiro.alac_repair import repair_alac_file, scan_alac_file
+from hiro.alac_repair import MAC_EPOCH_UNIX_OFFSET, repair_alac_file, scan_alac_file
 from hiro.config import load_config
+from hiro.defrag import defragment_bytes
 from hiro.errors import ConfigError, MediaError
-from hiro.media import TrackMetadata
-from hiro.media_pipeline import _commit_part, finalize_m4a_file, part_path_for
+from hiro.media import MP4_ALAC_BROKEN_KEY, TrackMetadata, list_top_level_boxes, read_mp4_freeform_tag
+from hiro.media_pipeline import _commit_part, finalize_m4a_file, part_path_for, write_mp4_freeform_tag
 from hiro.runtime import (
     _enrich_track_metadata,
     _finalize_alac_output,
@@ -166,7 +168,166 @@ class RuntimeIntegrationTests(unittest.TestCase):
             assert report is not None
             self.assertEqual(report['damaged'], 1)
             self.assertEqual(report['repaired'], 1)
+            self.assertIn('alac_broken', report)
+            self.assertIn('endTagRepair=on; conceal=on;', report['alac_broken'])
+            self.assertTrue(report['alac_broken'].endswith('; by=hiro'))
+            self.assertEqual(read_mp4_freeform_tag(path, MP4_ALAC_BROKEN_KEY), report['alac_broken'])
             self.assertEqual(len(scan_alac_file(path).damaged_frames), 0)
+
+    def test_finalize_alac_output_clean_and_padded_and_hires_variants(self) -> None:
+        left, right = _sine(512, 9000)
+        clean_pkt = _make_escape_packet(left, right, 16, frame_len=512)
+        bad_pkt = bytearray(clean_pkt)
+        bad_pkt[-4:] = bytes.fromhex("50800000")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Clean ALAC writes no AlacBroken tag.
+            clean_path = Path(td) / "clean.m4a"
+            clean_path.write_bytes(_build_classic_mp4([clean_pkt], frame_len=512, bits=16))
+            clean_report = _finalize_alac_output(clean_path, 'alac', {})
+            assert clean_report is not None
+            self.assertEqual(clean_report['damaged'], 0)
+            self.assertNotIn('alac_broken', clean_report)
+            self.assertIsNone(read_mp4_freeform_tag(clean_path, MP4_ALAC_BROKEN_KEY))
+
+            # 2. Defragmented progressive M4A with meta/free padding writes AlacBroken in-place (0 mdat shift)
+            #    and covers hi-res / auto+variant.is_alac.
+            fmp4 = _build_fmp4([bytes(bad_pkt)], frame_len=512, bits=16)
+            # Inject mvhd creation time + udta/swre so packaged/packager survive defrag.
+            mac_2024 = int(datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp()) + MAC_EPOCH_UNIX_OFFSET
+            mvhd = _box("mvhd", b"\x00\x00\x00\x00" + struct.pack(">I", mac_2024) + b"\x00" * 92)
+            swre = _box("udta", _box("swre", b"\x00\x00\x00\x00\x55\xc4Apple Core Media 1.25\x00"))
+            # Splice mvhd + swre into fmp4 moov for realistic progressive defrag.
+            top = list_top_level_boxes(fmp4)
+            moov_start, moov_size = next((s, sz) for t, s, sz in top if t == 'moov')
+            orig_moov = fmp4[moov_start:moov_start + moov_size]
+            new_moov = _box("moov", mvhd + orig_moov[8:] + swre)
+            prog = defragment_bytes(
+                fmp4[:moov_start] + new_moov + fmp4[moov_start + moov_size:],
+                metadata=TrackMetadata(title='My Song', artist='My Artist', isrc='USRC17607839'),
+                faststart=True,
+            )
+            padded_path = Path(td) / "padded.m4a"
+            padded_path.write_bytes(prog)
+            mdat_before = next(s for t, s, _sz in list_top_level_boxes(padded_path) if t == 'mdat')
+
+            class _FakeAlacVariant:
+                is_alac = True
+
+            rep = _finalize_alac_output(padded_path, 'auto', {}, variant=_FakeAlacVariant())
+            assert rep is not None
+            mdat_after = next(s for t, s, _sz in list_top_level_boxes(padded_path) if t == 'mdat')
+            self.assertEqual(mdat_after, mdat_before)
+            tag_val = read_mp4_freeform_tag(padded_path, MP4_ALAC_BROKEN_KEY)
+            self.assertIsNotNone(tag_val)
+            assert tag_val is not None
+            self.assertIn('packaged=2024-01-01T00:00:00Z', tag_val)
+            self.assertIn('packager=Apple Core Media 1.25', tag_val)
+            self.assertIn('endTagRepair=on; conceal=on;', tag_val)
+            self.assertEqual(read_mp4_freeform_tag(padded_path, 'ISRC'), 'USRC17607839')
+
+            # 3. embed_metadata=False repairs audio and reports tag without embedding into file.
+            nometa_path = Path(td) / "nometa.m4a"
+            nometa_path.write_bytes(_damaged_mp4())
+            nometa_rep = _finalize_alac_output(nometa_path, 'hi-res', {}, embed_metadata=False)
+            assert nometa_rep is not None
+            self.assertEqual(nometa_rep['repaired'], 1)
+            self.assertIn('alac_broken', nometa_rep)
+            self.assertIsNone(read_mp4_freeform_tag(nometa_path, MP4_ALAC_BROKEN_KEY))
+
+    def test_write_mp4_freeform_tag_top_level_free_and_fmp4_remux(self) -> None:
+        left, right = _sine(512, 7000)
+        pkt = _make_escape_packet(left, right, 16, frame_len=512)
+        tag = 'result=damaged; noEnd=1; hidden=0; oversize=0; bad=#0@0.000:noEnd; endTagRepair=on; by=hiro'
+        with tempfile.TemporaryDirectory() as td:
+            # Top-level free immediately after moov absorbs tag with 0 mdat shift.
+            raw = _build_classic_mp4([pkt], frame_len=512, bits=16, leading_free=False)
+            top = list_top_level_boxes(raw)
+            moov_start, moov_size = next((s, sz) for t, s, sz in top if t == 'moov')
+            free_box = _box('free', b'\x00' * 1024)
+            # Re-finalize with leading/trailing free via defragment_bytes without metadata (places free after moov).
+            fmp4 = _build_fmp4([pkt], frame_len=512, bits=16)
+            mvhd = _box("mvhd", b"\x00\x00\x00\x00" + b"\x00" * 96)
+            t_fmp4 = list_top_level_boxes(fmp4)
+            ms, msz = next((s, sz) for t, s, sz in t_fmp4 if t == 'moov')
+            fmp4_mvhd = fmp4[:ms] + _box("moov", mvhd + fmp4[ms + 8:ms + msz]) + fmp4[ms + msz:]
+            defragged_nometa = defragment_bytes(fmp4_mvhd, metadata=None, faststart=True)
+            top_free_path = Path(td) / "topfree.m4a"
+            top_free_path.write_bytes(defragged_nometa)
+            mdat_before = next(s for t, s, _sz in list_top_level_boxes(top_free_path) if t == 'mdat')
+            write_mp4_freeform_tag(top_free_path, MP4_ALAC_BROKEN_KEY, tag)
+            mdat_after = next(s for t, s, _sz in list_top_level_boxes(top_free_path) if t == 'mdat')
+            self.assertEqual(mdat_after, mdat_before)
+            self.assertEqual(read_mp4_freeform_tag(top_free_path, MP4_ALAC_BROKEN_KEY), tag)
+            self.assertEqual(scan_alac_file(top_free_path).total_frames, 1)
+
+            # Unpadded fMP4 falls back to atomic remux and remains scannable.
+            fmp4_path = Path(td) / "unpadded.m4a"
+            fmp4_path.write_bytes(fmp4)
+            write_mp4_freeform_tag(fmp4_path, MP4_ALAC_BROKEN_KEY, tag)
+            self.assertEqual(read_mp4_freeform_tag(fmp4_path, MP4_ALAC_BROKEN_KEY), tag)
+            self.assertEqual(scan_alac_file(fmp4_path).total_frames, 1)
+
+    def test_write_mp4_freeform_tag_fixed_point_64bit_and_bounded_free(self) -> None:
+        from hiro.media import _pack_box, upsert_moov_freeform_tag
+        from hiro.media_pipeline import _patch_moov_to_fixed_point
+
+        # 1. stco -> co64 upgrade must not double-shift offsets.
+        old_off = 0xFFFFFFF0
+        orig_moov = _pack_box(b'moov', _pack_box(b'stco', b'\x00\x00\x00\x00' + struct.pack('>II', 1, old_off)))
+        grown_moov = upsert_moov_freeform_tag(orig_moov, MP4_ALAC_BROKEN_KEY, 'new')
+        patched, _omap = _patch_moov_to_fixed_point(
+            grown_moov,
+            lambda mlen: [(0, len(orig_moov), 0), (len(orig_moov), (1 << 32) + 8192, mlen)],
+        )
+        co64_idx = patched.index(b'co64')
+        actual_off = struct.unpack_from('>Q', patched, co64_idx + 12)[0]
+        self.assertEqual(actual_off, old_off + len(patched) - len(orig_moov))
+
+        left, right = _sine(512, 7000)
+        pkt = _make_escape_packet(left, right, 16, frame_len=512)
+        with tempfile.TemporaryDirectory() as td:
+            # 2. 64-bit trak box header inside moov keeps stco aligned with mdat payload.
+            raw = bytearray(_build_classic_mp4([pkt], frame_len=512, bits=16, leading_free=False))
+            moov_idx = raw.index(b'moov') - 4
+            stco_off = raw.index(b'stco') + 12
+            trak_idx = raw.index(b'trak') - 4
+            trak_size = struct.unpack_from('>I', raw, trak_idx)[0]
+            struct.pack_into('>I', raw, stco_off, struct.unpack_from('>I', raw, stco_off)[0] + 8)
+            struct.pack_into('>I', raw, moov_idx, struct.unpack_from('>I', raw, moov_idx)[0] + 8)
+            raw[trak_idx:trak_idx + 8] = struct.pack('>I4sQ', 1, b'trak', trak_size + 8)
+            p64 = Path(td) / "trak64.m4a"
+            p64.write_bytes(bytes(raw))
+            write_mp4_freeform_tag(p64, MP4_ALAC_BROKEN_KEY, 'result=damaged; by=hiro')
+            after = p64.read_bytes()
+            got_stco = struct.unpack_from('>I', after, after.index(b'stco') + 12)[0]
+            got_mdat_data = after.index(b'mdat') + 4
+            self.assertEqual(got_stco, got_mdat_data)
+            self.assertEqual(scan_alac_file(p64).total_frames, 1)
+
+            # 3. Large sparse top-level free box updates in-place with bounded memory.
+            big_free = Path(td) / "bigfree.m4a"
+            free_sz = 256 * 1024 * 1024
+            moov_min = _pack_box(b'moov', b'')
+            with big_free.open('wb') as fp:
+                fp.write(moov_min + struct.pack('>I4s', free_sz, b'free'))
+                fp.truncate(len(moov_min) + free_sz)
+            tracemalloc.start()
+            try:
+                write_mp4_freeform_tag(big_free, MP4_ALAC_BROKEN_KEY, 'result=damaged; by=hiro', fsync=False)
+                _cur, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 2 * 1024 * 1024)
+            self.assertEqual(read_mp4_freeform_tag(big_free, MP4_ALAC_BROKEN_KEY), 'result=damaged; by=hiro')
+
+            # 4. Unique temp file does not clobber an input named <out>.tag.part.
+            out_path = Path(td) / "output.m4a"
+            src_path = Path(str(out_path) + ".tag.part")
+            src_path.write_bytes(_damaged_mp4())
+            self.assertEqual(cli.main(['repair-alac', str(src_path), '-o', str(out_path)]), 0)
+            self.assertTrue(src_path.exists())
+            self.assertTrue(out_path.exists())
 
     def test_finalize_alac_output_respects_disable_switch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -239,8 +400,22 @@ class CliAndConfigTests(unittest.TestCase):
             path.write_bytes(_damaged_mp4())
             self.assertEqual(cli.main(['repair-alac', str(path), '--dry-run']), 0)
             self.assertEqual(len(scan_alac_file(path).damaged_frames), 1)
+            self.assertIsNone(read_mp4_freeform_tag(path, MP4_ALAC_BROKEN_KEY))
             self.assertEqual(cli.main(['repair-alac', str(path)]), 0)
             self.assertEqual(len(scan_alac_file(path).damaged_frames), 0)
+            tag_val = read_mp4_freeform_tag(path, MP4_ALAC_BROKEN_KEY)
+            self.assertIsNotNone(tag_val)
+            assert tag_val is not None
+            self.assertIn('endTagRepair=on; conceal=on;', tag_val)
+            self.assertTrue(tag_val.endswith('; by=hiro'))
+
+    def test_repair_alac_no_tag_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "track.m4a"
+            path.write_bytes(_damaged_mp4())
+            self.assertEqual(cli.main(['repair-alac', str(path), '--no-tag']), 0)
+            self.assertEqual(len(scan_alac_file(path).damaged_frames), 0)
+            self.assertIsNone(read_mp4_freeform_tag(path, MP4_ALAC_BROKEN_KEY))
 
     def test_repair_alac_json_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
