@@ -12,6 +12,7 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol, cast
 from urllib.parse import urljoin, urlparse
@@ -31,7 +32,12 @@ from .errors import ConfigError, FpsError, LinkError, MediaError, PlaylistError,
 from .identity import normalize_android_user_agent
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media import TrackMetadata
-from .alac_repair import repair_alac_file, scan_alac_file
+from .alac_repair import (
+    format_alac_broken_tag,
+    repair_alac_file,
+    scan_alac_file,
+    write_alac_broken_tag,
+)
 from .media_pipeline import (
     DEFAULT_CONCURRENCY,
     download_and_decrypt_classic,
@@ -2239,7 +2245,9 @@ class Runtime:
                         headers=cdn_headers, keys_by_uri=keys_by_uri, overwrite=overwrite,
                         metadata=_enrich_track_metadata(media_meta, merged_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                     )
-                alac_info = _finalize_alac_output(path, quality, ctx)
+                alac_info = _finalize_alac_output(
+                    path, quality, ctx, variant=variant, embed_metadata=embed_metadata,
+                )
                 sidecars = _write_track_sidecars(path, meta_info, ctx, outputs, overwrite=overwrite)
                 out_bytes = path.stat().st_size
                 dispatch_vmeta = extract_dispatch_verification_meta(doc)
@@ -2382,7 +2390,9 @@ class Runtime:
                     variant_url, resolved_target, overwrite=overwrite,
                     metadata=_enrich_track_metadata(media_meta, resolved_track, adam_id), faststart=faststart, progressive=bool(ctx.get('progressive')), concurrency=concurrency, fsync=bool(ctx.get('fsync', True)),
                 )
-            alac_info = _finalize_alac_output(path, quality, ctx)
+            alac_info = _finalize_alac_output(
+                path, quality, ctx, variant=variant, embed_metadata=embed_metadata,
+            )
             sidecars = _write_track_sidecars(path, meta_info, ctx, outputs, overwrite=overwrite)
             out_bytes = path.stat().st_size
             declared_dur = resolved_track.duration_ms if resolved_track else None
@@ -4399,12 +4409,26 @@ def _ffmpeg_decode_verify(path: Path) -> bool | None:
     return True
 
 
-def _finalize_alac_output(path: Path, quality: str, ctx: dict) -> dict | None:
-    """Scan and repair damaged ALAC escape frames in a freshly written track."""
+def _is_alac_quality(quality: str, variant: Any = None) -> bool:
+    if variant is not None:
+        return bool(getattr(variant, 'is_alac', False))
+    normalized = (quality or '').strip().lower()
+    return normalized in ('alac', 'hi-res') or 'alac' in normalized
+
+
+def _finalize_alac_output(
+    path: Path,
+    quality: str,
+    ctx: dict,
+    *,
+    variant: Any = None,
+    embed_metadata: bool = True,
+) -> dict | None:
+    """Scan, repair, and tag damaged ALAC escape frames in a freshly written track."""
     enabled = bool(ctx.get('alac_repair', True))
     verify_with_ffmpeg = bool(ctx.get('ffmpeg_verify', False))
     report: dict | None = None
-    if enabled and quality == 'alac':
+    if enabled and _is_alac_quality(quality, variant):
         try:
             scan = scan_alac_file(path)
         except MediaError as exc:
@@ -4413,19 +4437,38 @@ def _finalize_alac_output(path: Path, quality: str, ctx: dict) -> dict | None:
         if scan is not None:
             damaged = len(scan.damaged_frames)
             repaired = 0
+            alac_broken_tag = ''
             if damaged:
                 _log.warning('alac: {} damaged frame(s) in {}; repairing', damaged, path)
+                repair_report = None
                 try:
-                    repaired = repair_alac_file(path).repaired_count
+                    repair_report = repair_alac_file(path)
+                    repaired = repair_report.repaired_count
                     _log.info('alac: repaired {}/{} frame(s)', repaired, damaged)
                 except MediaError as exc:
                     _log.warning('alac repair failed ({}): {}', path, exc)
+                alac_broken_tag = format_alac_broken_tag(
+                    repair_report if repair_report is not None else scan,
+                    checked_at=datetime.now(timezone.utc),
+                    by='hiro',
+                )
+                if alac_broken_tag and embed_metadata:
+                    try:
+                        write_alac_broken_tag(
+                            path,
+                            alac_broken_tag,
+                            fsync=bool(ctx.get('fsync', True)),
+                        )
+                    except MediaError as exc:
+                        _log.warning('alac tag write failed ({}): {}', path, exc)
             report = {
                 'frames': scan.total_frames,
                 'escape_frames': scan.escape_frames,
                 'damaged': damaged,
                 'repaired': repaired,
             }
+            if alac_broken_tag:
+                report['alac_broken'] = alac_broken_tag
     if verify_with_ffmpeg:
         if report is None:
             report = {}

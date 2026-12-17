@@ -21,6 +21,7 @@ from .errors import ConfigError, MediaError, NetError, PlaylistError
 from .log import format_bytes, get_logger, sanitize_url
 from .media import (
     FASTSTART_HEAD_TYPES,
+    FREE_FORM_MEAN,
     TrackMetadata,
     _iter_raw_boxes,
     _patch_moov_chunk_offsets,
@@ -33,6 +34,7 @@ from .media import (
     patch_mfra_offsets,
     patch_moof_base_offsets,
     strip_protection,
+    upsert_moov_freeform_tag,
     upsert_moov_metadata,
 )
 
@@ -310,15 +312,229 @@ def finalize_m4a_file(
             cursor += b_len
         return mapping
 
-    offset_map = _build_offset_map(len(new_moov))
-    patched_moov, resized = _patch_moov_chunk_offsets(new_moov, offset_map)
-    if resized:
-        offset_map = _build_offset_map(len(patched_moov))
-        patched_moov, _ = _patch_moov_chunk_offsets(patched_moov, offset_map)
+    patched_moov, offset_map = _patch_moov_to_fixed_point(new_moov, _build_offset_map)
 
     tmp = target.with_name(target.name + '.mux.part')
     try:
         with target.open('rb') as src, tmp.open('wb') as dst:
+            for idx in order:
+                if idx == moov_idx:
+                    dst.write(patched_moov)
+                    continue
+                b_type, b_start, b_size = top[idx]
+                src.seek(b_start)
+                if b_type in ('moof', 'mfra'):
+                    raw = src.read(b_size)
+                    if b_type == 'moof':
+                        raw = patch_moof_base_offsets(raw, offset_map)
+                    else:
+                        raw = patch_mfra_offsets(raw, offset_map)
+                    dst.write(raw)
+                else:
+                    remaining = b_size
+                    while remaining > 0:
+                        chunk = src.read(min(_TAG_COPY_CHUNK, remaining))
+                        if not chunk:
+                            raise MediaError('unexpected EOF while remuxing box', box=b_type)
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+            dst.flush()
+            if fsync:
+                os.fsync(dst.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        _cleanup_part(tmp)
+        raise
+    return target
+
+
+def _patch_moov_to_fixed_point(
+    new_moov: bytes,
+    build_offset_map,
+) -> tuple[bytes, list[tuple[int, int, int]]]:
+    """Re-patch original ``new_moov`` chunk offsets until box length stabilizes.
+
+    Always re-patches from the unshifted ``new_moov`` so ``stco`` -> ``co64``
+    upgrades and 64-bit container header normalization never double-shift or
+    desynchronize chunk offsets.
+    """
+    assumed_len = len(new_moov)
+    offset_map = build_offset_map(assumed_len)
+    patched_moov, _ = _patch_moov_chunk_offsets(new_moov, offset_map)
+    for _ in range(4):
+        if len(patched_moov) == assumed_len:
+            return patched_moov, offset_map
+        assumed_len = len(patched_moov)
+        offset_map = build_offset_map(assumed_len)
+        patched_moov, _ = _patch_moov_chunk_offsets(new_moov, offset_map)
+    if len(patched_moov) != assumed_len:
+        raise MediaError('moov chunk-offset rewrite did not converge')
+    return patched_moov, offset_map
+
+
+def _free_box_header(total_size: int) -> bytes:
+    if total_size == 0:
+        return b''
+    if 8 <= total_size <= 0xFFFFFFFF:
+        return total_size.to_bytes(4, 'big') + b'free'
+    if total_size >= 16:
+        return (1).to_bytes(4, 'big') + b'free' + total_size.to_bytes(8, 'big')
+    raise MediaError('invalid free box size', size=total_size)
+
+
+def _write_zeros(fp, count: int) -> None:
+    if count <= 0:
+        return
+    zero_chunk = bytes(min(_TAG_COPY_CHUNK, count))
+    remaining = count
+    while remaining > 0:
+        n = min(len(zero_chunk), remaining)
+        fp.write(zero_chunk if n == len(zero_chunk) else zero_chunk[:n])
+        remaining -= n
+
+
+def write_mp4_freeform_tag(
+    path,
+    name: str,
+    value: str,
+    *,
+    mean: str = FREE_FORM_MEAN,
+    fsync: bool = True,
+) -> Path:
+    """Upsert a single ``----`` freeform tag in an MP4/M4A file without clobbering existing tags.
+
+    Uses zero-shift in-place ``moov`` replacement when ``meta/free`` or an
+    adjacent top-level ``free``/``skip`` box absorbs the size delta; otherwise
+    falls back to a bounded-memory atomic streaming remux that updates
+    ``stco``/``co64``, ``moof``, and ``mfra`` offsets.
+    """
+    target = Path(path)
+    clean_name = (name or '').strip()
+    clean_value = (value or '').strip()
+    if not clean_name or not clean_value:
+        return target
+    top = list_top_level_boxes(target)
+    if not top:
+        return target
+    moov_indices = [idx for idx, entry in enumerate(top) if entry[0] == 'moov']
+    if not moov_indices:
+        raise MediaError('no moov box found in MP4 container', path=str(target))
+    moov_idx = moov_indices[0]
+    _moov_type, moov_start, moov_size = top[moov_idx]
+    if moov_size > _MAX_MOOV_BYTES:
+        raise MediaError(
+            'moov box is too large to rewrite with bounded memory',
+            size=moov_size,
+            limit=_MAX_MOOV_BYTES,
+        )
+    with target.open('rb') as src:
+        src.seek(moov_start)
+        old_moov = src.read(moov_size)
+    new_moov = upsert_moov_freeform_tag(old_moov, clean_name, clean_value, mean=mean)
+    if new_moov == old_moov:
+        return target
+
+    delta = len(new_moov) - moov_size
+    if delta == 0:
+        with target.open('r+b') as fp:
+            try:
+                fp.seek(moov_start)
+                fp.write(new_moov)
+                fp.flush()
+                if fsync:
+                    os.fsync(fp.fileno())
+            except BaseException:
+                try:
+                    fp.seek(moov_start)
+                    fp.write(old_moov)
+                    fp.flush()
+                except OSError:
+                    pass
+                raise
+        return target
+
+    if (
+        moov_idx + 1 < len(top)
+        and top[moov_idx + 1][0] in ('free', 'skip')
+        and top[moov_idx + 1][1] == moov_start + moov_size
+    ):
+        free_start = top[moov_idx + 1][1]
+        free_size = top[moov_idx + 1][2]
+        remaining_free = free_size - delta
+        valid_free = (
+            remaining_free == 0
+            or (8 <= remaining_free <= 0xFFFFFFFF)
+            or remaining_free > 0xFFFFFFFF
+        )
+        if valid_free:
+            free_hdr = _free_box_header(remaining_free)
+            with target.open('r+b') as fp:
+                fp.seek(free_start)
+                orig_free_hdr = fp.read(min(16, free_size))
+                try:
+                    fp.seek(moov_start)
+                    fp.write(new_moov)
+                    if free_hdr:
+                        fp.write(free_hdr)
+                    if delta < 0:
+                        _write_zeros(fp, max(0, -delta - len(free_hdr)))
+                    fp.flush()
+                    if fsync:
+                        os.fsync(fp.fileno())
+                except BaseException:
+                    try:
+                        fp.seek(moov_start)
+                        fp.write(old_moov)
+                        fp.seek(free_start)
+                        fp.write(orig_free_hdr)
+                        fp.flush()
+                    except OSError:
+                        pass
+                    raise
+            return target
+    elif delta <= -8:
+        free_hdr = _free_box_header(-delta)
+        with target.open('r+b') as fp:
+            try:
+                fp.seek(moov_start)
+                fp.write(new_moov)
+                fp.write(free_hdr)
+                _write_zeros(fp, -delta - len(free_hdr))
+                fp.flush()
+                if fsync:
+                    os.fsync(fp.fileno())
+            except BaseException:
+                try:
+                    fp.seek(moov_start)
+                    fp.write(old_moov)
+                    fp.flush()
+                except OSError:
+                    pass
+                raise
+        return target
+
+    order = list(range(len(top)))
+
+    def _build_offset_map(moov_len: int) -> list[tuple[int, int, int]]:
+        cursor = 0
+        mapping: list[tuple[int, int, int]] = []
+        for idx in order:
+            _bt, b_start, b_size = top[idx]
+            b_len = moov_len if idx == moov_idx else b_size
+            mapping.append((b_start, b_start + b_size, cursor))
+            cursor += b_len
+        return mapping
+
+    patched_moov, offset_map = _patch_moov_to_fixed_point(new_moov, _build_offset_map)
+
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f'.{target.name}.',
+        suffix='.tag.part',
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as dst, target.open('rb') as src:
             for idx in order:
                 if idx == moov_idx:
                     dst.write(patched_moov)

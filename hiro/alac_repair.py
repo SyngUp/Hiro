@@ -25,6 +25,7 @@ Important accuracy note:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import math
 import os
 import shutil
@@ -34,10 +35,34 @@ import time
 from typing import Callable, Iterator
 
 from .errors import MediaError
-from .media import Box, _sample_entry_child_start, find_path, iter_boxes
+from .media import (
+    Box,
+    MP4_ALAC_BROKEN_KEY,
+    _iter_raw_boxes,
+    _sample_entry_child_start,
+    find_path,
+    iter_boxes,
+)
 
 # Known little-endian uint32 glibc heap chunk-size signatures seen in damaged escape tails.
 KNOWN_CHUNK_SIZE_LE32: frozenset[int] = frozenset({0x4010, 0x6010, 0x8010, 0x8050})
+# Seconds between ISO BMFF / QuickTime epoch (1904-01-01) and Unix epoch (1970-01-01).
+MAC_EPOCH_UNIX_OFFSET = 2082844800
+_MAC_EPOCH_UTC = datetime(1904, 1, 1, tzinfo=timezone.utc)
+# Cross-tool cap on listed damaged frames in the AlacBroken tag (am-hook / Hiro / AMDL).
+MAX_ALAC_BROKEN_FRAMES = 50
+ALAC_VERDICT_NO_END = "noEnd"
+ALAC_VERDICT_HIDDEN = "hidden"
+ALAC_VERDICT_OVERSIZE = "oversize"
+_TAG_VALUE_SANITIZE_MAP = str.maketrans({";": " ", "=": " ", "\r": " ", "\n": " "})
+
+
+@dataclass(frozen=True)
+class ALACPackageInfo:
+    """Source container packaging metadata extracted from ``moov/mvhd`` and ``moov/udta/swre``."""
+
+    packaged_at: str = ""
+    packager: str = ""
 
 
 @dataclass(frozen=True)
@@ -87,6 +112,11 @@ class DamagedFrame:
     l_anchor_range: tuple[int, int] | None
     r_sign_bit: int | None
 
+    @property
+    def verdict(self) -> str:
+        """Return the cross-tool tail-damage verdict (``hidden`` or ``noEnd``)."""
+        return ALAC_VERDICT_HIDDEN if self.invisible_to_end_check else ALAC_VERDICT_NO_END
+
 
 @dataclass(frozen=True)
 class ScanResult:
@@ -97,6 +127,8 @@ class ScanResult:
     total_frames: int
     escape_frames: int
     damaged_frames: tuple[DamagedFrame, ...]
+    packaged_at: str = ""
+    packager: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,6 +165,9 @@ class RepairReport:
     damaged_count: int
     repaired_count: int
     records: tuple[FrameRepairRecord, ...]
+    damaged_frames: tuple[DamagedFrame, ...] = ()
+    packaged_at: str = ""
+    packager: str = ""
 
 
 def _sign_extend(val: int, bits: int) -> int:
@@ -762,8 +797,223 @@ def _iter_file_boxes(fp, file_size: int) -> Iterator[Box]:
         offset += size
 
 
-def _stream_layout(fp, file_size: int) -> tuple[ALACConfig, str, list[PacketLocation]]:
-    """Resolve the ALAC codec config and packet table using bounded reads only."""
+def _is_non_ascii_packed_iso639(b0: int, b1: int) -> bool:
+    if 0x20 <= b0 <= 0x7E and 0x20 <= b1 <= 0x7E:
+        return False
+    val = (b0 << 8) | b1
+    if val & 0x8000:
+        return False
+    c1 = (val >> 10) & 0x1F
+    c2 = (val >> 5) & 0x1F
+    c3 = val & 0x1F
+    return 1 <= c1 <= 26 and 1 <= c2 <= 26 and 1 <= c3 <= 26
+
+
+def _decode_swre_payload(payload: bytes) -> str:
+    if not payload:
+        return ""
+    if len(payload) >= 6 and payload[:4] == b"\x00\x00\x00\x00":
+        text = payload[6:]
+    elif len(payload) >= 2 and _is_non_ascii_packed_iso639(payload[0], payload[1]):
+        text = payload[2:]
+    else:
+        text = payload
+    nul = text.find(b"\x00")
+    if nul >= 0:
+        text = text[:nul]
+    try:
+        return text.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return ""
+
+
+def _parse_mvhd_creation_time(payload: bytes) -> str:
+    if len(payload) < 8:
+        return ""
+    version = payload[0]
+    if version == 0:
+        secs = int.from_bytes(payload[4:8], "big")
+    elif version == 1:
+        if len(payload) < 12:
+            return ""
+        secs = int.from_bytes(payload[4:12], "big")
+    else:
+        return ""
+    if secs == 0 or secs > 0x7FFFFFFFFFFFFFFF:
+        return ""
+    try:
+        dt = _MAC_EPOCH_UTC + timedelta(seconds=secs)
+    except (OverflowError, ValueError, OSError):
+        return ""
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def extract_package_info(moov_bytes: bytes) -> ALACPackageInfo:
+    """Parse ``mvhd`` creation time and ``udta/swre`` packager string from a raw ``moov`` box."""
+    try:
+        top = list(_iter_raw_boxes(moov_bytes))
+    except MediaError:
+        return ALACPackageInfo()
+    if len(top) != 1 or top[0][0] != b"moov":
+        return ALACPackageInfo()
+    _, _, moov_payload, moov_end = top[0]
+    packaged_at = ""
+    packager = ""
+    try:
+        children = list(_iter_raw_boxes(moov_bytes, moov_payload, moov_end))
+    except MediaError:
+        return ALACPackageInfo()
+    for c_type, _c_start, c_payload, c_end in children:
+        if c_type == b"mvhd" and not packaged_at:
+            packaged_at = _parse_mvhd_creation_time(moov_bytes[c_payload:c_end])
+        elif c_type == b"udta" and not packager:
+            try:
+                udta_children = list(_iter_raw_boxes(moov_bytes, c_payload, c_end))
+            except MediaError:
+                continue
+            for u_type, _u_start, u_payload, u_end in udta_children:
+                if u_type == b"swre":
+                    sw = _decode_swre_payload(moov_bytes[u_payload:u_end])
+                    if sw:
+                        packager = sw
+                        break
+    return ALACPackageInfo(packaged_at=packaged_at, packager=packager)
+
+
+def _extract_moov_bytes(data: bytes) -> bytes:
+    for box in iter_boxes(data):
+        if box.type == "moov":
+            return data[box.start:box.end]
+    return b""
+
+
+def _sanitize_alac_tag_value(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    return text.translate(_TAG_VALUE_SANITIZE_MAP).strip()
+
+
+def format_alac_broken_tag(
+    result: ScanResult | RepairReport | None,
+    *,
+    end_tag_repaired: bool | None = None,
+    concealed: bool | None = None,
+    checked_at: datetime | None = None,
+    by: str = "hiro",
+) -> str:
+    """Format an AMDL/am-hook-compatible ``AlacBroken`` diagnostic tag string.
+
+    Returns ``""`` for clean tracks (no damaged or repaired frames) so clean
+    files receive no ``----:com.apple.iTunes:AlacBroken`` tag. Frame indices in
+    ``bad=`` are 0-based with frame-start timestamps in seconds to 3 decimals.
+    """
+    if result is None:
+        return ""
+
+    if isinstance(result, RepairReport):
+        damaged_frames = result.damaged_frames
+        total_affected = max(result.damaged_count, len(damaged_frames))
+        if total_affected == 0 and result.repaired_count == 0:
+            return ""
+        total_affected = max(total_affected, result.repaired_count)
+        if end_tag_repaired is None:
+            end_tag_repaired = result.repaired_count > 0
+        if concealed is None:
+            concealed = any(rec.method != "end_tag_only" for rec in result.records)
+        fallback_indices = (
+            tuple((rec.frame_index, ALAC_VERDICT_NO_END) for rec in result.records)
+            if not damaged_frames and result.records
+            else ()
+        )
+    else:
+        damaged_frames = result.damaged_frames
+        total_affected = len(damaged_frames)
+        if total_affected == 0:
+            return ""
+        if end_tag_repaired is None:
+            end_tag_repaired = False
+        if concealed is None:
+            concealed = False
+        fallback_indices = ()
+
+    hidden = sum(1 for frame in damaged_frames if frame.verdict == ALAC_VERDICT_HIDDEN)
+    oversize = sum(1 for frame in damaged_frames if frame.verdict == ALAC_VERDICT_OVERSIZE)
+    no_end = max(0, total_affected - hidden - oversize)
+
+    spf = result.config.frame_length if result.config.frame_length > 0 else 4096
+    bit_depth = result.config.bit_depth
+    sample_rate = result.config.sample_rate
+
+    frame_entries: list[tuple[int, str]] = (
+        [(frame.frame_index, frame.verdict or ALAC_VERDICT_NO_END) for frame in damaged_frames]
+        if damaged_frames
+        else list(fallback_indices)
+    )
+    bad_parts: list[str] = []
+    for frame0, verdict in frame_entries[:MAX_ALAC_BROKEN_FRAMES]:
+        if frame0 < 0:
+            continue
+        if sample_rate > 0:
+            sec = (frame0 * spf) / float(sample_rate)
+            bad_parts.append(f"#{frame0}@{sec:.3f}:{verdict}")
+        else:
+            bad_parts.append(f"#{frame0}:{verdict}")
+    bad = ",".join(bad_parts)
+    if bad and total_affected > len(bad_parts):
+        bad += ",\u2026"
+
+    fields: list[str] = []
+
+    def add(key: str, val: str) -> None:
+        if val:
+            fields.append(f"{key}={val}")
+
+    add("result", "damaged")
+    add("noEnd", str(no_end))
+    add("hidden", str(hidden))
+    add("oversize", str(oversize))
+    if result.total_frames > 0:
+        add("frames", str(result.total_frames))
+    if result.escape_frames > 0:
+        add("escapes", str(result.escape_frames))
+    if bit_depth > 0 and sample_rate > 0:
+        add("format", f"{bit_depth}/{sample_rate}")
+    add("bad", bad)
+    add("packaged", (result.packaged_at or "").strip())
+    add("packager", _sanitize_alac_tag_value(result.packager))
+    add("endTagRepair", "on" if end_tag_repaired else "off")
+    if concealed:
+        add("conceal", "on")
+    if checked_at is not None:
+        utc_dt = (
+            checked_at.replace(tzinfo=timezone.utc)
+            if checked_at.tzinfo is None
+            else checked_at.astimezone(timezone.utc)
+        )
+        add("checked", utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    add("by", _sanitize_alac_tag_value(by))
+    return "; ".join(fields)
+
+
+def write_alac_broken_tag(
+    path: str | Path,
+    tag: str,
+    *,
+    fsync: bool = True,
+) -> Path:
+    """Embed ``----:com.apple.iTunes:AlacBroken`` into an MP4/M4A file (no-op when ``tag`` is empty)."""
+    from .media_pipeline import write_mp4_freeform_tag
+
+    target = Path(path)
+    clean_tag = (tag or "").strip()
+    if not clean_tag:
+        return target
+    return write_mp4_freeform_tag(target, MP4_ALAC_BROKEN_KEY, clean_tag, fsync=fsync)
+
+
+def _stream_layout(fp, file_size: int) -> tuple[ALACConfig, str, list[PacketLocation], ALACPackageInfo]:
+    """Resolve the ALAC codec config, packet table, and packaging metadata using bounded reads only."""
     top = list(_iter_file_boxes(fp, file_size))
     moov_box = next((box for box in top if box.type == "moov"), None)
     if moov_box is None:
@@ -775,6 +1025,7 @@ def _stream_layout(fp, file_size: int) -> tuple[ALACConfig, str, list[PacketLoca
             limit=_MAX_MOOV_BYTES,
         )
     moov_bytes = _read_span(fp, moov_box.start, moov_box.size)
+    pkg = extract_package_info(moov_bytes)
     cfg, track_id, moov_span, stbl_span = _find_alac_track(moov_bytes)
     trex_sizes = _trex_default_sizes(moov_bytes, moov_span)
     packets: list[PacketLocation] = []
@@ -793,8 +1044,8 @@ def _stream_layout(fp, file_size: int) -> tuple[ALACConfig, str, list[PacketLoca
             )
         )
     if packets:
-        return cfg, "fmp4", packets
-    return cfg, "mp4", _parse_stbl_packets(moov_bytes, stbl_span[0], stbl_span[1])
+        return cfg, "fmp4", packets, pkg
+    return cfg, "mp4", _parse_stbl_packets(moov_bytes, stbl_span[0], stbl_span[1]), pkg
 
 
 def _scan_packets(
@@ -802,6 +1053,8 @@ def _scan_packets(
     container_kind: str,
     packets: list[PacketLocation],
     read_packet: Callable[[PacketLocation], bytes],
+    *,
+    package_info: ALACPackageInfo | None = None,
 ) -> ScanResult:
     """Classify every packet and collect damaged escape frames."""
     escape_frames = 0
@@ -845,19 +1098,29 @@ def _scan_packets(
                 r_sign_bit=r_sign,
             )
         )
+    pkg = package_info or ALACPackageInfo()
     return ScanResult(
         config=cfg,
         container_kind=container_kind,
         total_frames=len(packets),
         escape_frames=escape_frames,
         damaged_frames=tuple(damaged),
+        packaged_at=pkg.packaged_at,
+        packager=pkg.packager,
     )
 
 
 def scan_alac_bytes(data: bytes) -> ScanResult:
     """Scan an ALAC MP4/fMP4 byte stream and report all damaged escape frames."""
     cfg, container_kind, packets = parse_alac_packets(data)
-    return _scan_packets(cfg, container_kind, packets, lambda loc: data[loc.offset:loc.offset + loc.size])
+    pkg = extract_package_info(_extract_moov_bytes(data))
+    return _scan_packets(
+        cfg,
+        container_kind,
+        packets,
+        lambda loc: data[loc.offset:loc.offset + loc.size],
+        package_info=pkg,
+    )
 
 
 def scan_alac_file(path: str | Path) -> ScanResult:
@@ -868,9 +1131,13 @@ def scan_alac_file(path: str | Path) -> ScanResult:
     """
     with Path(path).open("rb") as fp:
         file_size = _file_size(fp)
-        cfg, container_kind, packets = _stream_layout(fp, file_size)
+        cfg, container_kind, packets, pkg = _stream_layout(fp, file_size)
         return _scan_packets(
-            cfg, container_kind, packets, lambda loc: _read_span(fp, loc.offset, loc.size)
+            cfg,
+            container_kind,
+            packets,
+            lambda loc: _read_span(fp, loc.offset, loc.size),
+            package_info=pkg,
         )
 
 
@@ -1337,6 +1604,9 @@ def repair_alac_bytes(
             damaged_count=0,
             repaired_count=0,
             records=(),
+            damaged_frames=(),
+            packaged_at=scan.packaged_at,
+            packager=scan.packager,
         )
 
     out = bytearray(data)
@@ -1359,6 +1629,9 @@ def repair_alac_bytes(
         damaged_count=len(scan.damaged_frames),
         repaired_count=len(records),
         records=tuple(records),
+        damaged_frames=scan.damaged_frames,
+        packaged_at=scan.packaged_at,
+        packager=scan.packager,
     )
 
 
@@ -1382,19 +1655,34 @@ def repair_alac_file(
         _copy_file(src_path, dst_path)
     with dst_path.open("r+b") as fp:
         file_size = _file_size(fp)
-        cfg, container_kind, packets = _stream_layout(fp, file_size)
+        cfg, container_kind, packets, pkg = _stream_layout(fp, file_size)
 
         def read_packet(loc: PacketLocation) -> bytes:
             return _read_span(fp, loc.offset, loc.size)
 
-        def write_packet(loc: PacketLocation, patched: bytes) -> None:
-            _write_packet_tail(fp, loc.offset, read_packet(loc), patched)
+        pending_patches: list[tuple[int, bytes]] = []
 
-        scan = _scan_packets(cfg, container_kind, packets, read_packet)
+        def stage_packet(loc: PacketLocation, patched: bytes) -> None:
+            old = read_packet(loc)
+            limit = min(len(old), len(patched))
+            first = 0
+            while first < limit and old[first] == patched[first]:
+                first += 1
+            if first == len(patched):
+                return
+            last = len(patched)
+            while last > first and old[last - 1] == patched[last - 1]:
+                last -= 1
+            pending_patches.append((loc.offset + first, patched[first:last]))
+
+        scan = _scan_packets(cfg, container_kind, packets, read_packet, package_info=pkg)
         records = _repair_escape_frames(
-            cfg, packets, scan, read_packet, write_packet,
+            cfg, packets, scan, read_packet, stage_packet,
             order=order, half_window=half_window, r_search_radius=r_search_radius,
         )
+        for patch_offset, patch_bytes in pending_patches:
+            fp.seek(patch_offset)
+            fp.write(patch_bytes)
         fp.flush()
         os.fsync(fp.fileno())
     return RepairReport(
@@ -1405,4 +1693,7 @@ def repair_alac_file(
         damaged_count=len(scan.damaged_frames),
         repaired_count=len(records),
         records=tuple(records),
+        damaged_frames=scan.damaged_frames,
+        packaged_at=pkg.packaged_at,
+        packager=pkg.packager,
     )

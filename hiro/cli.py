@@ -13,6 +13,7 @@ doctor    Inspect local capabilities or probe remote endpoints.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import sys
 from pathlib import Path
@@ -21,7 +22,12 @@ from typing import Any
 from . import __version__
 from . import m3u8 as m3u8_mod
 from .config import HiroConfig, apply_config_to_parser, extract_config_flag, load_config
-from .alac_repair import repair_alac_file, scan_alac_file
+from .alac_repair import (
+    format_alac_broken_tag,
+    repair_alac_file,
+    scan_alac_file,
+    write_alac_broken_tag,
+)
 from .device_cli import register_device_commands
 from .errors import ConfigError, FpsError, HiroError, LinkError, PlaylistError, service_error_hint
 from .live import (
@@ -1795,6 +1801,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     repair_alac.add_argument("-o", "--out", default=None, help="Write the repaired copy here instead of editing the input in place.")
     repair_alac.add_argument("--order", type=int, default=16, help="Bilateral VAR model order (default: 16).")
     repair_alac.add_argument("--half-window", type=int, default=512, help="Context half-window in samples (default: 512).")
+    repair_alac.add_argument("--no-tag", action="store_true", help="Skip embedding the ----:com.apple.iTunes:AlacBroken diagnostic tag.")
     repair_alac.set_defaults(func=_repair_alac)
 
     classic_cmd = sub.add_parser("classic", help="Offline Classic sinf2 key derivation and non-fragmented MP4/M4V/M4P decryption.")
@@ -1876,15 +1883,28 @@ def _repair_alac(args) -> int:
         'repaired': 0,
         'dry_run': bool(getattr(args, 'dry_run', False)),
     }
-    if summary['damaged'] and not summary['dry_run']:
-        out = getattr(args, 'out', None)
-        report = repair_alac_file(
-            path, out,
-            order=int(getattr(args, 'order', 16)),
-            half_window=int(getattr(args, 'half_window', 512)),
-        )
-        summary['repaired'] = report.repaired_count
-        summary['output'] = str(out or path)
+    if summary['damaged']:
+        if summary['dry_run']:
+            summary['alac_broken'] = format_alac_broken_tag(
+                scan, checked_at=datetime.now(timezone.utc), by='hiro',
+            )
+        else:
+            out = getattr(args, 'out', None)
+            report = repair_alac_file(
+                path, out,
+                order=int(getattr(args, 'order', 16)),
+                half_window=int(getattr(args, 'half_window', 512)),
+            )
+            target_out = Path(out) if out else path
+            alac_broken = format_alac_broken_tag(
+                report, checked_at=datetime.now(timezone.utc), by='hiro',
+            )
+            if alac_broken and not getattr(args, 'no_tag', False):
+                write_alac_broken_tag(target_out, alac_broken)
+            summary['repaired'] = report.repaired_count
+            summary['output'] = str(target_out)
+            if alac_broken:
+                summary['alac_broken'] = alac_broken
     emit_action_output(args, summary, _format_repair_alac(summary))
     return 0
 

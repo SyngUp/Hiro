@@ -14,7 +14,18 @@ from hiro.live import (
     parse_ttml_lyrics,
     render_lyrics,
 )
-from hiro.media import MediaError, TrackMetadata, _iter_raw_boxes, build_ilst_box
+from hiro.media import (
+    MP4_ALAC_BROKEN_KEY,
+    MediaError,
+    TrackMetadata,
+    _build_freeform_atom,
+    _iter_raw_boxes,
+    _pack_box,
+    build_ilst_box,
+    read_moov_freeform_tag,
+    upsert_moov_freeform_tag,
+    upsert_moov_metadata,
+)
 
 FAKE_JPEG = b'\xff\xd8\xff' + b'\x00' * 32
 
@@ -106,6 +117,62 @@ class Mp4ExtendedTagTests(unittest.TestCase):
         self.assertFalse(any(name == 'BARCODE' for _m, name, _v in freeforms))
         self.assertEqual(_data_value(_atoms(ilst, '\xa9pub')[0]), (1, b'Victor Entertainment'))
         self.assertEqual(_data_value(_atoms(ilst, 'cpil')[0]), (21, b'\x01'))
+
+    def test_alac_broken_freeform_tag_and_in_place_moov_upsert(self) -> None:
+        tag_val = 'result=damaged; noEnd=1; hidden=0; oversize=0; bad=#0@0.000:noEnd; endTagRepair=on; conceal=on; by=hiro'
+        # TrackMetadata emits exact camelCase AlacBroken and omits when empty.
+        self.assertFalse(any(name == MP4_ALAC_BROKEN_KEY for _m, name, _v in [
+            _freeform_multi(p) for p in _atoms(build_ilst_box(TrackMetadata(title='Clean')), '----')
+        ]))
+        ilst = build_ilst_box(TrackMetadata(title='Damaged', alac_broken=tag_val))
+        self.assertIn(('com.apple.iTunes', MP4_ALAC_BROKEN_KEY, [tag_val]), [
+            _freeform_multi(p) for p in _atoms(ilst, '----')
+        ])
+
+        # Build moov with udta/swre + meta(hdlr + ilst + free padding) + uppercase twin ALACBROKEN.
+        swre = _pack_box(b'swre', b'\x00\x00\x00\x00\x55\xc4Apple Packager 1.0\x00')
+        moov = _pack_box(b'moov', _pack_box(b'udta', swre))
+        moov = upsert_moov_metadata(
+            moov,
+            TrackMetadata(title='Keep Title', artist='Keep Artist', isrc='USRC17607839'),
+            padding=4096,
+        )
+        # Inject an uppercase ALACBROKEN twin first, then replace with canonical AlacBroken.
+        moov_with_upper = upsert_moov_freeform_tag(moov, 'ALACBROKEN', 'old-upper')
+        self.assertEqual(len(moov_with_upper), len(moov))
+        updated = upsert_moov_freeform_tag(moov_with_upper, MP4_ALAC_BROKEN_KEY, tag_val)
+        self.assertEqual(len(updated), len(moov))
+        self.assertEqual(read_moov_freeform_tag(updated, MP4_ALAC_BROKEN_KEY), tag_val)
+        self.assertEqual(read_moov_freeform_tag(updated, 'ISRC'), 'USRC17607839')
+        # swre preserved and no duplicate AlacBroken/ALACBROKEN twins remain.
+        self.assertIn(b'Apple Packager 1.0', updated)
+        udta = next(updated[s:e] for t, s, _p, e in _iter_raw_boxes(updated, 8) if t == b'udta')
+        meta = next(udta[s:e] for t, s, _p, e in _iter_raw_boxes(udta, 8) if t == b'meta')
+        ilst_raw = next(meta[s:e] for t, s, _p, e in _iter_raw_boxes(meta, 12) if t == b'ilst')
+        broken_atoms = [
+            _freeform_multi(p) for p in _atoms(ilst_raw, '----')
+            if _freeform_multi(p)[1].lower() == 'alacbroken'
+        ]
+        self.assertEqual(broken_atoms, [('com.apple.iTunes', 'AlacBroken', [tag_val])])
+
+        # Multi-udta (udta(swre) + udta(meta)) updates the meta-bearing udta without creating a second meta.
+        multi_udta = _pack_box(
+            b'moov',
+            _pack_box(b'udta', swre)
+            + _pack_box(
+                b'udta',
+                upsert_moov_metadata(_pack_box(b'moov', b''), TrackMetadata(title='Keep', alac_broken='old'))[16:],
+            ),
+        )
+        multi_updated = upsert_moov_freeform_tag(multi_udta, MP4_ALAC_BROKEN_KEY, tag_val)
+        self.assertEqual(read_moov_freeform_tag(multi_updated, MP4_ALAC_BROKEN_KEY), tag_val)
+        self.assertEqual(multi_updated.count(b'AlacBroken'), 1)
+        self.assertIn(b'Apple Packager 1.0', multi_updated)
+
+        # Malformed meta raises MediaError instead of silently dropping existing tags.
+        bad_meta = _pack_box(b'moov', _pack_box(b'udta', _pack_box(b'meta', b'\x00\x00\x00\x00\xde\xad\xbe\xef') + swre))
+        with self.assertRaises(MediaError):
+            upsert_moov_freeform_tag(bad_meta, MP4_ALAC_BROKEN_KEY, tag_val)
 
     def test_amp_album_song_playlist_and_dispatch_metadata_alignment(self) -> None:
         import json
