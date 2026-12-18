@@ -85,6 +85,19 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/subplayback.py",
     "hiro/tokens.py",
     "hiro/urls.py",
+    "hiro/wrapper_migrate/__init__.py",
+    "hiro/wrapper_migrate/container.py",
+    "hiro/wrapper_migrate/derive_pure.py",
+    "hiro/wrapper_migrate/mutate_b.py",
+    "hiro/wrapper_migrate/pure_ops.py",
+    "hiro/wrapper_migrate/stages.py",
+    "hiro/wrapper_migrate/v_semantic.py",
+    "hiro/wrapper_migrate/v_tables.py",
+    "hiro/wrapper_migrate/vcore.py",
+    "hiro/wrapper_migrate/vhelper_ring.py",
+    "hiro/wrapper_migrate/vhelper_tail.py",
+    "hiro/wrapper_migrate/vhelper_unroll.py",
+    "hiro/wrapper_migrate/xform_pure.py",
 )
 
 

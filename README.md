@@ -288,6 +288,18 @@ hiro device verify    # Verify device file integrity
 
 Device directories can also be imported (`hiro device import`), exported (`hiro device export`, with `--include-sessions`), and removed after backup (`hiro device remove --yes`).
 
+### Migrate a Wrapper Data Directory
+
+```bash
+hiro device migrate-wrapper <wrapper-data-dir> --state state-migrated
+hiro device verify --state state-migrated
+hiro run <song-url> --state state-migrated --dry-run
+```
+
+The source must contain `ANDROID_ID`, `STOREFRONT_ID`, `DEV_TOKEN`, one other media `*_TOKEN`, `adi.pb`, `IC-Info.sids`, and `mpl_db/{accounts,cookies,kvs}.sqlitedb`. `token_cache.json` is optional. Migration writes `device.json`, `identity.json`, `session.json`, `store.json`, and `IC-Info.sids`; it does not copy `adi.pb`. The GUID uses Kotone's default zero F2. Existing targets require `--overwrite`, which replaces the target directory after validation; `--json` returns a sanitized summary. Source files are read only. Token-bearing JSON files use mode `0600` on POSIX.
+
+An expired developer token produces a warning; a token/account DSID mismatch is an error. Cached subscription status is inferred as Enabled during migration and is explicitly marked in the session and summary; it is not a fresh server entitlement check. The default run precheck reads this session automatically, without `--session` or `--skip-precheck`.
+
 ### Device Slot Management
 
 Each account can associate only a limited number of remote devices. When all slots are occupied, new devices cannot download media. Query and unbind idle devices as follows:

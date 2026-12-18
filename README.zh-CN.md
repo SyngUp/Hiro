@@ -287,6 +287,18 @@ hiro device verify    # 校验设备文件完整性
 
 此外，可通过 `hiro device import`、`hiro device export`（支持 `--include-sessions`）与 `hiro device remove --yes` 执行设备目录的导入、导出及备份后移除操作。
 
+### 迁移 Wrapper 数据目录
+
+```bash
+hiro device migrate-wrapper <wrapper-data-dir> --state state-migrated
+hiro device verify --state state-migrated
+hiro run <song-url> --state state-migrated --dry-run
+```
+
+仅支持完整源目录：必须包含 `ANDROID_ID`、`STOREFRONT_ID`、`DEV_TOKEN`、另一个媒体 `*_TOKEN`、`adi.pb`、`IC-Info.sids` 与 `mpl_db/{accounts,cookies,kvs}.sqlitedb`；`token_cache.json` 可选。迁移生成 `device.json`、`identity.json`、`session.json`、`store.json` 和 `IC-Info.sids`，不复制 `adi.pb`。GUID 使用 Kotone 默认全零 F2。目标目录已存在时必须传 `--overwrite`，校验通过后替换整个目标目录；`--json` 输出脱敏摘要。源目录只读，POSIX 上含 token 的 JSON 文件权限为 `0600`。
+
+开发者 token 过期会警告并继续，token 与账号 DSID 不一致则报错。迁移将缓存订阅状态推断为 Enabled，并在会话及摘要中明确标注；这并非服务器实时订阅校验。默认运行预检查会自动读取迁移会话，无需传 `--session` 或 `--skip-precheck`。
+
 ### 设备槽位管理
 
 单个账号可关联的远端设备数量有限。槽位已满时，新设备无法正常下载媒体内容，可通过以下步骤查询并解绑闲置设备：

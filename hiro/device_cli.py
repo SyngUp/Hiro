@@ -101,6 +101,18 @@ def _device_import(args) -> int:
     )
     return 0
 
+
+def _device_migrate_wrapper(args) -> int:
+    from .wrapper_migrate import migrate_wrapper
+    result = migrate_wrapper(args.directory, args.state, overwrite=args.overwrite)
+    for warning in result["warnings"]:
+        _log.warning(warning)
+    emit_action_output(
+        args, result,
+        "device migrate-wrapper: verified=yes | precheck=active (source=session) | subscriptionStatus=inferred",
+    )
+    return 0
+
 def _device_list(args) -> int:
     root = _resolve_target(args)
     devices = list_devices(root)
@@ -186,6 +198,12 @@ def register_device_commands(
     device_import.add_argument("--cacert", help="Custom CA certificate bundle path.")
     device_import.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     device_import.set_defaults(func=_device_import)
+
+    device_migrate = device_sub.add_parser("migrate-wrapper", help="Migrate a complete wrapper data directory into Hiro state.")
+    device_migrate.add_argument("directory", help="Complete wrapper data directory.")
+    device_migrate.add_argument("--state", default=state_default, help="Target Hiro state directory.")
+    device_migrate.add_argument("--overwrite", action="store_true", help="Replace an existing target state directory.")
+    device_migrate.set_defaults(func=_device_migrate_wrapper)
 
     device_list = device_sub.add_parser("list", help="List device directories under a state root.")
     device_list.add_argument("directory", nargs="?", default=None, help="Optional state root directory.")
