@@ -7,10 +7,13 @@ import io
 import json
 import socket
 import ssl
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+import httpx
 
 from .backends.port import (
     STORE_BAG_URL,
@@ -21,6 +24,7 @@ from .backends.port import (
 )
 from .errors import ConfigError, NetError
 from .live import FPS_CERT_URL, PLAY_HOST
+from .log import redact_text
 from .urls import STORE_HOST
 
 GSA_LOOKUP = 'https://gsa.apple.com/grandslam/GsService2/lookup'
@@ -53,8 +57,69 @@ def tls_report(host: str, timeout: float = 10.0) -> dict:
         return {'host': host, 'verified': False, 'error': type(error).__name__ + ': ' + str(error)[:80]}
 
 
+def _response_tls(response, *, host: str, insecure: bool) -> dict:
+    """Describe TLS observed on the configured HTTP transport, without a second socket."""
+    result: dict[str, Any] = {'host': host, 'verified': False if insecure else None}
+    if insecure:
+        result['verification'] = 'disabled'
+    extensions = getattr(response, 'extensions', {}) or {}
+    stream = extensions.get('network_stream')
+    tls = stream.get_extra_info('ssl_object') if stream is not None else None
+    if tls is None:
+        result['observed'] = False
+        return result
+    result['observed'] = True
+    result['version'] = tls.version()
+    context = getattr(tls, 'context', None)
+    if context is not None and not insecure:
+        verified = context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+        result['verified'] = bool(verified)
+        result['verification'] = 'enabled' if verified else 'disabled'
+    return result
+
+
+def _probe_http(http, url: str, timeout: float) -> tuple[int, int, dict]:
+    """Use Hiro's selected client so GSA trust, proxies and CA options are preserved."""
+    host = urlparse(url).hostname or ''
+    insecure = getattr(http, '_insecure', False) is True
+    select_client = getattr(http, '_client_for_url', None)
+    client = select_client(url) if callable(select_client) else None
+    if isinstance(client, httpx.Client):
+        from .net import _is_retryable_error
+
+        retries = int(getattr(http, 'retries', 0))
+        backoff_base = float(getattr(http, 'backoff_base', 0.5))
+        attempt = 0
+        while True:
+            try:
+                # Inspect TLS before a nonpersistent connection is closed. Use
+                # the transport's GET retry policy, including its TLS exclusion.
+                with client.stream(
+                    'GET', url, headers={'User-Agent': 'akd/1.0'},
+                    timeout=timeout, follow_redirects=True,
+                ) as response:
+                    tls = _response_tls(response, host=response.url.host, insecure=insecure)
+                    body = response.read()
+                    return response.status_code, len(body), tls
+            except (httpx.HTTPError, ssl.SSLError, OSError) as error:
+                if attempt >= retries or not _is_retryable_error(error):
+                    raise
+                delay = backoff_base * (2 ** attempt)
+                attempt += 1
+                if delay > 0:
+                    time.sleep(delay)
+    response = http.get(url, headers={'User-Agent': 'akd/1.0'}, timeout=timeout)
+    tls = _response_tls(response, host=host, insecure=insecure)
+    return response.status, len(response.body), tls
+
+
 def probe_endpoints(http, timeout: float = 15.0) -> dict:
-    """Probe store, auth, play, and certificate CDN endpoints."""
+    """Probe endpoints over the configured HTTP/proxy/CA/insecure transport.
+
+    ``reachable`` means an HTTP response arrived; ``http_success`` means 2xx.
+    ``ok`` also accepts expected anonymous refusals from auth/play endpoints.
+    TLS verification is reported separately and is unknown without transport evidence.
+    """
     report = {}
     checks = {
         'bag': STORE_BAG_URL,
@@ -65,16 +130,23 @@ def probe_endpoints(http, timeout: float = 15.0) -> dict:
     }
     for name, url in checks.items():
         host = urlparse(url).hostname or ''
-        entry: dict[str, Any] = {'url': url, 'tls': tls_report(host, timeout)}
+        entry: dict[str, Any] = {
+            'url': url, 'reachable': False, 'http_success': False, 'ok': False,
+            'tls': {'host': host, 'verified': None, 'observed': False},
+        }
         try:
-            response = http.get(url, headers={'User-Agent': 'akd/1.0'})
-            entry['status'] = response.status
-            entry['bytes'] = len(response.body)
-            entry['ok'] = 200 <= response.status < 300
-        except NetError as error:
+            status, size, tls = _probe_http(http, url, timeout)
+            entry.update(status=status, bytes=size, tls=tls, reachable=True)
+            entry['http_success'] = 200 <= status < 300
+            entry['expected_refusal'] = name in ('gsa_lookup', 'play') and status in (400, 401, 403, 404, 405)
+            entry['ok'] = entry['http_success'] or entry['expected_refusal']
+        except (NetError, httpx.HTTPError, OSError) as error:
             entry['status'] = None
-            entry['ok'] = False
-            entry['error'] = str(error)[:160]
+            entry['error'] = redact_text(str(error))[:160]
+            if getattr(http, '_insecure', False) is True:
+                entry['tls'].update(verified=False, verification='disabled')
+            elif 'certificate' in str(error).lower() or isinstance(error, ssl.SSLError):
+                entry['tls']['verified'] = False
         report[name] = entry
     return report
 
@@ -120,7 +192,7 @@ def run_kotone_selftest() -> dict:
         'checks': checks,
     }
 
-def _validate_der_bytes(data: bytes) -> str | None:
+def _validate_der_framing(data: bytes) -> str | None:
     if not data:
         return 'certificate payload is empty'
     offset = 0
@@ -137,10 +209,15 @@ def _validate_der_bytes(data: bytes) -> str | None:
             return f'indefinite-length BER encoding is not allowed at offset {offset}'
         else:
             len_octets = length_byte & 0x7F
-            if offset + 2 + len_octets > total:
+            if len_octets > 4 or offset + 2 + len_octets > total:
                 return f'truncated DER length header at offset {offset}'
             header_len = 2 + len_octets
-            content_len = int.from_bytes(data[offset + 2 : offset + header_len], 'big')
+            length_data = data[offset + 2 : offset + header_len]
+            content_len = int.from_bytes(length_data, 'big')
+            if length_data[0] == 0 or content_len < 0x80:
+                return f'noncanonical DER length at offset {offset}'
+        if content_len <= 0:
+            return f'empty DER SEQUENCE at offset {offset}'
         if offset + header_len + content_len > total:
             return (
                 f'DER length mismatch at offset {offset} '
@@ -153,86 +230,60 @@ def _validate_der_bytes(data: bytes) -> str | None:
     return None
 
 
+def _validate_der_bytes(data: bytes) -> str | None:
+    """Validate the certificate bundle with the same parser used for SPC generation.
+
+    This checks X.509 structure and an RSA-2048 leaf, not trust or entitlement.
+    """
+    framing_error = _validate_der_framing(data)
+    if framing_error is not None:
+        return framing_error
+    try:
+        from kotone.container import select_leaf_cert
+        select_leaf_cert(data)
+    except ImportError:
+        return 'FPS certificate usability cannot be checked: kotone certificate parser is unavailable'
+    except Exception as exc:  # noqa: BLE001 - malformed certificates must remain diagnostic data
+        return f'FPS certificate is not usable for SPC generation: {type(exc).__name__}: {str(exc)[:160]}'
+    return None
+
+
 def inspect_cert_state(state_dir: Path | str, cert_path: Path | str | None = None) -> dict:
-    """Inspect FPS certificate readiness from explicit --cert or <state>/fps_cert.der cache."""
-    if cert_path is not None:
-        target = Path(cert_path).expanduser()
-        if not target.is_file():
-            return {
-                'mode': 'explicit',
-                'path': str(target),
-                'exists': False,
-                'valid': False,
-                'ready': False,
-                'auto_fetch': False,
-                'error': f'certificate file not found: {target}',
-            }
-        try:
-            data = target.read_bytes()
-        except OSError as exc:
-            return {
-                'mode': 'explicit',
-                'path': str(target),
-                'exists': True,
-                'valid': False,
-                'ready': False,
-                'auto_fetch': False,
-                'error': f'{type(exc).__name__}: {str(exc)[:160]}',
-            }
-        err = _validate_der_bytes(data)
-        result = {
-            'mode': 'explicit',
-            'path': str(target),
-            'exists': True,
-            'valid': err is None,
-            'ready': err is None,
-            'auto_fetch': False,
-            'bytes': len(data),
-        }
-        if err is not None:
-            result['error'] = err
-        return result
-
-    cache_path = Path(state_dir).expanduser() / 'fps_cert.der'
-    if cache_path.is_file():
-        try:
-            data = cache_path.read_bytes()
-        except OSError as exc:
-            return {
-                'mode': 'cache',
-                'path': str(cache_path),
-                'exists': True,
-                'valid': False,
-                'ready': False,
-                'auto_fetch': True,
-                'url': FPS_CERT_URL,
-                'error': f'{type(exc).__name__}: {str(exc)[:160]}',
-            }
-        if data:
-            err = _validate_der_bytes(data)
-            result = {
-                'mode': 'cache',
-                'path': str(cache_path),
-                'exists': True,
-                'valid': err is None,
-                'ready': err is None,
-                'auto_fetch': True,
-                'url': FPS_CERT_URL,
-                'bytes': len(data),
-            }
-            if err is not None:
-                result['error'] = err
-            return result
-
-    return {
-        'mode': 'auto-fetch',
-        'path': str(cache_path),
-        'exists': cache_path.is_file(),
+    """Inspect local FPS certificate structure and SPC usability; never imply CDN fetch succeeded."""
+    explicit = cert_path is not None
+    target = Path(cert_path).expanduser() if cert_path is not None else Path(state_dir).expanduser() / 'fps_cert.der'
+    exists = target.is_file()
+    result: dict[str, Any] = {
+        'mode': 'explicit' if explicit else 'cache' if exists else 'auto-fetch',
+        'path': str(target),
+        'exists': exists,
         'valid': False,
-        'ready': True,
-        'auto_fetch': True,
-        'url': FPS_CERT_URL,
+        'ready': False,
+        'framing_valid': False,
+        'validation': 'x509-rsa2048-for-spc',
+        'trust_verified': False,
+        'auto_fetch': not explicit,
     }
+    if not explicit:
+        result['url'] = FPS_CERT_URL
+    if not exists:
+        if explicit:
+            result['error'] = f'certificate file not found: {target}'
+        else:
+            result['fetch_required'] = True
+        return result
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        result['error'] = f'{type(exc).__name__}: {str(exc)[:160]}'
+        return result
+    result['bytes'] = len(data)
+    result['framing_valid'] = _validate_der_framing(data) is None
+    error = _validate_der_bytes(data)
+    result['valid'] = result['ready'] = error is None
+    if error is not None:
+        result['error'] = error
+    return result
 
 
 def inspect_device_state(state_dir: Path | str) -> dict:
@@ -293,7 +344,9 @@ def inspect_session_state(state_dir: Path | str) -> dict:
             'has_cookies': False,
         }
     try:
-        session = load_store_session(session_path)
+        from .session import summarize_session_file
+        load_store_session(session_path)
+        summary = summarize_session_file(session_path)
     except (ConfigError, KeyError, TypeError, ValueError, OSError) as exc:
         return {
             'path': str(session_path),
@@ -305,17 +358,17 @@ def inspect_session_state(state_dir: Path | str) -> dict:
             'has_cookies': False,
             'error': f'{type(exc).__name__}: {str(exc)[:160]}',
         }
-    has_dsid = bool(session.dsid)
-    has_password_token = bool(session.password_token)
-    has_cookies = bool(session.cookies and len(session.cookies.cookies) > 0)
     return {
         'path': str(session_path),
         'exists': True,
         'valid': True,
-        'ready': has_dsid and (has_password_token or has_cookies),
-        'has_dsid': has_dsid,
-        'has_password_token': has_password_token,
-        'has_cookies': has_cookies,
+        'ready': summary['ready'],
+        'readiness_scope': 'local-credentials',
+        'has_dsid': summary['has_dsid'],
+        'has_password_token': summary['has_password_token'],
+        'has_cookies': summary['cookies']['count'] > 0,
+        'has_usable_cookies': summary['has_usable_cookies'],
+        'expired_cookie_count': summary['cookies']['expired_count'],
     }
 
 
@@ -352,23 +405,52 @@ def inspect_key_sources(
     fps_missing: list[str] = []
     if not kotone_ok:
         fps_missing.append('kotone')
-    if not resolved_cert.get('ready', False):
+    cert_available = bool(resolved_cert.get('ready')) or bool(
+        resolved_cert.get('auto_fetch') and resolved_cert.get('fetch_required')
+    )
+    if not cert_available:
         fps_missing.append('fps_cert')
+    classic_ok = _classic_available()
     kotone_entry: dict = {'available': kotone_ok}
     if kotone_error is not None:
         kotone_entry['error'] = kotone_error
     return {
         'fps': {
-            'available': kotone_ok and bool(resolved_cert.get('ready', False)),
+            'available': kotone_ok and cert_available,
             'missing': fps_missing,
             'kotone': kotone_entry,
             'fps_cert': resolved_cert,
         },
         'classic-fpc': {
-            'available': _classic_available(),
-            'missing': [] if _classic_available() else ['classic'],
+            'available': classic_ok,
+            'missing': [] if classic_ok else ['classic'],
         },
     }
+
+
+def doctor_report_ok(report: dict) -> bool:
+    """Return strict diagnostic success, allowing a not-yet-fetched default FPS cert.
+
+    Optional alternative key sources need not all be installed. A present invalid
+    certificate, missing login/device state, failed self-test, or unverified TLS
+    on a selected network probe is a failure.
+    """
+    if not report.get('backends', {}).get('port', {}).get('available'):
+        return False
+    state = report.get('state', {})
+    if not state.get('device', {}).get('store_ready') or not state.get('session', {}).get('ready'):
+        return False
+    cert = state.get('fps_cert', {})
+    if not (cert.get('ready') or (cert.get('auto_fetch') and cert.get('fetch_required'))):
+        return False
+    if not any(source.get('available') for source in report.get('key_sources', {}).values()):
+        return False
+    if 'kotone_selftest' in report and not report['kotone_selftest'].get('ok'):
+        return False
+    return all(
+        entry.get('ok') and entry.get('tls', {}).get('verified') is True
+        for entry in report.get('network', {}).values()
+    )
 
 
 def build_doctor_report(
@@ -411,7 +493,10 @@ def build_doctor_report(
         'device': {
             'available': True,
             'missing': [],
-            'commands': ['new', 'import', 'list', 'show', 'verify', 'export', 'remove'],
+            'commands': [
+                'new', 'import', 'list', 'show', 'verify', 'export', 'remove',
+                'slots', 'unbind', 'restore-backup', 'migrate-wrapper',
+            ],
             'formats': ['hiro', 'reference'],
         },
         'state': state,

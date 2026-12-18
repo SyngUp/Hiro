@@ -29,6 +29,10 @@ from .alac_repair import (
     write_alac_broken_tag,
 )
 from .device_cli import register_device_commands
+from .cli_support import (
+    HiroArgumentParser, TWO_FACTOR_HELP, positive_int, read_password_file,
+    two_factor_callback, validate_net_options,
+)
 from .errors import ConfigError, FpsError, HiroError, LinkError, PlaylistError, service_error_hint
 from .live import (
     CatalogTrack,
@@ -82,6 +86,8 @@ from .urls import (
     DEFAULT_PLAYLIST_DIR_TEMPLATE,
     DEFAULT_PLAYLIST_NAME_TEMPLATE,
     SUPPORTED_QUALITIES,
+    NAME_TEMPLATE_FIELDS,
+    DIR_TEMPLATE_FIELDS,
     SUPPORTED_VIDEO_QUALITIES,
     StoreLink,
     format_dir_name,
@@ -291,46 +297,20 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
 
 def _read_secret(path: str | None, prompt: str) -> str:
     if path:
-        return Path(path).read_text(encoding='utf-8').strip()
+        return read_password_file(path)
     import getpass
-    return getpass.getpass(prompt)
+    password = getpass.getpass(prompt)
+    if not password:
+        raise ConfigError('password must not be empty')
+    return password
 
 
 def _two_factor(channel: str | None):
-    if not channel:
-        def prompt() -> str:
-            _log.warning('6-digit two-factor authentication (2FA) code required (check your trusted device)')
-            return input('verification code: ').strip()
-        return prompt
-    if channel.startswith('file:'):
-        import time
-        target = Path(channel[5:])
-
-        def read() -> str:
-            _log.warning('waiting for 6-digit 2FA code file: {}', target)
-            for _ in range(200):
-                if target.exists():
-                    code = target.read_text(encoding='utf-8').strip()
-                    target.unlink()
-                    return code
-                time.sleep(3)
-            raise HiroError('timed out waiting for ' + str(target))
-        return read
-    if channel.startswith('cmd:'):
-        import subprocess
-        return lambda: subprocess.check_output(channel[4:], shell=True, text=True).strip()
-    raise HiroError('unknown 2FA channel: ' + channel)
+    return two_factor_callback(channel)
 
 
 def _validate_net_options(args, *, default_timeout: float) -> tuple[float, int]:
-    raw_timeout = getattr(args, 'timeout', None)
-    timeout = default_timeout if raw_timeout is None else float(raw_timeout)
-    if timeout <= 0:
-        raise ConfigError('--timeout must be > 0', timeout=timeout)
-    retries = int(getattr(args, 'retries', DEFAULT_RETRIES))
-    if retries < 0:
-        raise ConfigError('--retries must be >= 0', retries=retries)
-    return timeout, retries
+    return validate_net_options(args, default_timeout=default_timeout)
 
 
 def _login(args) -> int:
@@ -565,6 +545,18 @@ def _resolve_master_for_track(
         return master_url, master, dispatch_meta
 
 
+def _radio_inspection_options(kwargs: dict) -> dict:
+    names = {
+        'name_template', 'playlist_name_template', 'dir_template', 'playlist_dir_template',
+        'disc_dir_template', 'explicit_tag', 'clean_tag', 'apple_master_tag',
+        'default_dir_layout', 'fetch_lyrics', 'media_outputs', 'save_sidecars',
+        'lyrics_format', 'alac_repair', 'ffmpeg_verify', 'fsync', 'quality_priority',
+        'save_playlist', 'song_concurrency', 'concurrency', 'muxer', 'progressive',
+        'resume', 'source', 'embed_metadata', 'embed_artwork',
+    }
+    return {key: value for key, value in kwargs.items() if key in names}
+
+
 def _run_inspect(
     args,
     runtime: Runtime,
@@ -643,6 +635,7 @@ def _run_inspect(
                 subtitles=kwargs.get('subtitles', 'sidecar'),
                 artwork_size=kwargs.get('artwork_size', getattr(args, 'artwork_size', 5000)),
                 artwork_format=kwargs.get('artwork_format', DEFAULT_ARTWORK_FORMAT),
+                **_radio_inspection_options(kwargs),
             )
             print_json(radio_summary)
             return 0
@@ -1189,6 +1182,7 @@ def _run_inspect(
                 subtitles=kwargs.get('subtitles', 'sidecar'),
                 artwork_size=kwargs.get('artwork_size', getattr(args, 'artwork_size', 5000)),
                 artwork_format=kwargs.get('artwork_format', DEFAULT_ARTWORK_FORMAT),
+                **_radio_inspection_options(kwargs),
             )
             raw_ctrl = radio_entry.get('control_requests')
             if isinstance(ctx.get('control_requests'), list) and isinstance(raw_ctrl, list):
@@ -1260,6 +1254,12 @@ def _run(args) -> int:
         urls.extend(read_batch_file(batch_file))
     if not urls:
         raise ConfigError('provide at least one URL or --batch-file <path>')
+    if len(urls) == 1 and not getattr(args, '_quality_explicit', False):
+        try:
+            if parse_link(urls[0]).kind == 'station':
+                args.quality = 'auto'
+        except LinkError:
+            pass  # The runtime reports link errors with the normal context.
     runtime = Runtime.create(args.state, proxy=args.proxy, cafile=args.cacert,
                              insecure=args.insecure,
                              timeout=timeout, retries=retries)
@@ -1286,7 +1286,7 @@ def _run(args) -> int:
         kwargs['dir_template'] = args.dir_template
     if getattr(args, 'playlist_dir_template', None):
         kwargs['playlist_dir_template'] = args.playlist_dir_template
-    if getattr(args, 'disc_dir_template', None):
+    if getattr(args, 'disc_dir_template', None) is not None:
         kwargs['disc_dir_template'] = args.disc_dir_template
     if getattr(args, 'explicit_tag', None) is not None:
         kwargs['explicit_tag'] = args.explicit_tag
@@ -1364,7 +1364,7 @@ def _run(args) -> int:
         kwargs['quality_priority'] = args.quality_priority
     if getattr(args, 'save_playlist', False):
         kwargs['save_playlist'] = True
-    if getattr(args, 'muxer', None) and args.muxer != 'none':
+    if getattr(args, 'muxer', None) and args.muxer not in ('python', 'none'):
         kwargs['muxer'] = args.muxer
     if getattr(args, 'subtitles', None):
         kwargs['subtitles'] = validate_subtitles_mode(args.subtitles)
@@ -1466,7 +1466,7 @@ def _radio(args) -> int:
         kwargs['dir_template'] = args.dir_template
     if getattr(args, 'playlist_dir_template', None):
         kwargs['playlist_dir_template'] = args.playlist_dir_template
-    if getattr(args, 'disc_dir_template', None):
+    if getattr(args, 'disc_dir_template', None) is not None:
         kwargs['disc_dir_template'] = args.disc_dir_template
     if getattr(args, 'explicit_tag', None) is not None:
         kwargs['explicit_tag'] = args.explicit_tag
@@ -1494,6 +1494,23 @@ def _radio(args) -> int:
             kwargs['two_factor'] = _two_factor(None)
     if getattr(args, 'skip_precheck', False):
         kwargs['skip_precheck'] = True
+    kwargs['source'] = args.source
+    kwargs['lease'] = args.lease
+    kwargs['muxer'] = args.muxer
+    kwargs['progressive'] = args.progressive
+    kwargs['resume'] = args.resume
+    kwargs['song_concurrency'] = validate_concurrency(args.song_concurrency)
+    kwargs['media_outputs'] = MediaOutputs(
+        embed_artwork=args.embed_artwork, artwork_sidecar=args.artwork_sidecar,
+        embed_lyrics=args.embed_lyrics, lyrics_sidecar=args.lyrics_sidecar,
+    )
+    kwargs['save_sidecars'] = args.save_sidecars
+    kwargs['lyrics_format'] = args.lyrics_format
+    kwargs['alac_repair'] = not args.no_alac_repair
+    kwargs['ffmpeg_verify'] = args.ffmpeg_verify
+    kwargs['fsync'] = args.fsync
+    kwargs['quality_priority'] = validate_quality_priority(args.quality_priority)
+    kwargs['save_playlist'] = args.save_playlist
     summary = runtime.run_radio(args.station, args.quality, args.out, **kwargs)
     if kwargs['list_variants'] or kwargs['dry_run']:
         print_json(summary)
@@ -1508,22 +1525,25 @@ def _radio(args) -> int:
     return 0
 
 def _doctor(args) -> int:
+    from .doctor import build_doctor_report, doctor_report_ok, probe_endpoints
+    from .net import HttpClient
+
     timeout, retries = _validate_net_options(args, default_timeout=15.0)
-    if getattr(args, 'net', False):
-        from .doctor import probe_endpoints
-        from .net import HttpClient
-        http = HttpClient(timeout=timeout, proxy=args.proxy, cafile=args.cacert,
-                          insecure=args.insecure, retries=retries)
-        print_json(probe_endpoints(http))
-        return 0
-    from .doctor import build_doctor_report
     report = build_doctor_report(
         state_dir=getattr(args, 'state', str(DEFAULT_STATE)),
         cert_path=getattr(args, 'cert', None),
         selftest=bool(getattr(args, 'selftest', False)),
     )
+    if getattr(args, 'net', False):
+        http = HttpClient(timeout=timeout, proxy=args.proxy, cafile=args.cacert,
+                          insecure=args.insecure, retries=retries)
+        try:
+            report['network'] = probe_endpoints(http, timeout=timeout)
+        finally:
+            http.close()
+    report['ok'] = doctor_report_ok(report)
     print_json(report)
-    return 0
+    return 1 if args.strict and not report['ok'] else 0
 
 
 def _session_show(args) -> int:
@@ -1587,6 +1607,10 @@ def _add_config_argument(parser: argparse.ArgumentParser, *, suppress_default: b
         return
     default = argparse.SUPPRESS if suppress_default else None
     parser.add_argument(
+        "--no-config", action="store_true", default=argparse.SUPPRESS if suppress_default else False,
+        help="Ignore the default hiro.toml file; cannot be combined with --config.",
+    )
+    parser.add_argument(
         "--config",
         dest="config_file",
         default=default,
@@ -1602,7 +1626,7 @@ def _add_json_argument(parser: argparse.ArgumentParser, *, suppress_default: boo
         "--json",
         action="store_true",
         default=default,
-        help="Output full result as JSON on stdout instead of a concise summary.",
+        help="Output the full result as JSON on stdout; query and inspection commands already use JSON.",
     )
 
 
@@ -1613,14 +1637,99 @@ def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
                 _add_logging_arguments(subparser, suppress_default=True)
                 _add_config_argument(subparser, suppress_default=True)
                 _add_json_argument(subparser, suppress_default=True)
+                subparser.add_argument("--version", action="version", version=f"hiro {__version__}")
                 _attach_logging_to_subparsers(subparser)
+
+
+def _add_reverse_flags(parser: argparse.ArgumentParser) -> None:
+    """Give boolean configuration defaults an explicit CLI override in both directions."""
+    for action in list(parser._actions):
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                _add_reverse_flags(child)
+            continue
+        if not isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+            continue
+        if any(other is not action and other.dest == action.dest for other in parser._actions):
+            continue
+        long_option = next((o for o in action.option_strings if o.startswith('--')), None)
+        if not long_option:
+            continue
+        opposite = '--' + long_option[5:] if long_option.startswith('--no-') else '--no-' + long_option[2:]
+        if opposite in parser._option_string_actions:
+            continue
+        pair = parser.add_mutually_exclusive_group()
+        pair._group_actions.append(action)
+        pair.add_argument(
+            opposite, dest=action.dest,
+            action='store_false' if isinstance(action, argparse._StoreTrueAction) else 'store_true',
+            default=argparse.SUPPRESS,
+            help=f"Reverse {long_option}, including its configured default.",
+        )
+
+
+def _share_radio_options(run: argparse.ArgumentParser, radio: argparse.ArgumentParser) -> None:
+    """Share track output and transport controls with run, including paired flags."""
+    import copy
+    shared = {
+        'quality_priority', 'no_alac_repair', 'ffmpeg_verify', 'lyrics_format',
+        'save_sidecars', 'embed_lyrics', 'lyrics_sidecar', 'embed_artwork',
+        'artwork_sidecar', 'save_playlist', 'source', 'lease', 'muxer',
+        'progressive', 'resume', 'fsync', 'song_concurrency',
+    }
+    copied_groups: dict[int, Any] = {}
+    for action in run._actions:
+        if action.dest not in shared:
+            continue
+        group = next((g for g in run._mutually_exclusive_groups if action in g._group_actions), None)
+        target: Any = radio
+        if group is not None:
+            if id(group) not in copied_groups:
+                copied_groups[id(group)] = radio.add_mutually_exclusive_group()
+            target = copied_groups[id(group)]
+        target._add_action(copy.copy(action))
+    radio.set_defaults(**{key: value for key, value in run._defaults.items() if key in shared})
+
+
+def _group_media_help(parser: argparse.ArgumentParser) -> None:
+    import textwrap
+
+    categories = {
+        'Input and selection': {'batch_file', 'tracks', 'duration', 'limit', 'storefront'},
+        'Quality and processing': {'quality', 'quality_priority', 'video_quality', 'source', 'no_alac_repair', 'ffmpeg_verify', 'no_faststart', 'muxer', 'progressive', 'resume', 'fsync', 'concurrency', 'song_concurrency'},
+        'Output paths and naming': {'out', 'overwrite', 'save_playlist', 'name_template', 'playlist_name_template', 'dir_template', 'playlist_dir_template', 'disc_dir_template', 'explicit_tag', 'clean_tag', 'apple_master_tag'},
+        'Lyrics and artwork': {'lyrics_format', 'subtitles', 'save_sidecars', 'embed_lyrics', 'lyrics_sidecar', 'embed_artwork', 'artwork_sidecar', 'artwork_size', 'artwork_format', 'no_metadata', 'no_artwork', 'fetch_lyrics'},
+        'Account and session': {'state', 'store_state', 'session', 'cert', 'relogin', 'email', 'password_file', 'two_factor', 'skip_precheck', 'lease'},
+        'Network': {'proxy', 'cacert', 'insecure', 'timeout', 'retries'},
+        'Inspection': {'dry_run', 'list_variants'},
+    }
+    for title, destinations in categories.items():
+        group = parser.add_argument_group(title)
+        for action in list(parser._optionals._group_actions):
+            if action.dest in destinations:
+                parser._optionals._group_actions.remove(action)
+                group._group_actions.append(action)
+    parser.formatter_class = argparse.RawDescriptionHelpFormatter
+    parser.usage = '%(prog)s [OPTIONS] ' + ('[URL ...]' if parser.prog.endswith(' run') else 'STATION')
+    parser.epilog = (
+        'Examples:\n  hiro run URL --quality alac -o downloads/\n'
+        '  hiro run URL1 --quality aac URL2 --dry-run\n'
+        '  hiro radio ra.978194965 --duration 60 --no-sidecars\n\n'
+        + textwrap.fill('Filename fields: ' + ', '.join(sorted(NAME_TEMPLATE_FIELDS)), width=88) + '\n'
+        + textwrap.fill('Directory fields: ' + ', '.join(sorted(DIR_TEMPLATE_FIELDS)), width=88) + '\n'
+        'Disc folders: {disc}, {disc_total}; use an empty template to disable.\n'
+        'Templates accept Python format specs, e.g. {track:02d}. Quote templates\n'
+        'in your shell. Inspection skips media writes; session caches may change.'
+    )
 
 
 def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser:
     """Build the top-level ``hiro`` CLI argument parser, optionally seeded with ``config``."""
-    parser = argparse.ArgumentParser(
+    parser = HiroArgumentParser(
         prog="hiro",
-        description="Pure Python key acquisition and sample decryption toolkit.",
+        description="Download songs, collections, videos, and radio; manage account and device state.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n  hiro run URL --quality alac\n  hiro radio ra.978194965 --duration 60\n  hiro doctor --net --selftest --strict\n\nUse COMMAND --help for options. Query commands output JSON; other commands\noutput a summary unless --json is given. -q only suppresses stderr logs.",
     )
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
     _add_config_argument(parser, suppress_default=False)
@@ -1632,12 +1741,12 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
 
     login = sub.add_parser(
         "login",
-        help="Sign in directly to the store with email and password (Android native).",
-        description="Sign in directly to the store (Android native) and save a reusable session file.",
+        help="Sign in with email and password using the store's Android authentication protocol.",
+        description="Sign in to the store and save a reusable session file. Runs on supported desktop systems.",
     )
     login.add_argument("--email", required=True, help="Account email address.")
     login.add_argument("--password-file", help="Path to a file containing the account password.")
-    login.add_argument("--two-factor", help="2FA code source (file:<path> or cmd:<command>).")
+    login.add_argument("--two-factor", help=TWO_FACTOR_HELP)
     login.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
     login.add_argument(
         "--store-state",
@@ -1654,13 +1763,14 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     login.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     login.set_defaults(func=_login)
 
-    run = sub.add_parser("run", help="Resolve song/album/playlist links, acquire keys, and decrypt.")
-    run.add_argument("urls", nargs="*", metavar="URL", help="One or more media link URLs (song, album, playlist, or video).")
+    run = sub.add_parser("run", help="Download songs, albums, playlists, artists, videos, or station URLs.")
+    run.intermixed_urls = True
+    run.add_argument("urls", nargs="*", metavar="URL", help="One or more media URLs or isrc:<code>; options may appear between URLs.")
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
     run.add_argument("--language", type=_language_arg, default=None, help="Catalog and lyrics language (e.g. en-US, zh-Hans_CN). Pass an empty string for the storefront default.")
-    run.add_argument("--quality", type=_quality_arg, default="alac", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: alac." % ", ".join(SUPPORTED_QUALITIES))
-    run.add_argument("--quality-priority", default=None, help="Comma-separated codec fallback chain tried when the requested --quality is unavailable (e.g. 'alac,aac').")
+    run.add_argument("--quality", type=_quality_arg, default="alac", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: alac (auto for a single station URL)." % ", ".join(SUPPORTED_QUALITIES))
+    run.add_argument("--quality-priority", type=validate_quality_priority, default=None, help="Comma-separated codec fallback chain tried when the requested --quality is unavailable (e.g. 'alac,aac').")
     run.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for music-video/Classic assets (default: best).")
     run.add_argument("--no-alac-repair", action="store_true", help="Skip the automatic ALAC damaged-frame scan and repair applied to finished lossless tracks.")
     run.add_argument("--ffmpeg-verify", action="store_true", help="Decode the finished file once with ffmpeg (when installed) to prove it plays.")
@@ -1678,15 +1788,15 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--artwork-sidecar", action=argparse.BooleanOptionalAction, default=True,
                      help="Write a separate track or playlist cover when sidecars are enabled (default: on).")
     run.add_argument("--save-playlist", action="store_true", help="Write a playlist.m3u8 listing downloaded tracks into the batch output directory.")
-    run.add_argument("--name-template", default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
-    run.add_argument("--playlist-name-template", default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
+    run.add_argument("--name-template", type=validate_name_template, default=None, help=f"Filename template for directory/batch output (default: {DEFAULT_NAME_TEMPLATE}).")
+    run.add_argument("--playlist-name-template", type=validate_name_template, default=None, help=f"Filename template for playlist collections (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
     run.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for album/artist/single-track directory output (default: {DEFAULT_DIR_TEMPLATE}).")
     run.add_argument("--playlist-dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for playlist collections (default: {DEFAULT_PLAYLIST_DIR_TEMPLATE}).")
     run.add_argument("--disc-dir-template", type=validate_disc_dir_template, default=None, help="Optional multi-disc subfolder template inserted when disc_total > 1 (e.g. 'CD{disc}', 'Disc {disc}').")
     run.add_argument("--explicit-tag", type=_template_tag_arg("--explicit-tag"), default=None, help=f"Badge text for Explicit releases/tracks in {{tag}} templates (default: {DEFAULT_EXPLICIT_TAG!r}; pass '' to disable).")
     run.add_argument("--clean-tag", type=_template_tag_arg("--clean-tag"), default=None, help=f"Badge text for Clean releases/tracks in {{tag}} templates (default: {DEFAULT_CLEAN_TAG!r}; pass '' to disable).")
     run.add_argument("--apple-master-tag", type=_template_tag_arg("--apple-master-tag"), default=None, help=f"Badge text for Apple Digital Master releases/tracks in {{tag}} templates (default: {DEFAULT_APPLE_MASTER_TAG!r}; pass '' to disable).")
-    run.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
+    run.add_argument("--artwork-size", type=positive_int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     run.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")
     run.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     artwork_group = run.add_mutually_exclusive_group()
@@ -1747,7 +1857,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     )
     run.add_argument("--email", default=None, help="Account email used when --relogin is triggered.")
     run.add_argument("--password-file", default=None, help="Password file read on demand when --relogin is triggered.")
-    run.add_argument("--two-factor", default=None, help="Optional 2FA code source for --relogin (file:<path> or cmd:<command>).")
+    run.add_argument("--two-factor", default=None, help=TWO_FACTOR_HELP + " Used with --relogin.")
     run.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     run.add_argument("--cacert", help="Custom CA certificate bundle path.")
     run.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
@@ -1764,14 +1874,14 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--subtitles", choices=("off", "embed", "sidecar"), default="sidecar", help="Subtitle handling for video radio streams that expose a SUBTITLES track: off, embed (falls back to sidecar), or sidecar (default).")
     run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
     run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
-    run.add_argument("--muxer", choices=("none", "auto"), default="none", help="Audio/video muxer backend for dual-track output: \"none\" uses the pure-Python muxer (default, no ffmpeg needed); \"auto\" prefers the pure-Python muxer and falls back to ffmpeg when it fails.")
+    run.add_argument("--muxer", choices=("python", "auto", "none"), default="python", help="Audio/video muxer: python (default, no ffmpeg needed), auto (Python with ffmpeg fallback); none is a legacy alias for python.")
     progressive_group = run.add_mutually_exclusive_group()
-    progressive_group.add_argument("--progressive", dest="progressive", action="store_true", help="Defragment fragmented MP4 output into a seekable progressive M4A/MP4 (default, no ffmpeg needed).")
+    progressive_group.add_argument("--progressive", dest="progressive", action="store_true", help="Defragment downloaded fragmented song MP4 output into seekable progressive M4A/MP4 (default; radio stream recordings remain fragmented).")
     progressive_group.add_argument("--no-progressive", dest="progressive", action="store_false", help="Keep raw fragmented MP4 (moof/mdat) output without defragmentation.")
     run.set_defaults(progressive=True)
     resume_group = run.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", dest="resume", action="store_true", help="Resume large single-file/Classic downloads from the last complete MP4 box in the existing .part file (default).")
-    resume_group.add_argument("--no-resume", dest="resume", action="store_false", help="Always restart large downloads from scratch.")
+    resume_group.add_argument("--no-resume", dest="resume", action="store_false", help="Always restart large single-file/Classic downloads from scratch; live radio never resumes.")
     run.set_defaults(resume=True)
     run.add_argument("--no-fsync", dest="fsync", action="store_false", help="Skip fsync of finished files and sidecars (default: fsync on).")
     run.set_defaults(fsync=True)
@@ -1780,7 +1890,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     inspect_group.add_argument(
         "--dry-run",
         action="store_true",
-        help="Resolve links, catalog, and variant selection without downloading media or writing files.",
+        help="Resolve links and variants without downloading or writing media; state directories and session/token caches may be updated.",
     )
     inspect_group.add_argument(
         "--list-variants",
@@ -1800,8 +1910,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help=f"Concurrent segment downloads ({MIN_CONCURRENCY}-{MAX_CONCURRENCY}, default: {DEFAULT_CONCURRENCY}).")
     radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")
     radio.add_argument("-o", "--out", default=None, help="Output file path (.m4a/.mp4) or target directory.")
-    radio.add_argument("--name-template", default=None, help="Filename template for tracks-based station downloads (default: '{artist} - {title}').")
-    radio.add_argument("--playlist-name-template", default=None, help=f"Filename template for ordered playlist-style station downloads (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
+    radio.add_argument("--name-template", type=validate_name_template, default=None, help=f"Filename template for tracks-based station downloads (default: {DEFAULT_NAME_TEMPLATE}).")
+    radio.add_argument("--playlist-name-template", type=validate_name_template, default=None, help=f"Filename template for ordered playlist-style station downloads (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
     radio.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for collection output (default: {DEFAULT_DIR_TEMPLATE}).")
     radio.add_argument("--playlist-dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for playlist-style station output (default: {DEFAULT_PLAYLIST_DIR_TEMPLATE}).")
     radio.add_argument("--disc-dir-template", type=validate_disc_dir_template, default=None, help="Optional multi-disc subfolder template inserted when disc_total > 1 (e.g. 'CD{disc}').")
@@ -1809,7 +1919,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--clean-tag", type=_template_tag_arg("--clean-tag"), default=None, help=f"Badge text for Clean tracks in {{tag}} templates (default: {DEFAULT_CLEAN_TAG!r}; pass '' to disable).")
     radio.add_argument("--apple-master-tag", type=_template_tag_arg("--apple-master-tag"), default=None, help=f"Badge text for Apple Digital Master tracks in {{tag}} templates (default: {DEFAULT_APPLE_MASTER_TAG!r}; pass '' to disable).")
     radio.add_argument("--overwrite", action="store_true", help="Overwrite an existing output file.")
-    radio.add_argument("--artwork-size", type=int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
+    radio.add_argument("--artwork-size", type=positive_int, default=5000, help="Square artwork dimension in pixels (default: 5000).")
     radio.add_argument("--artwork-format", type=_artwork_format_arg, default=DEFAULT_ARTWORK_FORMAT, help="Station cover artwork image format: jpg (default) or png (jpeg is accepted as an alias for jpg).")
     radio.add_argument("--no-metadata", action="store_true", help="Skip writing MP4 metadata tags.")
     radio.add_argument("--no-artwork", action="store_true", help="Skip downloading and embedding station artwork.")
@@ -1818,7 +1928,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         "--lyrics",
         dest="fetch_lyrics",
         action="store_true",
-        help="Fetch and embed TTML lyrics for tracks-based station downloads (default).",
+        help="Fetch lyrics for tracks-based station downloads in --lyrics-format (default: lrc).",
     )
     radio_lyrics_group.add_argument(
         "--no-lyrics",
@@ -1835,13 +1945,13 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--relogin", action="store_true", help="Re-authenticate automatically if the session has expired.")
     radio.add_argument("--email", default=None, help="Account email address for --relogin.")
     radio.add_argument("--password-file", default=None, help="Password file path for --relogin.")
-    radio.add_argument("--two-factor", default=None, help="Optional 2FA code source for --relogin (file:<path> or cmd:<command>).")
+    radio.add_argument("--two-factor", default=None, help=TWO_FACTOR_HELP + " Used with --relogin.")
     radio.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     radio.add_argument("--cacert", help="Custom CA certificate bundle path.")
     radio.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     radio.add_argument("--skip-precheck", action="store_true", help="Skip the lightweight subscription precheck.")
     radio_inspect = radio.add_mutually_exclusive_group()
-    radio_inspect.add_argument("--dry-run", action="store_true", help="Resolve station, tracks, or stream variant without downloading.")
+    radio_inspect.add_argument("--dry-run", action="store_true", help="Resolve station and variants without writing media; state directories and session/token caches may be updated.")
     radio_inspect.add_argument("--list-variants", action="store_true", help="List available radio stream variants (or station tracks) and exit.")
     radio.set_defaults(func=_radio)
 
@@ -1853,6 +1963,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     doctor.add_argument("--cert", default=None, help="Optional FPS certificate DER path to validate.")
     doctor.add_argument("--selftest", action="store_true", help="Run offline kotone SPC/GUID self-test checks.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    doctor.add_argument("--strict", action="store_true", help="Exit 1 when a selected local, network, or self-test check fails.")
     doctor.set_defaults(func=_doctor)
 
     session_cmd = sub.add_parser(
@@ -1885,7 +1996,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
 
     session_check = session_sub.add_parser(
         "check",
-        help="Perform a lightweight online check (<=2 requests) of session validity.",
+        help="Check session validity online (up to two logical calls; retries and redirects are additional).",
     )
     session_check.add_argument(
         "path",
@@ -1917,8 +2028,9 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     repair_alac.add_argument("input", help="ALAC MP4/M4A file to scan or repair.")
     repair_alac.add_argument("--dry-run", action="store_true", help="Report damaged frames without writing any change.")
     repair_alac.add_argument("-o", "--out", default=None, help="Write the repaired copy here instead of editing the input in place.")
-    repair_alac.add_argument("--order", type=int, default=16, help="Bilateral VAR model order (default: 16).")
-    repair_alac.add_argument("--half-window", type=int, default=512, help="Context half-window in samples (default: 512).")
+    repair_alac.add_argument("--overwrite", action="store_true", help="Replace an existing --out file; in-place repair is explicit when --out is omitted.")
+    repair_alac.add_argument("--order", type=positive_int, default=16, help="Bilateral VAR model order (positive integer, default: 16).")
+    repair_alac.add_argument("--half-window", type=positive_int, default=512, help="Context half-window in samples (positive integer, default: 512).")
     repair_alac.add_argument("--no-tag", action="store_true", help="Skip embedding the ----:com.apple.iTunes:AlacBroken diagnostic tag.")
     repair_alac.set_defaults(func=_repair_alac)
 
@@ -1930,10 +2042,11 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     )
     classic_d80.add_argument("--state", default=str(DEFAULT_STATE),
                              help="Account state directory (default: state).")
-    classic_d80.add_argument("--set", dest="set_path", default=None,
+    seed_action = classic_d80.add_mutually_exclusive_group()
+    seed_action.add_argument("--set", dest="set_path", default=None,
                              help="384-byte seed file to install as <state>/media_d80.bin.")
-    classic_d80.add_argument("--show", action="store_true",
-                             help="Print the seed currently in effect (hex) and exit.")
+    seed_action.add_argument("--show", action="store_true",
+                             help="Print the full effective static seed in hex; dynamic per-track seeds are described instead.")
     classic_d80.set_defaults(func=_classic_media_d80)
     classic_derive = classic_sub.add_parser("derive", help="Derive AES-128 key and IV from a Classic sinf2 DER payload.")
     classic_derive.add_argument("--sinf2", required=True, help="Path to a Classic sinf2 DER file.")
@@ -1963,13 +2076,17 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     for sub_p in (login, run, radio, doctor, session_check):
         sub_p.add_argument(
             "--timeout", type=float, default=None,
-            help="HTTP request timeout in seconds (default: 30.0, doctor/session check: 15.0).",
+            help=f"HTTP request timeout in seconds (finite and > 0; default: {15.0 if sub_p in (doctor, session_check) else 30.0}).",
         )
         sub_p.add_argument(
             "--retries", type=int, default=DEFAULT_RETRIES,
-            help="Max automatic retries for idempotent GET/HEAD connection/read-timeout errors (default: 8).",
+            help=f"Max automatic retries for idempotent GET/HEAD connection/read-timeout errors (default: {DEFAULT_RETRIES}).",
         )
+    _share_radio_options(run, radio)
     _attach_logging_to_subparsers(parser)
+    _add_reverse_flags(parser)
+    _group_media_help(run)
+    _group_media_help(radio)
     if config is not None:
         apply_config_to_parser(parser, config)
     return parser
@@ -1978,7 +2095,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
 def _format_repair_alac(summary: dict[str, Any]) -> str:
     """Return a one-line human summary of a repair-alac run."""
     if not summary.get('damaged'):
-        return 'repair-alac: %d frame(s) scanned, no damage found' % summary['frames']
+        return ('repair-alac: %d frame(s) scanned, no damage found' % summary['frames']) + (f" -> {summary['output']}" if summary.get('output') else '')
     if summary.get('dry_run'):
         return 'repair-alac: %d damaged frame(s) found (dry run, nothing written)' % summary['damaged']
     return 'repair-alac: repaired %d/%d damaged frame(s) -> %s' % (
@@ -1987,42 +2104,53 @@ def _format_repair_alac(summary: dict[str, Any]) -> str:
 
 
 def _repair_alac(args) -> int:
-    """Scan or repair a local ALAC file (``hiro repair-alac``)."""
-    path = Path(args.input)
+    """Repair in a staging file so failures preserve the input and existing output."""
+    import os
+    import shutil
+    import tempfile
+    from .media_pipeline import _check_output_target, _commit_part
+
+    path = Path(args.input).expanduser()
     if not path.is_file():
         raise ConfigError('input file not found', path=str(path))
+    out = Path(args.out).expanduser() if args.out else path
+    in_place = out.resolve() == path.resolve()
+    if args.out and not in_place:
+        _check_output_target(out, overwrite=args.overwrite)
     scan = scan_alac_file(path)
     summary: dict[str, Any] = {
-        'path': str(path),
-        'container': scan.container_kind,
-        'frames': scan.total_frames,
-        'escape_frames': scan.escape_frames,
-        'damaged': len(scan.damaged_frames),
-        'repaired': 0,
-        'dry_run': bool(getattr(args, 'dry_run', False)),
+        'path': str(path), 'container': scan.container_kind,
+        'frames': scan.total_frames, 'escape_frames': scan.escape_frames,
+        'damaged': len(scan.damaged_frames), 'repaired': 0,
+        'dry_run': args.dry_run,
     }
-    if summary['damaged']:
-        if summary['dry_run']:
+    if args.dry_run:
+        if summary['damaged']:
             summary['alac_broken'] = format_alac_broken_tag(
                 scan, checked_at=datetime.now(timezone.utc), by='hiro',
             )
-        else:
-            out = getattr(args, 'out', None)
-            report = repair_alac_file(
-                path, out,
-                order=int(getattr(args, 'order', 16)),
-                half_window=int(getattr(args, 'half_window', 512)),
-            )
-            target_out = Path(out) if out else path
-            alac_broken = format_alac_broken_tag(
-                report, checked_at=datetime.now(timezone.utc), by='hiro',
-            )
-            if alac_broken and not getattr(args, 'no_tag', False):
-                write_alac_broken_tag(target_out, alac_broken)
-            summary['repaired'] = report.repaired_count
-            summary['output'] = str(target_out)
-            if alac_broken:
-                summary['alac_broken'] = alac_broken
+    elif summary['damaged'] or not in_place:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=f'.{out.name}.', suffix='.part', dir=out.parent)
+        os.close(fd)
+        staged = Path(name)
+        try:
+            if summary['damaged']:
+                report = repair_alac_file(path, staged, order=args.order, half_window=args.half_window)
+                summary['repaired'] = report.repaired_count
+                alac_broken = format_alac_broken_tag(
+                    report, checked_at=datetime.now(timezone.utc), by='hiro',
+                )
+                if alac_broken:
+                    summary['alac_broken'] = alac_broken
+                    if not args.no_tag:
+                        write_alac_broken_tag(staged, alac_broken)
+            else:
+                shutil.copyfile(path, staged)
+            _commit_part(staged, out, overwrite=in_place or args.overwrite)
+            summary['output'] = str(out)
+        finally:
+            staged.unlink(missing_ok=True)
     emit_action_output(args, summary, _format_repair_alac(summary))
     return 0
 
@@ -2111,7 +2239,7 @@ def _classic_media_d80(args) -> int:
     if dynamic_ok:
         seed_desc = f"per-sinf2 seed (fallback: {fallback_source})"
     elif effective_seed is not None:
-        seed_desc = f"{effective_seed[:8].hex()}...{effective_seed[-8:].hex()}"
+        seed_desc = effective_seed.hex() if args.show else f"{effective_seed[:8].hex()}...{effective_seed[-8:].hex()}"
     else:
         seed_desc = 'none'
     diagnostics = [d for d in (
@@ -2291,9 +2419,16 @@ def _cli_has_out_flag(argv: list[str]) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments, dispatch the selected subcommand, and return a process exit code."""
+    raw_tokens = list(sys.argv[1:] if argv is None else argv)
+    option_tokens = raw_tokens[:raw_tokens.index('--')] if '--' in raw_tokens else raw_tokens
+    # Help/version are available even if a configured file cannot be loaded.
+    if any(token in ('-h', '--help', '--version') for token in option_tokens):
+        build_parser().parse_args(raw_tokens)
     try:
-        config_path = extract_config_flag(argv)
-        config = load_config(config_path)
+        config_path = extract_config_flag(raw_tokens)
+        if '--no-config' in option_tokens and config_path is not None:
+            raise ConfigError('--no-config cannot be combined with --config')
+        config = HiroConfig() if '--no-config' in option_tokens else load_config(config_path)
     except HiroError as error:
         setup_logging(verbose=False, quiet=False)
         _log.error("{}", error)
@@ -2308,13 +2443,23 @@ def main(argv: list[str] | None = None) -> int:
             cmd_path = (args.command, sub_cmd)
         cmd_values = config.values_for(cmd_path)
         raw_tokens = list(sys.argv[1:] if argv is None else argv)
-        if "-v" not in raw_tokens and "--verbose" not in raw_tokens and "verbose" in cmd_values:
+        if not any(t in raw_tokens for t in ('-v', '--verbose', '--no-verbose')) and "verbose" in cmd_values:
             args.verbose = bool(cmd_values["verbose"])
-        if "-q" not in raw_tokens and "--quiet" not in raw_tokens and "quiet" in cmd_values:
+        if not any(t in raw_tokens for t in ('-q', '--quiet', '--no-quiet')) and "quiet" in cmd_values:
             args.quiet = bool(cmd_values["quiet"])
+        if not any(t in raw_tokens for t in ('--json', '--no-json')) and 'json' in cmd_values:
+            args.json = bool(cmd_values['json'])
         if "out" in cmd_values and not _cli_has_out_flag(raw_tokens):
             out_from_config = True
     args._out_from_config = out_from_config
+    command_path: tuple[str, ...] = (args.command,)
+    subcommand = getattr(args, f'{args.command}_command', None)
+    if subcommand:
+        command_path += (subcommand,)
+    args._quality_explicit = (
+        'quality' in config.values_for(command_path)
+        or any(t == '--quality' or t.startswith('--quality=') for t in option_tokens)
+    )
     setup_logging(
         verbose=bool(getattr(args, 'verbose', False)),
         quiet=bool(getattr(args, 'quiet', False)),

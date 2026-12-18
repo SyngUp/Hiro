@@ -20,7 +20,6 @@ from urllib.parse import urljoin, urlparse
 from .backends import get_backend
 from .backends.port import (
     DeviceProfile,
-    import_state_directory,
     load_profile,
     load_store_session,
     make_store_client,
@@ -576,31 +575,18 @@ class Runtime:
         return profile
 
     def import_device(self, directory, name: str = 'adi.pb', *,
-                      storefront: str = '143441-1,29') -> DeviceProfile:
-        """Import an existing device state directory into ``state_dir`` and return its profile."""
-        from .device_admin import DEVICE_FILE, detect_directory_layout, import_device_dir
+                      storefront: str = '143441-1,29',
+                      overwrite: bool = False) -> DeviceProfile:
+        """Safely import either supported device layout and return its profile."""
+        from .device_admin import import_device_dir
 
-        src = Path(directory).expanduser()
-        if src.is_dir() and (src / DEVICE_FILE).is_file() and detect_directory_layout(src) != 'reference':
-            import_device_dir(src, self.state_dir, adi_name=name, storefront=storefront, overwrite=True)
-            profile = self.device()
-            if profile is None:
-                raise ConfigError('import produced no device.json')
-            return profile
-        # A directory written by the reference client: identity.json holds the
-        # GUID and the random hardware hash, adi.pb is the bound state file.
-        try:
-            profile, identity = import_state_directory(directory, name, storefront)
-        except OSError as error:
-            raise ConfigError('cannot read state directory: ' + str(error)) from error
-        except ValueError as error:
-            raise ConfigError('state directory rejected: ' + str(error)) from error
-        self.save_json('device.json', profile.to_dict())
-        self.save_json('store-identity.json', {
-            'guid': identity.guid,
-            'device_id': identity.device_id,
-            'hardware_hash': identity.hardware_hash.hex(),
-        })
+        import_device_dir(
+            directory, self.state_dir, adi_name=name,
+            storefront=storefront, overwrite=overwrite,
+        )
+        profile = self.device()
+        if profile is None:
+            raise ConfigError('import produced no device.json')
         return profile
 
     def store_profile(self, store_state=None) -> DeviceProfile | None:
@@ -2774,7 +2760,7 @@ class Runtime:
                 cert_path=cert_path,
                 overwrite=overwrite,
                 embed_metadata=embed_metadata,
-                embed_artwork=embed_artwork and media_outputs.embed_artwork,
+                embed_artwork=embed_artwork,
                 artwork_size=artwork_size,
                 artwork_format=artwork_format,
                 media_user_token=media_user_token,
@@ -2797,7 +2783,16 @@ class Runtime:
                 clean_tag=clean_tag,
                 apple_master_tag=apple_master_tag,
                 default_dir_layout=default_dir_layout,
-                fetch_lyrics=fetch_lyrics and media_outputs.embed_lyrics,
+                fetch_lyrics=fetch_lyrics,
+                media_outputs=media_outputs,
+                save_sidecars=save_sidecars,
+                lyrics_format=lyrics_format,
+                alac_repair=alac_repair,
+                ffmpeg_verify=ffmpeg_verify,
+                fsync=fsync,
+                quality_priority=quality_priority,
+                save_playlist=save_playlist,
+                song_concurrency=song_concurrency,
                 source=source,
                 lease=lease,
                 muxer=muxer,
@@ -3271,6 +3266,15 @@ class Runtime:
         apple_master_tag: str = DEFAULT_APPLE_MASTER_TAG,
         default_dir_layout: bool | None = None,
         fetch_lyrics: bool = True,
+        lyrics_format: str = 'lrc',
+        save_sidecars: bool = True,
+        media_outputs: MediaOutputs = MediaOutputs(),
+        alac_repair: bool = True,
+        ffmpeg_verify: bool = False,
+        quality_priority: tuple[str, ...] | None = None,
+        save_playlist: bool = False,
+        song_concurrency: int = 4,
+        fsync: bool = True,
         source: str = 'subplayback',
         lease: bool = False,
         used_names: set[str] | None = None,
@@ -3285,6 +3289,9 @@ class Runtime:
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency_val = validate_concurrency(concurrency)
+        song_concurrency = validate_concurrency(song_concurrency)
+        quality_priority = validate_quality_priority(quality_priority)
+        muxer_backend = resolve_muxer(muxer)
         artwork_format = validate_artwork_format(artwork_format)
         subtitles_mode = validate_subtitles_mode(subtitles)
         duration_val = validate_radio_duration(duration) if duration is not None else None
@@ -3317,6 +3324,17 @@ class Runtime:
             lease=lease,
         )
         ctx['language'] = language
+        ctx['lyrics_format'] = lyrics_format
+        ctx['media_outputs'] = media_outputs.enabled(
+            lyrics=fetch_lyrics, artwork=embed_artwork, sidecars=save_sidecars,
+        )
+        ctx['alac_repair'] = bool(alac_repair)
+        ctx['ffmpeg_verify'] = bool(ffmpeg_verify)
+        ctx['quality_priority'] = quality_priority
+        ctx['save_playlist'] = bool(save_playlist)
+        ctx['muxer'] = str(muxer or 'none').strip().lower()
+        ctx['muxer_backend'] = muxer_backend
+        ctx['fsync'] = bool(fsync)
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
         if media_user_token:
@@ -3414,6 +3432,65 @@ class Runtime:
 
             planned_dir = Path('downloads') if out is None else Path(out).expanduser()
             if list_variants or dry_run:
+                station_playlist_naming = name_template is None and playlist_name_template is not None
+                station_template = (playlist_name_template or effective_template) if station_playlist_naming else effective_template
+                is_default_layout = (out is None) if default_dir_layout is None else bool(default_dir_layout)
+                planned_used_names = used_names if used_names is not None else set()
+                planned_tracks = []
+                station_dir_tmpl = _effective_dir_template(
+                    'playlist', is_default=is_default_layout, dir_template=dir_template,
+                    playlist_dir_template=playlist_dir_template,
+                    playlist_name=station_info.name if station_playlist_naming else None,
+                )
+                needs_stream = any(template_uses_deferred_fields(tmpl) for tmpl in (
+                    dir_template, playlist_dir_template, station_template,
+                ))
+                group_key = _dir_group_key(
+                    None, 'playlist', collection_id=station_info.station_id,
+                    playlist_name=station_info.name if station_playlist_naming else None,
+                )
+                planned_links = [StoreLink(
+                    kind='music-video' if track.kind in ('music-video', 'music-videos') else 'song',
+                    resource_id=track.adam_id, track_id=track.adam_id,
+                    storefront=station_info.storefront, url=station_info.url or station,
+                ) for track in tracks]
+                group_tags, prefetched = self._prefetch_dir_group_tags(
+                    ctx, [(pos, link, track.adam_id, group_key, template_uses_stream_fields(station_dir_tmpl))
+                          for pos, (link, track) in enumerate(zip(planned_links, tracks), 1)],
+                    quality=quality, quality_priority=quality_priority, video_quality=video_quality,
+                    song_concurrency=song_concurrency, lease=lease,
+                ) if needs_stream else ({}, {})
+                for pos, track in enumerate(tracks, 1):
+                    codec_tag, quality_tag = '', ''
+                    if needs_stream:
+                        stream = prefetched.get(pos) or self._prefetch_track_stream(
+                            ctx, link=planned_links[pos - 1], adam_id=track.adam_id,
+                            quality=quality, quality_priority=quality_priority, video_quality=video_quality,
+                        )
+                        codec_tag, quality_tag = stream.codec_tag, stream.quality_tag
+                    dir_codec, dir_quality = (
+                        group_tags.get(group_key, (codec_tag, quality_tag))
+                        if group_key is not None else (codec_tag, quality_tag)
+                    )
+                    planned_target = _unique_batch_target(
+                        _track_output_dir(
+                            planned_dir, track, 'playlist',
+                            is_default=is_default_layout, dir_template=dir_template,
+                            playlist_dir_template=playlist_dir_template,
+                            disc_dir_template=disc_dir_template,
+                            codec=dir_codec, quality=dir_quality,
+                            playlist_name=station_info.name if station_playlist_naming else None,
+                            explicit_tag=explicit_tag, clean_tag=clean_tag,
+                            apple_master_tag=apple_master_tag,
+                        ),
+                        track, station_template, planned_used_names,
+                        codec=codec_tag, quality=quality_tag,
+                        playlist_index=pos if station_playlist_naming else None,
+                        playlist_name=station_info.name if station_playlist_naming else None,
+                        explicit_tag=explicit_tag, clean_tag=clean_tag,
+                        apple_master_tag=apple_master_tag,
+                    )
+                    planned_tracks.append({**track.to_dict(), 'planned_output': str(planned_target)})
                 return {
                     'mode': 'list-variants' if list_variants else 'dry-run',
                     'kind': 'station',
@@ -3425,7 +3502,7 @@ class Runtime:
                     'track_limit': limit_val,
                     'planned_output_dir': str(planned_dir),
                     'total': len(tracks),
-                    'tracks': [t.to_dict() for t in tracks],
+                    'tracks': planned_tracks,
                     'precheck': ctx.get('precheck'),
                     'control_requests': ctx['control_requests'],
                     'media_request_count': ctx['stats']['media_request_count'],
@@ -3491,12 +3568,12 @@ class Runtime:
                         ctx,
                         station_probe_items,
                         quality=quality,
-                        quality_priority=(),
+                        quality_priority=quality_priority,
                         video_quality=video_quality,
-                        song_concurrency=1,
+                        song_concurrency=song_concurrency,
                         lease=lease,
                     )
-                for pos, track in enumerate(tracks, 1):
+                def _run_station_track(pos, track, *, reserve):
                     self._renew_lease_if_needed(ctx)
                     station_resolved: list[Path] = []
                     station_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None
@@ -3524,14 +3601,17 @@ class Runtime:
                                 explicit_tag=explicit_tag, clean_tag=clean_tag,
                                 apple_master_tag=apple_master_tag,
                             )
-                            resolved = _unique_batch_target(
-                                t_dir, naming_track, station_template, local_used_names,
-                                playlist_index=pos if station_playlist_naming else None,
-                                playlist_name=station_info.name if station_playlist_naming else None,
-                                codec=codec_tag, quality=quality_tag,
-                                explicit_tag=explicit_tag, clean_tag=clean_tag,
-                                apple_master_tag=apple_master_tag,
-                            )
+                            with reserve(pos):
+                                resolved = _unique_batch_target(
+                                    t_dir, naming_track, station_template, local_used_names,
+                                    playlist_index=pos if station_playlist_naming else None,
+                                    playlist_name=station_info.name if station_playlist_naming else None,
+                                    codec=codec_tag, quality=quality_tag,
+                                    explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                    apple_master_tag=apple_master_tag,
+                                )
+                                if overwrite:
+                                    ctx.setdefault('cover_positions', {})[resolved] = pos - 1
                             station_resolved.append(resolved)
                             return resolved
 
@@ -3544,22 +3624,25 @@ class Runtime:
                             f' title={track.title!r}' if track.title else '',
                         )
                     else:
-                        target = _unique_batch_target(
-                            _track_output_dir(
-                                out_dir, track, 'playlist',
-                                is_default=is_default_layout, dir_template=dir_template,
-                                playlist_dir_template=playlist_dir_template,
-                                disc_dir_template=disc_dir_template,
+                        with reserve(pos):
+                            target = _unique_batch_target(
+                                _track_output_dir(
+                                    out_dir, track, 'playlist',
+                                    is_default=is_default_layout, dir_template=dir_template,
+                                    playlist_dir_template=playlist_dir_template,
+                                    disc_dir_template=disc_dir_template,
+                                    playlist_name=station_info.name if station_playlist_naming else None,
+                                    explicit_tag=explicit_tag, clean_tag=clean_tag,
+                                    apple_master_tag=apple_master_tag,
+                                ),
+                                track, station_template, local_used_names,
+                                playlist_index=pos if station_playlist_naming else None,
                                 playlist_name=station_info.name if station_playlist_naming else None,
                                 explicit_tag=explicit_tag, clean_tag=clean_tag,
                                 apple_master_tag=apple_master_tag,
-                            ),
-                            track, station_template, local_used_names,
-                            playlist_index=pos if station_playlist_naming else None,
-                            playlist_name=station_info.name if station_playlist_naming else None,
-                            explicit_tag=explicit_tag, clean_tag=clean_tag,
-                            apple_master_tag=apple_master_tag,
-                        )
+                            )
+                            if overwrite:
+                                ctx.setdefault('cover_positions', {})[target] = pos - 1
                         _log.info(
                             'track {}/{}: id={}{} -> {}',
                             pos,
@@ -3576,16 +3659,17 @@ class Runtime:
                         track_id=track.adam_id,
                     )
                     try:
-                        result = self._execute_single_track(
+                        result = self._execute_track_with_fallback(
                             ctx,
                             link=track_link,
                             adam_id=track.adam_id,
                             quality=quality,
+                            quality_priority=quality_priority,
                             target=target,
                             overwrite=overwrite,
                             track_meta=track,
                             embed_metadata=embed_metadata,
-                            outputs=MediaOutputs().enabled(lyrics=fetch_lyrics, artwork=embed_artwork, sidecars=False),
+                            outputs=ctx['media_outputs'],
                             artwork_size=artwork_size,
                             artwork_format=artwork_format,
                             faststart=faststart,
@@ -3594,7 +3678,7 @@ class Runtime:
                             target_resolver=station_resolver,
                             prefetched=station_prefetched.get(pos),
                         )
-                        succeeded.append({
+                        return 'ok', {
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
@@ -3604,9 +3688,11 @@ class Runtime:
                             'key_uri': result['key_uri'],
                             'metadata_applied': result['metadata_applied'],
                             'artwork_embedded': result['artwork_embedded'],
+                            'artwork_sidecar': result.get('artwork_sidecar'),
+                            'lyrics_sidecar': result.get('lyrics_sidecar'),
                             'lyrics_status': result['lyrics_status'],
                             'faststart': result['faststart'],
-                        })
+                        }
                     except Exception as exc:  # noqa: BLE001
                         _log.error(
                             'track {}/{} failed (id={}): {}',
@@ -3615,16 +3701,23 @@ class Runtime:
                             track.adam_id,
                             exc,
                         )
-                        failed.append({
+                        return 'err', {
                             'index': pos,
                             'adam_id': track.adam_id,
                             'title': track.title,
                             'output': str(station_resolved[-1]) if station_resolved else str(target),
                             'error_type': type(exc).__name__,
                             'error': str(exc),
-                        })
+                        }
+
+                for state, payload in _run_song_jobs(
+                    [(track,) for track in tracks], _run_station_track,
+                    song_concurrency=song_concurrency, lease=lease, ordered_targets=True,
+                ):
+                    (succeeded if state == 'ok' else failed).append(payload)
             finally:
                 lease_summary = self._stop_lease(ctx)
+            playlist_path = _write_batch_playlist(out_dir, succeeded, ctx)
             _log.info(
                 'radio tracks done: {}/{} succeeded, {} failed (dir={})',
                 len(succeeded),
@@ -3650,6 +3743,8 @@ class Runtime:
                 'succeeded': succeeded,
                 'failed': failed,
                 'concurrency': concurrency_val,
+                'song_concurrency': 1 if lease else song_concurrency,
+                'playlist': playlist_path,
                 'precheck': ctx.get('precheck'),
                 'lease': lease_summary,
                 'control_requests': ctx['control_requests'],
@@ -3665,6 +3760,7 @@ class Runtime:
             http,
             asset.hls_url,
             quality=quality,
+            quality_priority=quality_priority,
             video_quality=video_quality,
             prefer_video=station_info.is_video,
             headers={'User-Agent': ua},
@@ -3672,20 +3768,39 @@ class Runtime:
         is_video = bool(resolved.is_video or station_info.is_video)
         from urllib.parse import urljoin as _urljoin
         ext = '.mp4' if is_video else '.m4a'
-        default_name = sanitize_filename(station_info.name or station_info.station_id) + ext
-        if out is None:
-            if used_names is not None:
-                target = _unique_station_target(Path('.'), default_name, station_info.station_id, used_names)
-            else:
-                target = Path(default_name)
-        elif _is_directory_output(out) or used_names is not None:
-            target_dir = Path(out).expanduser()
-            if used_names is not None:
-                target = _unique_station_target(target_dir, default_name, station_info.station_id, used_names)
-            else:
-                target = target_dir / default_name
+        station_meta = station_info.to_track_metadata()
+        naming_track = CatalogTrack(
+            adam_id=station_info.station_id,
+            title=station_meta.title or station_info.station_id,
+            artist=station_meta.artist, album=station_meta.album,
+            album_artist=station_meta.album_artist,
+            release_date=station_meta.release_date,
+            kind='music-video' if is_video else 'song',
+        )
+        codec_tag, quality_tag = stream_template_tags(resolved.selected_variant)
+        default_name = (
+            format_track_filename(
+                naming_track, template=name_template, codec=codec_tag, quality=quality_tag,
+                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                apple_master_tag=apple_master_tag,
+            ) if name_template is not None
+            else sanitize_filename(station_info.name or station_info.station_id) + ext
+        )
+        if out is None or _is_directory_output(out) or used_names is not None:
+            target_dir = Path('.') if out is None else Path(out).expanduser()
+            target_dir = _track_output_dir(
+                target_dir, naming_track, naming_track.kind,
+                is_default=False, dir_template=dir_template,
+                codec=codec_tag, quality=quality_tag,
+                explicit_tag=explicit_tag, clean_tag=clean_tag,
+                apple_master_tag=apple_master_tag,
+            )
+            target = (
+                _unique_station_target(target_dir, default_name, station_info.station_id, used_names)
+                if used_names is not None else target_dir / default_name
+            )
         else:
-            target = Path(out)
+            target = Path(out).expanduser()
 
         if list_variants or dry_run:
             peeked_playlist = resolved.direct_playlist
@@ -3826,25 +3941,30 @@ class Runtime:
                 _write_bytes_atomic(cached_radio_cert, cert_der)
                 cert_info = {'source': 'fetched', 'path': str(cached_radio_cert)}
 
+        outputs = ctx['media_outputs']
         track_meta: TrackMetadata | None = None
-        artwork_embedded = False
+        art_bytes = None
+        art_mime = ''
+        if outputs.needs_artwork and station_info.artwork_url:
+            try:
+                art_res = fetch_artwork(
+                    http,
+                    station_info.artwork_url,
+                    size=artwork_size,
+                    artwork_format=artwork_format,
+                )
+                if art_res is not None:
+                    art_bytes, art_mime = art_res
+            except Exception as exc:  # noqa: BLE001
+                _log.debug('radio artwork fetch skipped: {}', exc)
+        embedded_artwork = art_bytes if outputs.embed_artwork else None
+        artwork_embedded = bool(embedded_artwork)
         if embed_metadata:
-            art_bytes = None
-            art_mime = ''
-            if embed_artwork and station_info.artwork_url:
-                try:
-                    art_res = fetch_artwork(
-                        http,
-                        station_info.artwork_url,
-                        size=artwork_size,
-                        artwork_format=artwork_format,
-                    )
-                    if art_res is not None:
-                        art_bytes, art_mime = art_res
-                        artwork_embedded = bool(art_bytes)
-                except Exception as exc:  # noqa: BLE001
-                    _log.debug('radio artwork fetch skipped: {}', exc)
-            track_meta = station_info.to_track_metadata(artwork=art_bytes, artwork_mime=art_mime)
+            track_meta = station_info.to_track_metadata(
+                artwork=embedded_artwork, artwork_mime=art_mime if embedded_artwork else '',
+            )
+        elif embedded_artwork:
+            track_meta = TrackMetadata(artwork=embedded_artwork, artwork_mime=art_mime)
 
         subtitle_tracks: list[dict[str, Any]] = []
         if resolved.subtitle_renditions:
@@ -3873,6 +3993,7 @@ class Runtime:
                 overwrite=overwrite,
                 metadata=track_meta,
                 faststart=faststart,
+                fsync=fsync,
                 concurrency=concurrency_val,
                 station_id=station_info.station_id,
                 key_server_query_parameters=asset.key_server_query_parameters,
@@ -3895,6 +4016,7 @@ class Runtime:
                 overwrite=overwrite,
                 metadata=track_meta,
                 faststart=faststart,
+                fsync=fsync,
                 concurrency=concurrency_val,
                 station_id=station_info.station_id,
                 key_server_query_parameters=asset.key_server_query_parameters,
@@ -3918,6 +4040,17 @@ class Runtime:
                     max_duration=sub_max_duration,
                     concurrency=concurrency_val,
                 )
+        alac_report = _finalize_alac_output(
+            target, quality, ctx, variant=resolved.selected_variant, embed_metadata=embed_metadata,
+        )
+        artwork_sidecar = _write_cover_sidecar(
+            target, {'artwork_bytes': art_bytes, 'artwork_mime': art_mime}, ctx,
+            outputs, overwrite=overwrite,
+        )
+        playlist_path = _write_batch_playlist(
+            target.parent, [{'output': str(target), 'title': station_info.name}], ctx,
+        )
+        rec['bytes'] = target.stat().st_size
         actual_info = inspect_mp4_artifact(target)
         _log.info(
             'radio: wrote {} ({}, {:.1f}s, {} segs, {} key(s))',
@@ -3956,6 +4089,9 @@ class Runtime:
             'subtitles_mode': subtitles_mode,
             'metadata_applied': bool(embed_metadata),
             'artwork_embedded': artwork_embedded,
+            'artwork_sidecar': artwork_sidecar,
+            'playlist': playlist_path,
+            'alac_repair': alac_report,
             'faststart': bool(faststart),
             'verification': {'actual': actual_info, 'warnings': []},
             'precheck': ctx.get('precheck'),
@@ -4431,7 +4567,7 @@ class Runtime:
                     cert_path=cert_path,
                     overwrite=overwrite,
                     embed_metadata=embed_metadata,
-                    embed_artwork=embed_artwork and media_outputs.embed_artwork,
+                    embed_artwork=embed_artwork,
                     artwork_size=artwork_size,
                     artwork_format=artwork_format,
                     media_user_token=media_user_token,
@@ -4454,7 +4590,16 @@ class Runtime:
                     clean_tag=clean_tag,
                     apple_master_tag=apple_master_tag,
                     default_dir_layout=is_default_layout,
-                    fetch_lyrics=fetch_lyrics and media_outputs.embed_lyrics,
+                    fetch_lyrics=fetch_lyrics,
+                    media_outputs=media_outputs,
+                    save_sidecars=save_sidecars,
+                    lyrics_format=lyrics_format,
+                    alac_repair=alac_repair,
+                    ffmpeg_verify=ffmpeg_verify,
+                    fsync=fsync,
+                    quality_priority=quality_priority,
+                    save_playlist=save_playlist,
+                    song_concurrency=song_concurrency,
                     source=source,
                     lease=lease,
                     used_names=used_names,
@@ -5450,4 +5595,3 @@ def _resolve_fps_certificate(
 
     _write_bytes_atomic(cache_path, fetched)
     return fetched, {'source': 'fetched', 'path': str(cache_path)}
-

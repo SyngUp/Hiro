@@ -369,7 +369,7 @@ class DeviceCliTests(unittest.TestCase):
             state_root = root / "states"
             dev_a = state_root / "a"
 
-            # Reference dir import delegates through runtime.import_device
+            # Reference directories use the same validated import path as Hiro directories.
             rc, out = self._run_cli(["device", "import", str(src_ref), "--state", str(dev_a), "--json"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["profile"], hex(PROFILE_STORE))
@@ -420,12 +420,13 @@ class DeviceCliTests(unittest.TestCase):
                 storefront="143441-1,29",
             )
             class _FakeRuntime:
-                state_dir = Path(tmp)
+                def __init__(self, state_dir):
+                    self.state_dir = Path(state_dir)
                 def provision_device(self, username, start_url=None):
                     self.seen = (username, start_url)
+                    (self.state_dir / "device.json").write_text(json.dumps(fake_profile.to_dict()), encoding="utf-8")
                     return fake_profile
-            fake = _FakeRuntime()
-            with patch("hiro.device_cli.Runtime.create", return_value=fake) as mock_create:
+            with patch("hiro.device_cli.Runtime.create", side_effect=lambda state_dir, **kw: _FakeRuntime(state_dir)) as mock_create:
                 rc, out = self._run_cli(["device", "new", "--username", "bob", "--state", tmp, "--json"])
             self.assertEqual(rc, 0)
             mock_create.assert_called_once()

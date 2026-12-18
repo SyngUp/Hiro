@@ -477,11 +477,9 @@ def print_json(payload: object) -> None:
 
 
 def emit_action_output(args: object, payload: object, summary: str | Sequence[str]) -> None:
-    """Emit JSON when ``--json`` is set, else emit human-readable summary unless ``--quiet``."""
+    """Emit a result on stdout; quiet controls stderr logging only."""
     if bool(getattr(args, "json", False)):
         print_json(payload)
-        return
-    if bool(getattr(args, "quiet", False)):
         return
     text = summary if isinstance(summary, str) else "\n".join(line for line in summary if line)
     if text:

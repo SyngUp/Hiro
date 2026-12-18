@@ -5,10 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hiro"
 version = "0.1.0"
-description = "Pure Python key acquisition and sample decryption toolkit."
+description = "Download songs, collections, videos, and radio with a pure Python media toolkit."
 readme = "README.md"
 license = {text = "AGPL-3.0-only"}
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "WorldObservationLog" }]
 keywords = ["audio", "decryption", "fairplay", "spc", "ckc", "hls", "pure-python"]
 classifiers = [
@@ -16,7 +16,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: GNU Affero General Public License v3 (AGPLv3)",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -48,7 +47,7 @@ where = ["."]
 include = ["hiro*"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 files = ["hiro"]
 check_untyped_defs = false
 ignore_missing_imports = true

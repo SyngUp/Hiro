@@ -174,9 +174,9 @@ class ImportCommandTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr):
-                code = main(["device", "import", folder, "--state", str(Path(folder) / "s")])
+                code = main(["device", "import", str(Path(folder) / "missing"), "--state", str(Path(folder) / "s")])
             self.assertEqual(code, 2)
-            self.assertIn("cannot read state directory", stderr.getvalue())
+            self.assertIn("source device directory does not exist", stderr.getvalue())
 
 
 class ReferenceIdentityTest(unittest.TestCase):

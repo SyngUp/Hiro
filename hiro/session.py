@@ -6,8 +6,10 @@ import json
 import os
 import plistlib
 import re
+import shlex
 import tempfile
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -336,12 +338,22 @@ _GUID_LEN = 111
 _STORE_GUID_LEN = 12
 _DEVICE_ID_LEN = 36
 RELOGIN_GUIDANCE = (
-    "Session expired or invalid. Next: run `hiro login --email <email> --state <state> "
-    "--store-state <store_state>` to create a fresh session.json."
+    "Session expired or invalid. Next: run `hiro login --email YOUR_EMAIL --state STATE_DIR "
+    "--store-state STORE_STATE_DIR` to create a fresh session.json. "
+    "Replace the uppercase placeholders with your email and quoted directory paths."
 )
 INCOMPLETE_SESSION_GUIDANCE = (
-    "Session file is missing required fields (dsid or passwordToken). Next: run `hiro login --email <email> "
-    "--state <state> --store-state <store_state>` to generate a valid session."
+    "Session file is missing required fields (dsid or passwordToken). Next: run `hiro login --email YOUR_EMAIL "
+    "--state STATE_DIR --store-state STORE_STATE_DIR` to generate a valid session. "
+    "Replace the uppercase placeholders with your email and quoted directory paths."
+)
+PROBE_ERROR_GUIDANCE = (
+    "Session validity could not be determined. Check connectivity, proxy/CA settings, "
+    "timeout and service availability, then retry `hiro session check`."
+)
+PROBE_REJECTED_GUIDANCE = (
+    "The service refused this check without reporting session expiry. "
+    "Check the reported device, account or service error before retrying."
 )
 
 
@@ -436,26 +448,39 @@ def summarize_session_file(
     current_time = time.time() if now is None else float(now)
     domains: set[str] = set()
     expired_count = 0
+    usable_cookie_count = 0
     for item in cookies:
         domain = str(item.get("domain") or "").strip()
         if domain:
             domains.add(domain)
         expires = item.get("expires")
+        expired = False
         if isinstance(expires, (int, float)) and not isinstance(expires, bool):
-            if float(expires) <= current_time:
+            expired = float(expires) <= current_time
+            if expired:
                 expired_count += 1
+        expiry_usable = expires is None or (
+            isinstance(expires, (int, float)) and not isinstance(expires, bool)
+            and float(expires) > current_time
+        )
+        if expiry_usable and str(item.get("value") or "").strip():
+            usable_cookie_count += 1
 
-    has_dsid = bool(str(dsid or "").strip())
-    has_password_token = bool(str(password_token or "").strip())
+    has_dsid = isinstance(dsid, (str, int)) and not isinstance(dsid, bool) and bool(str(dsid).strip())
+    has_password_token = isinstance(password_token, str) and bool(password_token.strip())
     has_machine_id = bool(machine_id.strip())
     cookie_count = len(cookies)
-    ready = bool(has_dsid and (has_password_token or cookie_count > 0))
+    # StoreClient always sends X-Dsid and X-Token: cookies alone cannot replace
+    # the password token, even when some cookies are still unexpired.
+    ready = bool(has_dsid and has_password_token)
 
     return {
         "path": str(target),
         "exists": True,
         "format": session_format,
         "ready": ready,
+        "readiness_scope": "local-credentials",
+        "has_usable_cookies": usable_cookie_count > 0,
         "storefront": storefront,
         "user_agent": user_agent,
         "guid": describe_guid(guid),
@@ -526,36 +551,33 @@ def _decode_probe_body(body: bytes) -> Any:
 
 
 def _evaluate_probe_response(response: Any) -> tuple[bool, str, str | None]:
+    """Separate authentication expiry, service refusal, and inconclusive checks."""
     http_status = int(getattr(response, "status", 0) or 0)
-    if http_status in (401, 403):
-        return False, "expired", f"HTTP {http_status}"
+    failure_info = classify_session_failure(http_status=http_status)
+    if failure_info is not None:
+        return False, "expired", failure_info["reason"]
     if http_status != 200:
-        return False, "invalid", f"HTTP {http_status}"
+        label = "rejected" if 400 <= http_status < 500 else "error"
+        return False, label, f"HTTP {http_status}"
     body = getattr(response, "body", b"") or b""
     if not body.strip():
-        return True, "valid", None
+        return False, "error", "empty store probe response"
     try:
         doc = _decode_probe_body(body)
     except Exception:
-        return False, "invalid", "unrecognized store probe response"
+        return False, "error", "unrecognized store probe response"
     if not isinstance(doc, dict):
-        return False, "invalid", "unexpected non-dictionary store probe response"
-    failure = str(doc.get("failureType") or "").strip()
-    raw_code = doc.get("errorCode")
-    error_code = str(raw_code).strip() if raw_code is not None else ""
-    doc_status = doc.get("status")
-    if failure or (error_code and error_code != "0"):
-        reason = f"store rejected session (failure={failure or '-'}, errorCode={error_code or '-'})"
-        hint = service_error_hint(error_code, failure, doc_status)
+        return False, "error", "unexpected non-dictionary store probe response"
+    failure_info = classify_session_failure(doc=doc, http_status=http_status)
+    if failure_info is not None:
+        return False, "expired", failure_info["reason"]
+    codes = _doc_service_codes(doc)
+    if codes:
+        reason = "store refused session check (" + ", ".join(sorted(codes)) + ")"
+        hint = service_error_hint(*sorted(codes))
         if hint:
             reason += f" — {hint}"
-        return False, "expired", reason
-    if doc_status is not None and not isinstance(doc_status, bool) and doc_status != 0:
-        reason = f"store rejected session (status={doc_status})"
-        hint = service_error_hint(doc_status)
-        if hint:
-            reason += f" — {hint}"
-        return False, "expired", reason
+        return False, "rejected", reason
     return True, "valid", None
 
 
@@ -575,14 +597,18 @@ def check_session_online(
     bag_url: str | None = None,
     max_requests: int = 2,
 ) -> dict:
-    """Perform a lightweight (<=2 requests) online check of session validity."""
+    """Check session validity with at most two logical requests by default.
+
+    Transport retries and redirects are excluded from ``requests``/``max_requests``.
+    """
     from .auth_types import SessionProfile
     from .backends.port import STORE_BAG_URL, StoreClient, StoreSession
-    from .errors import HiroError
     from .log import get_logger, sanitize_url
     from .net import Clock, HttpClient
 
     target = Path(path).expanduser()
+    if max_requests <= 0:
+        raise NetError("session check requires a positive logical request budget")
     summary = summarize_session_file(target)
     if not summary["has_dsid"] or not summary["has_password_token"]:
         return {
@@ -692,22 +718,27 @@ def check_session_online(
             "GET",
             {"Accept": "application/json, text/xml, */*"},
         )
-    except HiroError:
+    except ConfigError:
         raise
     except Exception as exc:
+        failure_info = classify_session_failure(error=exc)
+        status_label = "expired" if failure_info is not None else "error"
         return {
             "path": str(target),
             "valid": False,
-            "status": "error",
+            "status": status_label,
             "endpoint": endpoint,
             "requests": request_count,
-            "http_status": None,
+            "http_status": (failure_info or {}).get("http_status"),
             "storefront": store_session.storefront,
             "guid_shape": summary["guid"]["shape"],
             "used_device_profile": profile is not None,
-            "reason": str(exc),
-            "guidance": RELOGIN_GUIDANCE,
+            "reason": (failure_info or {}).get("reason") or str(exc),
+            "guidance": RELOGIN_GUIDANCE if failure_info is not None else PROBE_ERROR_GUIDANCE,
         }
+    finally:
+        if http is None:
+            http_client.close()
 
     http_status = int(getattr(response, "status", 0) or 0)
     valid, status_label, reason = _evaluate_probe_response(response)
@@ -722,7 +753,10 @@ def check_session_online(
         "guid_shape": summary["guid"]["shape"],
         "used_device_profile": profile is not None,
         "reason": reason,
-        "guidance": None if valid else RELOGIN_GUIDANCE,
+        "guidance": (
+            None if valid else RELOGIN_GUIDANCE if status_label == "expired"
+            else PROBE_REJECTED_GUIDANCE if status_label == "rejected" else PROBE_ERROR_GUIDANCE
+        ),
     }
 
 
@@ -749,7 +783,13 @@ _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
 def _clean_code(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return ""
-    return str(value).strip()
+    code = str(value).strip()
+    try:
+        if Decimal(code).is_zero():
+            return "0"
+    except InvalidOperation:
+        pass
+    return code
 
 def _doc_service_codes(doc: dict | None) -> set[str]:
     """Return the non-zero service/status codes carried by a store document."""
@@ -874,16 +914,25 @@ def build_relogin_command(
     state: str | Path = "state",
     store_state: str | Path | None = None,
     session_path: str | Path | None = None,
+    shell: str | None = None,
 ) -> str:
-    """Build a copy-pasteable, credential-free `hiro login` command for relogin guidance."""
-    parts = [
-        "hiro login --email <email>",
-        f"--state {state}",
-    ]
+    """Build a credential-free command for POSIX sh or Windows PowerShell.
+
+    ``YOUR_EMAIL`` is a literal placeholder to replace with the account email.
+    Paths are quoted for the current platform's shell unless explicitly selected.
+    """
+    selected_shell = shell or ("powershell" if os.name == "nt" else "posix")
+    if selected_shell == "powershell":
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+    elif selected_shell == "posix":
+        quote = lambda value: shlex.quote(str(value))
+    else:
+        raise ValueError("supported relogin command shells are posix and powershell")
+    parts = ["hiro login --email YOUR_EMAIL", f"--state {quote(state)}"]
     effective_store = store_state if store_state is not None else state
-    parts.append(f"--store-state {effective_store}")
+    parts.append(f"--store-state {quote(effective_store)}")
     if session_path is not None:
-        parts.append(f"--session-out {session_path}")
+        parts.append(f"--session-out {quote(session_path)}")
     return " ".join(parts)
 
 
@@ -957,12 +1006,13 @@ def format_session_expired_guidance(
     """Format clear diagnosis and one-line relogin guidance when a session expires mid-run."""
     reason = str(failure_info.get("reason") or "session expired")
     command = str(readiness.get("command") or RELOGIN_GUIDANCE)
+    placeholder_help = " Replace YOUR_EMAIL with your account email before running the command."
     if not readiness.get("has_store_profile"):
         detail = readiness.get("store_profile_error") or "missing valid store device profile"
         return (
             f"Session expired ({reason}) and no reusable store device profile was found ({detail}). "
             "Next: prepare a store profile with `hiro device new` or `hiro device import`, then run "
-            f"`{command}` to sign in again."
+            f"`{command}` to sign in again.{placeholder_help}"
         )
     if relogin_requested:
         missing_parts: list[str] = []
@@ -977,11 +1027,13 @@ def format_session_expired_guidance(
         return (
             f"Session expired ({reason}); --relogin is enabled but required credentials are missing ({missing_desc}). "
             f"Next: supply the missing option(s) and retry, or run `{command}` manually (passwords are never cached)."
+            + placeholder_help
         )
     return (
         f"Session expired ({reason}); a usable store device profile is available. "
         f"Next: run `{command}` to sign in again, or pass "
-        "`--relogin --email <email> --password-file <path>` (or enter the password interactively) to `hiro run`."
+        "`--relogin --email YOUR_EMAIL --password-file PASSWORD_FILE` (or enter the password interactively) to `hiro run`."
+        + placeholder_help
     )
 
 

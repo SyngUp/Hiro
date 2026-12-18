@@ -35,7 +35,7 @@ hiro --version
 hiro doctor
 ```
 
-`hiro doctor` inspects the local environment; add `--net` to also probe connectivity to remote service endpoints.
+`hiro doctor` inspects the local environment; add `--net` to also probe remote endpoints using the supplied proxy, CA, TLS verification, and timeout settings. `--selftest` can be combined with `--net`. Add `--strict` for exit status 1 when readiness or a selected check fails; the default report command exits 0 even when the report contains failed checks.
 
 ## Quick Start
 
@@ -58,7 +58,7 @@ First-time use consists of three steps: initialize a device identity, sign in, a
    ```
 
    - The password is entered interactively by default; alternatively, use `--password-file <password-file>` to read it from a text file containing a single line.
-   - The first sign-in on a new device usually requires two-factor authentication. Enter the 6-digit code received on a trusted device when prompted; for automation, supply the code via `--two-factor file:<code-file>` or `--two-factor cmd:<command>`.
+   - The first sign-in on a new device usually requires two-factor authentication. All authentication commands accept `--two-factor 123456`, `file:<code-file>`, or `cmd:<command>`. A file source must already exist when read; it is read once and never deleted. A command source must write only the six-digit code to stdout. Interactive prompts go to stderr, preserving JSON stdout. Password files contain one line; spaces are preserved and a final line ending is removed.
    - On success, the session is saved to `state/session.json` (customize with `--session-out <path>`). Subsequent downloads reuse this session automatically without signing in again.
 
 3. **Download media**
@@ -151,7 +151,9 @@ hiro radio ra.978194965 --duration 60 -o am1.m4a
 hiro radio ra.985484943 --limit 5 -o <out-dir>/
 ```
 
-`hiro radio` defaults to `--quality auto` (and `--video-quality best` for video broadcasts/episodes), supports `--concurrency` (default: `4`), and accepts a two-letter region code via `--storefront <code2>` (defaults to the session region).
+`hiro radio` and `hiro run` with a single station URL default to `--quality auto` unless quality was explicitly configured or supplied. Both accept the same output controls, including lyrics/artwork destinations, sidecars, codec fallback, playlist export, verification, fsync, and concurrency. The default track filename is `{disc}-{track:02d} {title}`. Video quality defaults to `best`, segment concurrency to `4`, and `--storefront <code2>` on `radio` selects a catalog region (default: session region).
+
+Use `--muxer python` (default) for the built-in muxer or `--muxer auto` for ffmpeg fallback; `none` remains a compatibility alias for `python`. Resume applies to large single-file/Classic downloads; progressive conversion applies to downloaded song files. Live radio recordings always start at the current stream position and remain fragmented MP4.
 
 Video radio episodes/streams that publish an HLS `SUBTITLES` rendition also save a `.vtt` sidecar next to the media file, using the same base name (a `.<language>` suffix is appended when several subtitle tracks exist). Control this with `--subtitles off|embed|sidecar` (default: `sidecar`; `embed` currently falls back to a sidecar because the built-in pure-Python muxer has no `mov_text` support).
 
@@ -210,7 +212,8 @@ Inspect available tiers or preview a download before running it:
 # List available audio/video tiers for the target and exit
 hiro run "<URL>" --list-variants
 
-# Resolve links and matches only; no media download or file writes
+# Resolve links and matches without downloading or writing media
+# State directories and session/token caches may still be updated
 hiro run "<URL>" -o <out-dir>/ --dry-run
 ```
 
@@ -234,7 +237,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--save-sidecars` / `--no-sidecars` | Write lyrics and cover sidecar files next to each downloaded track (default: enabled) |
 | `--relogin` | Re-authenticate once automatically when the session expires (requires `--email` and `--password-file`; the password is not cached) |
 | `--json` | Print the full JSON result to stdout (a human-readable summary is printed by default) |
-| `-v` / `-q` | Verbose debug logging / quiet mode (errors only) |
+| `-v` / `-q` | Verbose stderr logging / errors-only stderr logging; result stdout is retained |
 
 ## Configuration File
 
@@ -269,7 +272,7 @@ song_concurrency = 4
 
 Supported template placeholders: `{title}`, `{artist}`, `{album}`, `{album_artist}`, `{track}`, `{track_total}`, `{disc}`, `{disc_total}`, `{year}`, `{release_date}`, `{genre}`, `{label}` (aliases `{record_label}`, `{publisher}`), `{copyright}`, `{upc}`, `{isrc}`, `{id}` / `{adam_id}`, `{album_id}`, `{artist_id}`, `{playlist}`, `{playlist_artist}`, and `{playlist_index}` (filename templates only). Numeric placeholders accept Python format specs such as `{track:02d}` or `{disc:02d}`. See [`hiro.toml.example`](hiro.toml.example) for the complete annotated reference.
 
-Precedence: explicitly provided command-line arguments override the corresponding configuration values.
+Precedence: explicit command-line arguments override configuration values, including mutually exclusive inspection modes. Boolean settings have reverse flags, for example `--metadata`, `--alac-repair`, `--faststart`, `--fsync`, and `--no-insecure`. Use `--no-config` to ignore the default file. Help and version work even when a configuration is invalid. Long option abbreviations are rejected; use `--config`, not `--conf`. Options can be interspersed with multiple `run` URLs.
 
 ## Session and Device Management
 
@@ -283,7 +286,7 @@ hiro session show
 hiro session check
 ```
 
-To use a session file at a non-default path, pass `--session <path>`.
+To use a session file at a non-default path, pass `--session <path>`. `session show` reports local credential readiness, not proof of online validity. `session check` makes at most two logical calls; HTTP retries and redirects are additional. Business refusals such as a device-slot limit are reported separately from expired authentication.
 
 ### Local Device Directories
 
@@ -293,7 +296,9 @@ hiro device show      # Show a device directory summary
 hiro device verify    # Verify device file integrity
 ```
 
-Device directories can also be imported (`hiro device import`), exported (`hiro device export`, with `--include-sessions`), and removed after backup (`hiro device remove --yes`).
+Device directories can also be imported (`hiro device import`), exported (`hiro device export`, with `--include-sessions` including `session.json`), and removed after backup (`hiro device remove --yes`). New devices and imports refuse existing identity/session state unless `--overwrite` is given. Replacement is staged and verified, and the previous directory is retained as a `.replaced-*` backup. Import and export replace known identity/session files as a set, while preserving unrelated destination files. `--include-sessions` on export also includes available validated Classic account material (`IC-Info.sids`, `media_d80.bin`); imports validate those files before carrying them over, and replacement clears stale target account material.
+
+Use `hiro device restore-backup --list` to inspect profile backups, or `--from <backup>` to select one; otherwise the newest timestamp/numeric suffix is selected. Restore validates the candidate, preserves the current profile, and clears cached sessions that may belong to a different device.
 
 ### Migrate a Wrapper Data Directory
 
@@ -322,7 +327,7 @@ hiro device unbind --remote --guid <guid> --dry-run
 hiro device unbind --remote --guid <guid> --yes
 ```
 
-> **Note:** Some device slots are subject to a cooldown period, which is indicated in the listing; devices within the cooldown cannot be unbound yet.
+> **Note:** Slot indices refer to the current server list and may change between calls. Prefer `--guid`, or bind an index to the expected full GUID using `--index N --expect-guid GUID`. Supplying `--email` selects fresh authentication and requires a nonempty password; it never falls back to another saved account. Some slots have a cooldown period, shown in the listing, and cannot yet be unbound.
 
 ## Network Configuration
 
@@ -334,7 +339,7 @@ hiro doctor --net --proxy http://127.0.0.1:7890
 ```
 
 - **TLS certificate trust**: in environments with self-signed certificate proxies, Hiro trusts the operating system's trusted root store by default; alternatively, specify a custom CA bundle with `--cacert <ca-bundle>`, or disable TLS verification with `--insecure`.
-- **Timeouts and retries**: adjust the HTTP timeout and automatic retry count for idempotent requests with `--timeout <sec>` and `--retries <N>` (defaults: `run`/`login`/`radio` 30.0 s and 2 retries; `doctor`/`session check` 15.0 s; `device slots`/`unbind` 25 s and 1 retry).
+- **Timeouts and retries**: adjust the HTTP timeout and automatic retry count for idempotent requests with `--timeout <sec>` and `--retries <N>` (defaults: `run`/`login`/`radio` 30.0 s and 8 retries; `doctor`/`session check` 15.0 s and 8 retries; `device slots`/`unbind` 25 s and 1 retry).
 
 ## Troubleshooting
 
@@ -345,20 +350,38 @@ hiro doctor --net --proxy http://127.0.0.1:7890
 - **Some tracks fail in a batch**: a batch is not interrupted by individual track failures; per-track status is summarized at the end. Add `-v` to inspect detailed logs for a specific track.
 - **Output file already exists**: existing files are never overwritten by default to prevent accidental data loss; add `--overwrite` to confirm replacement.
 
+## Local ALAC Repair and Classic Tools
+
+```bash
+# Inspect damage without changing the source
+hiro repair-alac track.m4a --dry-run
+# Write a repaired copy (an existing destination requires --overwrite)
+hiro repair-alac track.m4a -o fixed.m4a
+# Omitting -o explicitly requests an in-place repair
+hiro repair-alac track.m4a
+# Show a static Classic seed in full hex; omit --show for a shortened summary
+hiro classic media-d80 --state state --show
+```
+
+A clean input is still copied when `-o` is given. Repair uses a staging file so a failure preserves the original and an existing destination. `--order` and `--half-window` require positive integers. Classic `derive` and `decrypt` remain offline tools; see their `--help` for key inputs.
+
 ## Command Reference
 
 | Command | Purpose |
 |---|---|
-| `hiro device new \| import \| list \| show \| verify \| export \| remove` | Local device identity management |
+| `hiro device new \| import \| list \| show \| verify \| export \| remove \| restore-backup \| migrate-wrapper` | Local device identity management |
 | `hiro device slots \| unbind` | Remote device slot listing and unbinding |
 | `hiro login` | Sign in and save the session file |
 | `hiro run <URL>...` | Download songs, albums, playlists, music videos, or station links |
 | `hiro radio <station>` | Record a live radio station by ID or link |
 | `hiro session show \| check` | Local session summary and online validity check |
-| `hiro doctor [--net] [--selftest]` | Environment inspection, connectivity probing, and offline self-test |
-| `hiro classic derive \| decrypt` | Key derivation and offline decryption for local Classic files (advanced) |
+| `hiro doctor [--net] [--selftest] [--strict]` | Combined environment, connectivity, and offline self-test report |
+| `hiro repair-alac <input> [-o <output>]` | Scan or repair local ALAC tracks |
+| `hiro classic media-d80 \| derive \| decrypt` | Seed inspection, key derivation, and offline Classic decryption (advanced) |
 
-Global options: `--config <config-file>` (loads `hiro.toml` from the current directory by default), `-v` / `--verbose`, `-q` / `--quiet`, `--json`, `--version`, `-h` / `--help`. Append `--help` to any subcommand for the full parameter list and defaults.
+Global options: `--config <config-file>` (loads `hiro.toml` from the current directory by default), `--no-config`, `-v` / `--verbose`, `-q` / `--quiet`, `--json`, `--version`, `-h` / `--help`. Append `--help` to any subcommand for grouped options, template fields, examples, and defaults.
+
+Results use stdout; progress, errors, and interactive prompts use stderr. Query commands (`doctor`, `session show/check`, `device list/show/verify/export/slots`) and inspections default to JSON; actions default to a readable summary and accept `--json`. `-q` retains result output. Exit status is 0 for successful actions, 1 for failed checks/partial batches or runtime failures, and 2 for invalid inputs or known domain errors. Doctor only uses failed-check exit status with `--strict`.
 
 ## Acknowledgments
 

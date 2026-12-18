@@ -68,7 +68,7 @@ class OutputPolicyTests(unittest.TestCase):
         with patch.object(Runtime, "run", fake_run), contextlib.redirect_stdout(out_q), contextlib.redirect_stderr(err_q):
             rc_q = cli.main(["run", "https://example.com/song/1", "-q"])
         self.assertEqual(rc_q, 0)
-        self.assertEqual(out_q.getvalue(), "")
+        self.assertIn("out/01 - Track.m4a", out_q.getvalue())
         self.assertEqual(err_q.getvalue(), "")
 
     def test_run_batch_summary_counts_and_redacts_errors(self) -> None:
@@ -236,13 +236,18 @@ class OutputPolicyTests(unittest.TestCase):
             storefront="143441-1,29",
         )
         class _FakeRuntime:
-            state_dir = Path("state")
+            def __init__(self, state_dir):
+                self.state_dir = Path(state_dir)
+
             def provision_device(self, username, start_url=None):
+                _create_hiro_device_dir(self.state_dir)
                 return fake_profile
-        with patch("hiro.device_cli.Runtime.create", return_value=_FakeRuntime()):
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("hiro.device_cli.Runtime.create", side_effect=lambda state_dir, **_kw: _FakeRuntime(state_dir)):
             out_new = io.StringIO()
             with contextlib.redirect_stdout(out_new):
-                rc_new = cli.main(["device", "new", "--username", "bob"])
+                rc_new = cli.main(["device", "new", "--username", "bob", "--state", str(Path(tmp) / "new-device")])
             self.assertEqual(rc_new, 0)
             self.assertIn("device new:", out_new.getvalue())
             self.assertNotIn("{", out_new.getvalue())

@@ -348,13 +348,15 @@ class RestoreBackupCliTests(unittest.TestCase):
             state = Path(tmp)
             (state / 'device.json').write_text('{"storefront": "BROKEN"}', encoding='utf-8')
             backup = state / 'device.json.bak-20260101-000000'
-            backup.write_text('{"storefront": "RESTORED"}', encoding='utf-8')
+            restored = json.dumps(_profile('143462-1,31').to_dict())
+            backup.write_text(restored, encoding='utf-8')
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = cli_main(['device', 'restore-backup', '--state', str(state), '--json'])
             self.assertEqual(rc, 0)
-            self.assertEqual((state / 'device.json').read_text(encoding='utf-8'), '{"storefront": "RESTORED"}')
+            self.assertEqual((state / 'device.json').read_text(encoding='utf-8'), restored)
             payload = json.loads(buf.getvalue())
+            self.assertEqual(Path(payload['backup']).read_text(encoding='utf-8'), '{"storefront": "BROKEN"}')
             self.assertEqual(payload['from'], 'device.json.bak-20260101-000000')
 
 

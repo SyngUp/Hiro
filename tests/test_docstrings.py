@@ -54,6 +54,7 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/classic_seed_expand.py",
     "hiro/classic_sids.py",
     "hiro/cli.py",
+    "hiro/cli_support.py",
     "hiro/config.py",
     "hiro/crypto.py",
     "hiro/defrag.py",

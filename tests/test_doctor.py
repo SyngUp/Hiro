@@ -18,8 +18,27 @@ from hiro.live import FPS_CERT_URL, PLAY_HOST
 from hiro.urls import STORE_HOST
 from tests.test_device_admin import _make_state_body
 
+
+def _valid_certificate() -> bytes:
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'doctor test')])
+    now = datetime.now(timezone.utc)
+    return (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name)
+        .public_key(key.public_key()).serial_number(1)
+        .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+        .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+    )
+
+
 PROFILE_GRANDSLAM = 0xFFFFFFFFFFFFFFFE
-VALID_DER = b'\x30\x06\x02\x01\x01\x02\x01\x02'
+VALID_DER = _valid_certificate()
 
 
 def _sample_profile(profile_id: int) -> DeviceProfile:
@@ -103,7 +122,8 @@ class DoctorTruthTests(unittest.TestCase):
             self.assertFalse(empty_report['state']['session']['exists'])
             self.assertFalse(empty_report['state']['session']['ready'])
             self.assertEqual(empty_report['state']['fps_cert']['mode'], 'auto-fetch')
-            self.assertTrue(empty_report['state']['fps_cert']['ready'])
+            self.assertFalse(empty_report['state']['fps_cert']['ready'])
+            self.assertTrue(empty_report['state']['fps_cert']['fetch_required'])
 
             # 2) Valid store device.json, valid session.json, valid cached fps_cert.der
             profile = _sample_profile(PROFILE_STORE)
@@ -184,9 +204,12 @@ class DoctorTruthTests(unittest.TestCase):
             def __init__(self, **_kwargs) -> None:
                 self.urls: list[str] = []
 
-            def get(self, url: str, headers=None):
+            def get(self, url: str, headers=None, timeout=None):
                 self.urls.append(url)
                 return _Resp(200, b'ok')
+
+            def close(self):
+                pass
 
         fake_http = _FakeHttp()
         buf = io.StringIO()
@@ -197,7 +220,9 @@ class DoctorTruthTests(unittest.TestCase):
         ):
             rc = cli.main(['doctor', '--net'])
         self.assertEqual(rc, 0)
-        report = json.loads(buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertIn('state', payload)
+        report = payload['network']
         self.assertEqual(set(report.keys()), {'bag', 'gsa_lookup', 'amp_web', 'play', 'fps_cert'})
         self.assertEqual(report['bag']['url'], STORE_BAG_URL)
         self.assertEqual(report['amp_web']['url'], f'https://{STORE_HOST}')

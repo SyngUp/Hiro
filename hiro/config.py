@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 import sys
@@ -27,10 +28,11 @@ from .urls import (
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
 _GLOBAL_SECTIONS = frozenset({"defaults", "global", "network"})
-_FLAT_COMMANDS = frozenset({"run", "radio", "login", "doctor"})
+_FLAT_COMMANDS = frozenset({"run", "radio", "login", "doctor", "repair-alac"})
 _NESTED_COMMANDS: dict[str, frozenset[str]] = {
     "session": frozenset({"show", "check"}),
-    "device": frozenset({"new", "import", "list", "show", "verify", "export", "remove", "slots", "unbind"}),
+    "device": frozenset({"new", "import", "list", "show", "verify", "export", "remove", "slots", "unbind", "migrate-wrapper", "restore-backup"}),
+    "classic": frozenset({"media-d80", "derive", "decrypt"}),
 }
 
 _STRING_KEYS = frozenset({
@@ -50,6 +52,9 @@ _STRING_KEYS = frozenset({
     "bag_url",
     "start_url",
     "storefront",
+    "sinf2", "d80", "keys_json", "audio_sinf2", "video_sinf2", "subtitle_sinf2",
+    "audio_key", "audio_iv", "video_key", "video_iv", "subtitle_key", "subtitle_iv",
+    "set_path", "name", "username",
 })
 
 _NON_EMPTY_STRING_KEYS = frozenset({"state"})
@@ -69,6 +74,7 @@ _BOOL_KEYS = frozenset({
     "ffmpeg_verify",
     "save_playlist",
     "lease",
+    "strict", "json", "show", "no_tag", "keep_boxes", "include_sessions", "full_guid",
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
@@ -273,9 +279,9 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
 
         if key == "muxer":
             raw_mux = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
-            if raw_mux not in ("auto", "none"):
+            if raw_mux not in ("auto", "python", "none"):
                 raise ConfigError(
-                    "config key 'muxer' must be 'auto' or 'none'",
+                    "config key 'muxer' must be 'python', 'auto', or legacy alias 'none'",
                     key=raw_key,
                     value=value,
                     path=str(path),
@@ -383,15 +389,15 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["lyrics_format"] = raw_fmt
             continue
 
-        if key == "artwork_size":
+        if key in ("artwork_size", "order", "half_window"):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ConfigError(
-                    "config key 'artwork_size' must be a positive integer",
+                    f"config key {raw_key!r} must be a positive integer",
                     key=raw_key,
                     value=value,
                     path=str(path),
                 )
-            parsed["artwork_size"] = value
+            parsed[key] = value
             continue
 
         if key == "artwork_format":
@@ -400,7 +406,7 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             continue
 
         if key == "timeout":
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or float(value) <= 0:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
                 raise ConfigError(
                     "config key 'timeout' must be a positive number",
                     key=raw_key,
@@ -527,8 +533,8 @@ def apply_config_to_parser(
         dest = getattr(action, "dest", None)
         if not dest or dest not in values:
             continue
-        if not is_root and dest in ("verbose", "quiet"):
-            # Subparsers keep SUPPRESS for -v/-q so root-level flags are not overwritten.
+        if not is_root and dest in ("verbose", "quiet", "json"):
+            # Keep suppressed subparser defaults so root-level output flags survive.
             continue
         val = values[dest]
         action.default = val
@@ -545,7 +551,7 @@ def apply_config_to_parser(
     for key, val in values.items():
         if key not in known_dests:
             continue
-        if not is_root and key in ("verbose", "quiet"):
+        if not is_root and key in ("verbose", "quiet", "json"):
             continue
         updates[key] = val
     if updates:

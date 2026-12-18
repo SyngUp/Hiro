@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import shutil
 from pathlib import Path
 
+from .cli_support import TWO_FACTOR_HELP, positive_int, read_password_file, two_factor_callback, validate_net_options
 from .device_admin import (
-    DEVICE_FILE,
     _mask_identifier,
     classify_guid_shape,
+    _resolve_store_profile_for_slots,
     export_device,
     import_device_dir,
     list_devices,
+    list_device_backups,
     list_remote_device_slots,
+    restore_device_backup,
+    staged_device_directory,
+    validate_unbind_options,
     remove_device,
     remove_remote_device_slot,
     show_device,
@@ -31,62 +35,40 @@ def _resolve_target(args) -> str:
     return explicit if explicit else args.state
 
 def _device_new(args) -> int:
-    runtime = Runtime.create(
-        args.state,
-        proxy=args.proxy,
-        cafile=args.cacert,
-        insecure=args.insecure,
-    )
-    storefront = getattr(args, "storefront", None)
-    if storefront:
-        profile = runtime.provision_device(
-            args.username, start_url=args.start_url, storefront=storefront,
+    target = Path(args.state).expanduser()
+    with staged_device_directory(
+        target, overwrite=args.overwrite, keep_backup=True,
+    ) as (stage, transaction):
+        runtime = Runtime.create(
+            stage,
+            proxy=args.proxy,
+            cafile=args.cacert,
+            insecure=args.insecure,
         )
-    else:
-        profile = runtime.provision_device(args.username, start_url=args.start_url)
+        storefront = getattr(args, "storefront", None)
+        if storefront:
+            profile = runtime.provision_device(
+                args.username, start_url=args.start_url, storefront=storefront,
+            )
+        else:
+            profile = runtime.provision_device(args.username, start_url=args.start_url)
     payload = {
         "android_id": profile.android_id,
         "guid": profile.guid,
         "storefront": profile.storefront,
-        "state": str(runtime.state_dir),
+        "state": str(target),
+        "backup": transaction.get("backup"),
     }
     guid_shape = classify_guid_shape(profile.guid)
     guid_preview = _mask_identifier(profile.guid)
     emit_action_output(
         args,
         payload,
-        f"device new: state={runtime.state_dir} | storefront={profile.storefront} | android_id={profile.android_id} | guid={guid_shape} ({guid_preview})",
+        f"device new: state={target} | storefront={profile.storefront} | android_id={profile.android_id} | guid={guid_shape} ({guid_preview}) | backup={transaction.get('backup') or 'none'}",
     )
     return 0
 
 def _device_import(args) -> int:
-    src = Path(args.directory).expanduser()
-    is_hiro_dir = src.is_dir() and (src / DEVICE_FILE).is_file()
-    # Preserve existing runtime.import_device path for reference/missing directories.
-    if not is_hiro_dir:
-        runtime = Runtime.create(
-            args.state,
-            proxy=args.proxy,
-            cafile=args.cacert,
-            insecure=args.insecure,
-        )
-        storefront = args.storefront or "143441-1,29"
-        profile = runtime.import_device(args.directory, args.name, storefront=storefront)
-        payload = {
-            "guid": profile.guid,
-            "storefront": profile.storefront,
-            "profile": hex(profile.state.profile),
-            "state": str(runtime.state_dir),
-        }
-        guid_shape = classify_guid_shape(profile.guid)
-        guid_preview = _mask_identifier(profile.guid)
-        emit_action_output(
-            args,
-            payload,
-            f"device import: state={runtime.state_dir} | storefront={profile.storefront} | profile={hex(profile.state.profile)} | guid={guid_shape} ({guid_preview})",
-        )
-        return 0
-
     result = import_device_dir(
         args.directory,
         args.state,
@@ -97,7 +79,7 @@ def _device_import(args) -> int:
     emit_action_output(
         args,
         result,
-        f"device import: state={result.get('state')} | layout={result.get('source_layout')} | storefront={result.get('storefront')} | profile={result.get('profile')} | guid={result.get('guid_shape')} | verified={'yes' if result.get('verified') else 'no'}",
+        f"device import: state={result.get('state')} | layout={result.get('source_layout')} | storefront={result.get('storefront')} | profile={result.get('profile')} | guid={result.get('guid_shape')} | verified={'yes' if result.get('verified') else 'no'} | backup={result.get('backup') or 'none'}",
     )
     return 0
 
@@ -149,16 +131,13 @@ def _device_remove(args) -> int:
     return 0
 
 def _device_restore_backup(args) -> int:
-    """Restore device.json from the newest device.json.bak-* backup in the device directory."""
     directory = Path(_resolve_target(args)).expanduser()
-    device = directory / DEVICE_FILE
-    backups = sorted(directory.glob(DEVICE_FILE + ".bak-*"))
-    if not backups:
-        raise ConfigError(f"no {DEVICE_FILE} backup found under {directory}")
-    source = backups[-1]
-    shutil.copyfile(source, device)
-    payload = {"restored": str(device), "from": source.name, "state": str(directory)}
-    emit_action_output(args, payload, f"device restore-backup: restored {device} from {source.name}")
+    if args.list:
+        backups = list_device_backups(directory)
+        print_json({"state": str(directory), "backups": [str(p) for p in reversed(backups)], "count": len(backups)})
+        return 0
+    payload = restore_device_backup(directory, source=args.source)
+    emit_action_output(args, payload, f"device restore-backup: restored {payload['restored']} from {payload['from']} | backup={payload['backup'] or 'none'}")
     return 0
 
 def register_device_commands(
@@ -175,7 +154,8 @@ def register_device_commands(
     device_new.add_argument("--username", required=True, help="Account username or email address.")
     device_new.add_argument("--state", default=state_default, help="Device state directory.")
     device_new.add_argument("--start-url", help="Override the provisioning start endpoint.")
-    device_new.add_argument("--storefront", help="Override storefront (defaults to account storefront or 143441-1,29).")
+    device_new.add_argument("--storefront", help="Provisioning storefront (default: 143441-1,29).")
+    device_new.add_argument("--overwrite", action="store_true", help="Replace an existing identity after provisioning succeeds; keep a full directory backup.")
     device_new.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     device_new.add_argument("--cacert", help="Custom CA certificate bundle path.")
     device_new.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
@@ -193,10 +173,7 @@ def register_device_commands(
         help="Override storefront (defaults to source storefront or 143441-1,29 for reference dirs).",
     )
     device_import.add_argument("--state", default=state_default, help="Target device state directory.")
-    device_import.add_argument("--overwrite", action="store_true", help="Overwrite existing target files.")
-    device_import.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
-    device_import.add_argument("--cacert", help="Custom CA certificate bundle path.")
-    device_import.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    device_import.add_argument("--overwrite", action="store_true", help="Replace identity/account files and clear saved sessions; retain unrelated files and a full backup.")
     device_import.set_defaults(func=_device_import)
 
     device_migrate = device_sub.add_parser("migrate-wrapper", help="Migrate a complete wrapper data directory into Hiro state.")
@@ -224,8 +201,8 @@ def register_device_commands(
     device_export = device_sub.add_parser("export", help="Export device identity files to a directory.")
     device_export.add_argument("dest", help="Destination directory for exported files.")
     device_export.add_argument("--state", default=state_default, help="Source device state directory.")
-    device_export.add_argument("--include-sessions", action="store_true", help="Include saved session files.")
-    device_export.add_argument("--overwrite", action="store_true", help="Overwrite existing destination files.")
+    device_export.add_argument("--include-sessions", action="store_true", help="Include saved sessions and validated Classic account materials (IC-Info.sids/media_d80.bin).")
+    device_export.add_argument("--overwrite", action="store_true", help="Replace known identity/session files; clear stale files and retain unrelated files.")
     device_export.set_defaults(func=_device_export)
 
     device_remove = device_sub.add_parser(
@@ -239,10 +216,13 @@ def register_device_commands(
 
     device_restore = device_sub.add_parser(
         "restore-backup",
-        help="Restore device.json from the newest device.json.bak-* backup.",
+        help="Restore a validated device.json backup, back up the current profile, and clear saved sessions.",
     )
     device_restore.add_argument("directory", nargs="?", default=None, help="Optional device directory.")
     device_restore.add_argument("--state", default=state_default, help="Default device directory.")
+    restore_mode = device_restore.add_mutually_exclusive_group()
+    restore_mode.add_argument("--from", dest="source", metavar="BACKUP", help="Backup path or filename under the device directory (default: newest timestamp and numeric suffix).")
+    restore_mode.add_argument("--list", action="store_true", help="List available backups newest first without restoring.")
     device_restore.set_defaults(func=_device_restore_backup)
 
     device_slots = device_sub.add_parser(
@@ -259,7 +239,7 @@ def register_device_commands(
 
     device_unbind = device_sub.add_parser(
         "unbind",
-        help="Unbind a remote account device slot (requires --remote and --yes, or --dry-run).",
+        help="Unbind a remote slot; requires --remote and either --yes or --dry-run.",
     )
     _add_remote_slot_arguments(device_unbind, state_default=state_default)
     device_unbind.add_argument(
@@ -274,9 +254,14 @@ def register_device_commands(
     )
     device_unbind.add_argument(
         "--index",
-        type=int,
+        type=positive_int,
         default=None,
-        help="Target 1-based slot index from `hiro device slots`.",
+        help="1-based index from `hiro device slots`; indices may change. Prefer --guid or guard with --expect-guid.",
+    )
+    device_unbind.add_argument(
+        "--expect-guid",
+        default=None,
+        help="Require --index to still match this full GUID from a previous `slots --full-guid` result.",
     )
     device_unbind.add_argument(
         "--dry-run",
@@ -298,29 +283,37 @@ def _read_password_argument(email: str | None, password_file: str | None) -> str
             raise ConfigError("--password-file requires --email")
         return None
     if password_file:
-        target = Path(password_file).expanduser()
-        if not target.is_file():
-            raise ConfigError(f"password file not found: {password_file}")
-        text = target.read_text(encoding="utf-8").strip()
-        if not text:
-            raise ConfigError(f"password file is empty: {password_file}")
-        return text
-    return getpass.getpass("Password: ")
+        return read_password_file(password_file)
+    try:
+        password = getpass.getpass("Password: ")
+    except (EOFError, KeyboardInterrupt) as exc:
+        raise ConfigError("password input cancelled; use --password-file for non-interactive authentication") from exc
+    if not password:
+        raise ConfigError("fresh authentication with --email requires a nonempty password")
+    return password
+
 
 def _make_two_factor_callback(spec: str | None):
-    if spec is None:
-        return None
-    clean = spec.strip()
-    if clean.startswith("file:"):
-        path = Path(clean[5:]).expanduser()
-        def _from_file() -> str:
-            if not path.is_file():
-                raise ConfigError(f"two-factor file not found: {path}")
-            return path.read_text(encoding="utf-8").strip()
-        return _from_file
-    if clean:
-        return lambda: clean
-    return lambda: input("Two-factor code: ").strip()
+    return two_factor_callback(spec)
+
+
+def _validate_remote_arguments(args) -> tuple[float, int]:
+    timeout, retries = validate_net_options(args, default_timeout=25.0)
+    if args.email is not None and not args.email.strip():
+        raise ConfigError("--email must not be empty")
+    if not args.email and args.password_file:
+        raise ConfigError("--password-file requires --email")
+    if not args.email and args.two_factor is not None:
+        raise ConfigError("--two-factor requires --email")
+    if args.email and args.no_sap:
+        raise ConfigError("--no-sap cannot be used with --email; fresh authentication requires SAP")
+    if args.email and args.session:
+        raise ConfigError("--session and --email select different authentication sources; use one")
+    if args.pod is not None and (not args.pod or not args.pod.isdigit()):
+        raise ConfigError("--pod must be a numeric pod identifier")
+    if args.email or args.store_state:
+        _resolve_store_profile_for_slots(state=args.state, store_state=args.store_state, required=bool(args.email))
+    return timeout, retries
 
 def _add_remote_slot_arguments(parser: argparse.ArgumentParser, *, state_default: str) -> None:
     parser.add_argument("--state", default=state_default, help="Device state directory (default: state).")
@@ -328,7 +321,7 @@ def _add_remote_slot_arguments(parser: argparse.ArgumentParser, *, state_default
     parser.add_argument("--session", default=None, help="Saved session.json path (default: <state>/session.json).")
     parser.add_argument("--email", default=None, help="Optional account email for fresh in-memory direct sign-in.")
     parser.add_argument("--password-file", default=None, help="Read account password from file (used with --email; never cached).")
-    parser.add_argument("--two-factor", default=None, help="Optional 2FA code or file:<path> (used with --email).")
+    parser.add_argument("--two-factor", default=None, help=TWO_FACTOR_HELP + " Requires --email.")
     parser.add_argument("--pod", default=None, help="Override store pod number (auto-detected from session cookies).")
     parser.add_argument("--bag-url", default=None, help="Override store bag URL.")
     parser.add_argument("--no-sap", action="store_true", help="Skip SAP handshake when using an existing session file.")
@@ -339,8 +332,9 @@ def _add_remote_slot_arguments(parser: argparse.ArgumentParser, *, state_default
     parser.add_argument("--retries", type=int, default=1, help="HTTP retry count (default: 1).")
 
 def _device_slots(args) -> int:
+    timeout, retries = _validate_remote_arguments(args)
+    two_factor = _make_two_factor_callback(args.two_factor) if args.email else None
     password = _read_password_argument(args.email, args.password_file)
-    two_factor = _make_two_factor_callback(args.two_factor)
     result = list_remote_device_slots(
         session_path=args.session,
         state=args.state,
@@ -355,18 +349,24 @@ def _device_slots(args) -> int:
         proxy=args.proxy,
         cafile=args.cacert,
         insecure=bool(args.insecure),
-        timeout=float(args.timeout),
-        retries=int(args.retries),
+        timeout=timeout,
+        retries=retries,
     )
     print_json(result)
     return 0
 
 def _device_unbind(args) -> int:
+    validate_unbind_options(
+        guid=args.guid, slot_index=args.index, remote=bool(args.remote),
+        yes=bool(args.yes), dry_run=bool(args.dry_run), expect_guid=args.expect_guid,
+    )
+    timeout, retries = _validate_remote_arguments(args)
+    two_factor = _make_two_factor_callback(args.two_factor) if args.email else None
     password = _read_password_argument(args.email, args.password_file)
-    two_factor = _make_two_factor_callback(args.two_factor)
     result = remove_remote_device_slot(
         guid=args.guid,
         slot_index=args.index,
+        expect_guid=args.expect_guid,
         remote=bool(args.remote),
         yes=bool(args.yes),
         dry_run=bool(args.dry_run),
@@ -382,8 +382,8 @@ def _device_unbind(args) -> int:
         proxy=args.proxy,
         cafile=args.cacert,
         insecure=bool(args.insecure),
-        timeout=float(args.timeout),
-        retries=int(args.retries),
+        timeout=timeout,
+        retries=retries,
     )
     if bool(args.dry_run):
         print_json(result)

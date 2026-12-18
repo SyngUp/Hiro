@@ -985,14 +985,19 @@ class CliBatchAndNetOptionsTests(unittest.TestCase):
             def __init__(self, **kwargs):
                 captured.update(kwargs)
 
+            def close(self):
+                captured['closed'] = True
+
         out_buf = io.StringIO()
         with patch('hiro.net.HttpClient', FakeClient), \
-             patch('hiro.doctor.probe_endpoints', return_value={'ok': True}), \
+             patch('hiro.doctor.probe_endpoints', return_value={}) as probe, \
              contextlib.redirect_stdout(out_buf):
             rc = cli.main(['doctor', '--net', '--timeout', '9.5', '--retries', '1'])
         self.assertEqual(rc, 0)
         self.assertEqual(captured['timeout'], 9.5)
         self.assertEqual(captured['retries'], 1)
+        self.assertTrue(captured['closed'])
+        self.assertEqual(probe.call_args.kwargs['timeout'], 9.5)
 
     def test_runtime_create_defaults_match_default_retries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

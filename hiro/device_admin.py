@@ -1,6 +1,7 @@
 """Local device identity and remote account device slot management."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -14,7 +15,6 @@ from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
 from .backends.port import (
-    DEFAULT_STOREFRONT,
     DeviceProfile,
     describe_profile_kind,
     import_state_directory,
@@ -34,8 +34,10 @@ DEVICE_FILE = "device.json"
 IDENTITY_NAME = "identity.json"
 STATE_NAME = "adi.pb"
 STORE_IDENTITY_FILE = "store-identity.json"
-SESSION_FILES = frozenset({"account.json", "store.json"})
+SESSION_FILES = frozenset({"account.json", "store.json", "session.json"})
+ACCOUNT_MATERIAL_FILES = frozenset({"IC-Info.sids", "media_d80.bin"})
 REMOVED_MARKER = ".removed-"
+REPLACED_MARKER = ".replaced-"
 SUPPORTED_IDENTITY_VERSIONS = (1, 3, 4)
 SUPPORTED_ADI_VERSIONS = (1, 3)
 PROFILE_STORE = 0xFFFFFFFFFFFFFFFF
@@ -52,12 +54,17 @@ _ADI_FILE_RE = re.compile(r"^adi(?:-[0-9a-fA-F]{8})?\.pb$")
 
 def is_adi_state_filename(name: str) -> bool:
     """Return whether *name* matches an ADI state filename (`adi.pb` or `adi-<hex>.pb`)."""
-    return bool(_ADI_FILE_RE.match(name))
+    return bool(_ADI_FILE_RE.fullmatch(name))
 
 
 def is_identity_root_filename(name: str) -> bool:
     """Return whether *name* is a known device identity or ADI state filename."""
     return name in (DEVICE_FILE, IDENTITY_NAME, STORE_IDENTITY_FILE) or is_adi_state_filename(name)
+
+
+def is_replaced_identity_filename(name: str) -> bool:
+    """Files invalidated when replacing a device or account identity."""
+    return is_identity_root_filename(name) or name in SESSION_FILES or name in ACCOUNT_MATERIAL_FILES
 
 
 def classify_guid_shape(value: str | None) -> str:
@@ -96,13 +103,15 @@ def _file_role(name: str) -> str:
         return "identity-root"
     if name in SESSION_FILES:
         return "session"
+    if name in ACCOUNT_MATERIAL_FILES:
+        return "account-material"
     return "other"
 
 
 def _read_json_dict(path: Path) -> tuple[dict | None, str | None]:
     try:
         raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return None, f"cannot read {path.name}: {exc}"
     try:
         parsed = json.loads(raw)
@@ -146,10 +155,10 @@ def _derive_store_guid(device_id: str) -> str:
 
 def _parse_reference_identity_fields(data: dict) -> dict:
     version = data.get("version")
-    if not isinstance(version, int) or version not in SUPPORTED_IDENTITY_VERSIONS:
+    if isinstance(version, bool) or not isinstance(version, int) or version not in SUPPORTED_IDENTITY_VERSIONS:
         raise ValueError("unsupported store identity version")
     device_id = data.get("device_id")
-    if not isinstance(device_id, str) or len(device_id) != DEVICE_ID_LEN:
+    if not isinstance(device_id, str) or not _UUID36_RE.fullmatch(device_id):
         raise ValueError("store identity device_id must be a UUID string")
     raw_hw = data.get("hardware_hash")
     if not isinstance(raw_hw, str):
@@ -160,7 +169,7 @@ def _parse_reference_identity_fields(data: dict) -> dict:
     guid = data.get("guid")
     if guid is None:
         guid = _derive_store_guid(device_id)
-    elif not isinstance(guid, str) or not _HEX12_RE.match(guid):
+    elif not isinstance(guid, str) or not _HEX12_RE.fullmatch(guid):
         raise ValueError("store identity guid must be 12 hex characters")
     return {
         "version": version,
@@ -391,7 +400,7 @@ def show_device(device_dir: Path | str) -> dict:
 
 
 def list_devices(state_root: Path | str) -> list[dict]:
-    """Scan state_root for device state directories (skipping .removed-* backups)."""
+    """Scan state_root for device directories, skipping removed/replaced backups."""
     root = Path(state_root).expanduser()
     if not root.exists():
         return []
@@ -405,7 +414,7 @@ def list_devices(state_root: Path | str) -> list[dict]:
     for entry in sorted(root.iterdir(), key=lambda p: p.name):
         if not entry.is_dir():
             continue
-        if REMOVED_MARKER in entry.name:
+        if REMOVED_MARKER in entry.name or REPLACED_MARKER in entry.name:
             continue
         if is_device_directory(entry):
             candidates.append((entry.name, entry))
@@ -491,18 +500,42 @@ def verify_device(device_dir: Path | str, *, adi_name: str | None = None) -> dic
                 record("device.json", False, f"invalid DeviceProfile/StateBody: {exc}")
 
             if profile is not None:
-                if profile.android_id and not _HEX16_LOWER_RE.match(profile.android_id):
-                    record("device.android_id", False, "android_id must be 16 lowercase hex characters")
-                if profile.store_guid and not _HEX12_RE.match(profile.store_guid):
-                    record("device.store_guid", False, "store_guid must be 12 hex characters")
-                if profile.device_id and not _UUID36_RE.match(profile.device_id):
-                    record("device.device_id", False, "device_id must be a 36-character UUID")
-                if (
-                    profile.android_id
-                    and classify_guid_shape(profile.guid) == "wrapper-111"
-                    and profile.guid.split(".")[3] != f4_from_android_id(profile.android_id)
-                ):
-                    record("device.guid_f4", False, "wrapper GUID segment 4 does not match android_id")
+                identifier_errors: list[str] = []
+                for key in ("android_id", "guid", "store_guid", "device_id"):
+                    if not isinstance(getattr(profile, key), str):
+                        identifier_errors.append(f"{key} must be a string")
+                if identifier_errors:
+                    record("device.identifiers", False, "; ".join(identifier_errors))
+                    # Do not let malformed JSON types reach derivation/cross-file checks.
+                    profile = None
+                else:
+                    if profile.android_id and not _HEX16_LOWER_RE.fullmatch(profile.android_id):
+                        record("device.android_id", False, "android_id must be 16 lowercase hex characters")
+                    guid_shape = classify_guid_shape(profile.guid)
+                    valid_guid = guid_shape in ("wrapper-111", "store-12hex", "device-id-36")
+                    if guid_shape == "wrapper-111":
+                        valid_guid = bool(re.fullmatch(r"[0-9a-fA-F]{36}(?:\.[0-9a-fA-F]{14}){5}", profile.guid))
+                    if profile.platform_name == "windows":
+                        valid_guid = valid_guid or bool(re.fullmatch(r"[0-9a-fA-F]{8}(?:\.[0-9a-fA-F]{8}){6}", profile.guid))
+                    if not valid_guid:
+                        record("device.guid", False, "guid is missing or has an unusable identifier format")
+                    if profile.store_guid and not _HEX12_RE.fullmatch(profile.store_guid):
+                        record("device.store_guid", False, "store_guid must be 12 hex characters")
+                    try:
+                        if not _UUID36_RE.fullmatch(profile.store_device_id):
+                            raise ValueError("device_id must be a 36-character UUID")
+                        if profile.state.profile == PROFILE_STORE and not _HEX12_RE.fullmatch(profile.store_id):
+                            raise ValueError("store_guid must be 12 hex characters")
+                    except ValueError as exc:
+                        record("device.identifiers", False, str(exc))
+                    if profile.device_id and not _UUID36_RE.fullmatch(profile.device_id):
+                        record("device.device_id", False, "device_id must be a 36-character UUID")
+                    if (
+                        _HEX16_LOWER_RE.fullmatch(profile.android_id)
+                        and guid_shape == "wrapper-111"
+                        and profile.guid.split(".")[3] != f4_from_android_id(profile.android_id)
+                    ):
+                        record("device.guid_f4", False, "wrapper GUID segment 4 does not match android_id")
 
     # 2. Verify identity.json if present
     ident_path = target / IDENTITY_NAME
@@ -733,6 +766,107 @@ def verify_device(device_dir: Path | str, *, adi_name: str | None = None) -> dic
     }
 
 
+def _unique_backup_path(path: Path, marker: str) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    base = path.with_name(path.name + marker + stamp)
+    candidate = base
+    counter = 1
+    while candidate.exists():
+        candidate = base.with_name(base.name + f"-{counter}")
+        counter += 1
+    return candidate
+
+
+@contextmanager
+def staged_device_directory(
+    target_dir: Path | str,
+    *,
+    overwrite: bool = False,
+    keep_backup: bool = False,
+    clear_identity: bool = True,
+):
+    """Prepare a sibling stage, validate it, and replace the target with rollback.
+
+    Unrelated files are retained. Replacing an identity clears every known identity
+    and session file first, so credentials from the previous identity cannot survive.
+    """
+    target = Path(target_dir).expanduser().absolute()
+    if target.is_symlink():
+        raise ConfigError(f"device target must not be a symbolic link: {target}")
+    if target.exists() and not target.is_dir():
+        raise ConfigError(f"device target is not a directory: {target}")
+    if target.is_dir() and clear_identity and not overwrite:
+        if any(is_replaced_identity_filename(p.name) for p in target.iterdir()):
+            raise ConfigError(f"target already contains device identity or session files (use --overwrite): {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{target.name}.stage-", dir=target.parent) as tmp:
+        scratch = Path(tmp)
+        stage = scratch / "state"
+        if target.exists():
+            shutil.copytree(target, stage)
+        else:
+            stage.mkdir()
+        if clear_identity:
+            for entry in stage.iterdir():
+                if is_replaced_identity_filename(entry.name):
+                    if not entry.is_file() and not entry.is_symlink():
+                        raise ConfigError(f"expected identity/session file, found directory: {entry.name}")
+                    entry.unlink()
+        result: dict[str, str] = {}
+        yield stage, result
+        verification = verify_device(stage)
+        if not verification["ok"]:
+            raise ConfigError("staged device failed verification: " + "; ".join(verification["errors"]))
+        if any((stage / name).exists() for name in ACCOUNT_MATERIAL_FILES):
+            profile_data, err = _read_json_dict(stage / DEVICE_FILE)
+            if profile_data is None or err:
+                raise ConfigError("staged account materials require a valid device.json profile")
+            _validated_account_material_files(stage, DeviceProfile.from_dict(profile_data))
+        previous: Path | None = None
+        if target.exists():
+            previous = _unique_backup_path(target, REPLACED_MARKER)
+            target.rename(previous)
+        try:
+            stage.rename(target)
+        except OSError as swap_error:
+            if previous is not None:
+                try:
+                    previous.rename(target)
+                except OSError:
+                    raise ConfigError(f"device replacement and rollback failed; original directory is preserved at {previous}") from swap_error
+            raise
+        if previous is not None:
+            if keep_backup:
+                result["backup"] = str(previous)
+            else:
+                shutil.rmtree(previous)
+
+
+def _validated_account_material_files(source: Path, profile: DeviceProfile) -> list[Path]:
+    """Select Classic inputs only after checking their framing and profile inputs.
+
+    This checks local structure; it cannot establish ownership of a static seed.
+    """
+    selected: list[Path] = []
+    for name in sorted(ACCOUNT_MATERIAL_FILES):
+        path = source / name
+        if not path.exists():
+            continue
+        try:
+            if name == "IC-Info.sids":
+                from .classic_seed import validate_account_material
+                if not _HEX16_LOWER_RE.fullmatch(profile.android_id):
+                    raise ValueError("requires a profile with a valid android_id")
+                validate_account_material(path.read_bytes(), profile.android_id, profile.state.profile_data)
+            else:
+                from .classic import read_media_d80_file
+                read_media_d80_file(path)
+        except (OSError, ValueError, TypeError) as exc:
+            raise ConfigError(f"invalid account material {name}: {exc}") from exc
+        selected.append(path)
+    return selected
+
+
 def export_device(
     source_dir: Path | str,
     dest_dir: Path | str,
@@ -759,28 +893,28 @@ def export_device(
         if any(dst.iterdir()) and not overwrite:
             raise ConfigError(f"export destination is not empty (pass overwrite=True / --overwrite): {dest_dir}")
 
-    dst.mkdir(parents=True, exist_ok=True)
-
+    account_material: set[str] = set()
+    if include_sessions and any((src / name).exists() for name in ACCOUNT_MATERIAL_FILES):
+        data, err = _read_json_dict(src / DEVICE_FILE)
+        if data is None or err:
+            raise ConfigError("exporting account materials requires a valid device.json profile")
+        account_material = {p.name for p in _validated_account_material_files(src, DeviceProfile.from_dict(data))}
     copied: list[dict] = []
-    for entry in sorted(src.iterdir(), key=lambda p: p.name):
-        if not entry.is_file():
-            continue
-        if is_identity_root_filename(entry.name) or (include_sessions and entry.name in SESSION_FILES):
-            target_file = dst / entry.name
-            shutil.copy2(entry, target_file)
-            copied.append({
-                "name": entry.name,
-                "size": target_file.stat().st_size,
-                "sha256_prefix": _sha256_prefix(target_file),
-                "role": _file_role(entry.name),
-            })
-
-    if not copied:
-        raise ConfigError("source directory contains no exportable device files")
-
-    post_check = verify_device(dst)
-    if not post_check["ok"]:
-        raise ConfigError("exported device failed verification: " + "; ".join(post_check["errors"]))
+    with staged_device_directory(dst, overwrite=overwrite) as (stage, _result):
+        for entry in sorted(src.iterdir(), key=lambda p: p.name):
+            if not entry.is_file():
+                continue
+            if is_identity_root_filename(entry.name) or (include_sessions and entry.name in SESSION_FILES) or entry.name in account_material:
+                target_file = stage / entry.name
+                shutil.copy2(entry, target_file)
+                copied.append({
+                    "name": entry.name,
+                    "size": target_file.stat().st_size,
+                    "sha256_prefix": _sha256_prefix(target_file),
+                    "role": _file_role(entry.name),
+                })
+        if not copied:
+            raise ConfigError("source directory contains no exportable device files")
 
     return {
         "source_dir": str(source_dir),
@@ -811,11 +945,10 @@ def import_device_dir(
     if dst_resolved == src_resolved or src_resolved in dst_resolved.parents:
         raise ConfigError("target state directory must not be inside or equal to the source directory")
 
-    if dst.exists():
-        if not dst.is_dir():
-            raise ConfigError(f"target state path is not a directory: {target_state_dir}")
-        if not overwrite and (dst / DEVICE_FILE).exists():
-            raise ConfigError(f"target state directory already contains device.json (use --overwrite): {target_state_dir}")
+    if not is_adi_state_filename(adi_name):
+        raise ConfigError("--name must be adi.pb or adi-<8 hex characters>.pb")
+    if dst.exists() and not dst.is_dir():
+        raise ConfigError(f"target state path is not a directory: {target_state_dir}")
 
     has_device = (src / DEVICE_FILE).is_file()
     has_adi = (src / adi_name).is_file()
@@ -830,12 +963,10 @@ def import_device_dir(
         ver = verify_device(src, adi_name=adi_name if has_adi else None)
         raise ConfigError("cannot import state directory: " + "; ".join(ver["errors"] or ["unsupported layout"]))
 
-    dst.mkdir(parents=True, exist_ok=True)
-
+    ver = verify_device(src, adi_name=adi_name if not has_device else None)
+    if not ver["ok"]:
+        raise ConfigError("source device directory failed verification: " + "; ".join(ver["errors"]))
     if has_device:
-        ver = verify_device(src)
-        if not ver["ok"]:
-            raise ConfigError("source device directory failed verification: " + "; ".join(ver["errors"]))
         dev_data, err = _read_json_dict(src / DEVICE_FILE)
         if err is not None or dev_data is None:
             raise ConfigError(err or "cannot read device.json")
@@ -844,44 +975,102 @@ def import_device_dir(
             dev_data = dict(dev_data)
             dev_data["storefront"] = storefront
             profile = DeviceProfile.from_dict(dev_data)
-        (dst / DEVICE_FILE).write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
-        for entry in sorted(src.iterdir(), key=lambda p: p.name):
-            if not entry.is_file() or entry.name == DEVICE_FILE:
-                continue
-            if is_identity_root_filename(entry.name):
-                shutil.copy2(entry, dst / entry.name)
         source_layout = ver["layout"]
+        identity = None
     else:
         try:
-            effective_storefront = storefront or DEFAULT_STOREFRONT
+            effective_storefront = storefront or "143441-1,29"
             profile, identity = import_state_directory(src, adi_name, storefront=effective_storefront)
         except (OSError, ValueError) as exc:
             raise ConfigError(f"state directory rejected: {exc}") from exc
-        (dst / DEVICE_FILE).write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
-        (dst / STORE_IDENTITY_FILE).write_text(
-            json.dumps(
-                {
-                    "guid": identity.guid,
-                    "device_id": identity.device_id,
-                    "hardware_hash": identity.hardware_hash.hex(),
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
         source_layout = "reference"
 
-    post_ver = verify_device(dst)
-    if not post_ver["ok"]:
-        raise ConfigError("imported state failed verification: " + "; ".join(post_ver["errors"]))
+    account_material = _validated_account_material_files(src, profile)
+    with staged_device_directory(dst, overwrite=overwrite, keep_backup=True) as (stage, transaction):
+        (stage / DEVICE_FILE).write_text(json.dumps(profile.to_dict(), indent=2), encoding="utf-8")
+        if has_device:
+            for entry in sorted(src.iterdir(), key=lambda p: p.name):
+                if entry.is_file() and entry.name != DEVICE_FILE and is_identity_root_filename(entry.name):
+                    shutil.copy2(entry, stage / entry.name)
+        else:
+            assert identity is not None
+            (stage / STORE_IDENTITY_FILE).write_text(
+                json.dumps(
+                    {
+                        "guid": identity.guid,
+                        "device_id": identity.device_id,
+                        "hardware_hash": identity.hardware_hash.hex(),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        for material_path in account_material:
+            shutil.copy2(material_path, stage / material_path.name)
 
     return {
         "state": str(target_state_dir),
+        "backup": transaction.get("backup"),
         "source_layout": source_layout,
+        "guid": profile.guid,
         "guid_shape": classify_guid_shape(profile.guid),
         "storefront": profile.storefront,
         "profile": hex(profile.state.profile),
         "verified": True,
+    }
+
+
+def list_device_backups(device_dir: Path | str) -> list[Path]:
+    """List profile backups oldest first, ordering collision suffixes numerically."""
+    directory = Path(device_dir).expanduser()
+    def key(path: Path):
+        match = re.fullmatch(r"device\.json\.bak-(\d{8})[-_](\d{6})(?:-(\d+))?", path.name)
+        if match:
+            return match[1] + match[2], int(match[3] or 0), path.name
+        return "", 0, path.name
+    return sorted((p for p in directory.glob(DEVICE_FILE + ".bak-*") if p.is_file()), key=key)
+
+
+def restore_device_backup(device_dir: Path | str, *, source: str | None = None) -> dict:
+    """Restore a validated profile, preserving the current profile and unrelated files."""
+    directory = Path(device_dir).expanduser()
+    if source:
+        candidate = Path(source).expanduser()
+        if not candidate.is_absolute() and candidate.parent == Path("."):
+            candidate = directory / candidate
+    else:
+        backups = list_device_backups(directory)
+        if not backups:
+            raise ConfigError(f"no {DEVICE_FILE} backup found under {directory}; use --from <backup> to select a file")
+        candidate = backups[-1]
+    if not candidate.is_file():
+        raise ConfigError(f"device backup does not exist: {candidate}")
+    if candidate.resolve() == (directory / DEVICE_FILE).resolve():
+        raise ConfigError("--from must select a backup, not the current device.json")
+    # Validate independently before preparing or changing the target directory.
+    with tempfile.TemporaryDirectory() as tmp:
+        check_dir = Path(tmp)
+        shutil.copy2(candidate, check_dir / DEVICE_FILE)
+        check = verify_device(check_dir)
+        if not check["ok"]:
+            raise ConfigError("device backup is invalid: " + "; ".join(check["errors"]))
+    saved_backup = None
+    with staged_device_directory(directory, overwrite=True, keep_backup=True, clear_identity=False) as (stage, transaction):
+        shutil.copy2(candidate, stage / DEVICE_FILE)
+        for name in SESSION_FILES | ACCOUNT_MATERIAL_FILES:
+            (stage / name).unlink(missing_ok=True)
+        check = verify_device(stage)
+        if not check["ok"]:
+            raise ConfigError("restored device conflicts with existing identity: " + "; ".join(check["errors"]))
+        current = directory / DEVICE_FILE
+        if current.is_file():
+            backup_path = _unique_backup_path(stage / DEVICE_FILE, ".bak-")
+            shutil.copy2(current, backup_path)
+            saved_backup = str(directory / backup_path.name)
+    return {
+        "restored": str(directory / DEVICE_FILE), "from": candidate.name,
+        "state": str(directory), "backup": saved_backup,
+        "directory_backup": transaction.get("backup"),
     }
 
 
@@ -1121,7 +1310,7 @@ def _is_reauth_required(status: int, doc: Any) -> bool:
     return False
 
 
-def _extract_remote_error(doc: Any) -> str:
+def _extract_remote_error(doc: Any, *, include_message: bool = False) -> str:
     if not isinstance(doc, dict):
         return ""
     parts: list[str] = []
@@ -1129,20 +1318,23 @@ def _extract_remote_error(doc: Any) -> str:
     raw_code = doc.get("errorCode")
     error_code = str(raw_code).strip() if raw_code is not None and not isinstance(raw_code, bool) else ""
     doc_status = doc.get("status")
-    msg = (
-        str(doc.get("customerMessage") or "").strip()
-        or str(doc.get("errorMessage") or "").strip()
-        or str(doc.get("message") or "").strip()
-    )
+    msg = str(doc.get("customerMessage") or doc.get("errorMessage") or "").strip()
     msg_key = str(doc.get("errorMessageKey") or "").strip()
-    if failure:
+    if failure and failure != "0":
         parts.append(f"failureType={failure}")
     if error_code and error_code != "0":
         parts.append(f"errorCode={error_code}")
-    if isinstance(doc_status, int) and not isinstance(doc_status, bool) and doc_status != 0:
+    if doc_status is not None and not isinstance(doc_status, bool) and str(doc_status).lower() not in ("0", "ok", "success"):
         parts.append(f"status={doc_status}")
     if msg_key:
         parts.append(f"key={msg_key}")
+    explicit_success = (
+        doc.get("success") is True or doc.get("removed") is True
+        or (doc_status is not None and not isinstance(doc_status, bool) and str(doc_status).lower() in ("0", "ok", "success"))
+        or isinstance(doc.get("devicesSlotInfo"), list)
+    )
+    if not msg and (parts or include_message or not explicit_success):
+        msg = str(doc.get("message") or "").strip()
     if msg:
         parts.append(msg)
     dialog = doc.get("dialog")
@@ -1174,7 +1366,7 @@ def parse_device_slots_response(
             status=status,
         )
     if status != 200:
-        detail = _extract_remote_error(doc)
+        detail = _extract_remote_error(doc, include_message=True)
         msg = f"Remote device slot query failed (HTTP {status})"
         if detail:
             msg += f": {detail}"
@@ -1229,17 +1421,18 @@ def parse_remove_slot_response(
             status=status,
         )
     if status not in (200, 204):
-        detail = _extract_remote_error(doc)
+        detail = _extract_remote_error(doc, include_message=True)
         msg = f"Remote device slot unbind failed (HTTP {status})"
         if detail:
             msg += f": {detail}"
         raise NetError(msg, status=status)
-    if isinstance(doc, dict):
-        err_detail = _extract_remote_error(doc)
-        if err_detail:
-            raise NetError(f"Remote device slot unbind was rejected: {err_detail}", status=status)
-        if doc.get("success") is False or doc.get("removed") is False:
-            raise NetError("Remote device slot unbind reported a failure status", status=status)
+    if not isinstance(doc, dict):
+        raise NetError("Remote device slot unbind response is not a valid JSON/plist object", status=status)
+    err_detail = _extract_remote_error(doc)
+    if err_detail:
+        raise NetError(f"Remote device slot unbind was rejected: {err_detail}", status=status)
+    if doc.get("success") is False or doc.get("removed") is False:
+        raise NetError("Remote device slot unbind reported a failure status", status=status)
     return {
         "removed": True,
         "http_status": status,
@@ -1358,11 +1551,11 @@ def _resolve_store_profile_for_slots(
         dev_file = Path(store_state).expanduser() / DEVICE_FILE
         if not dev_file.is_file():
             raise ConfigError(f"Store state directory is missing device.json: {dev_file}. Next: provision a store profile with `hiro device new` or pass --store-state <dir>.")
-        profile = load_profile(dev_file)
         try:
+            profile = load_profile(dev_file)
             validate_store_profile(profile)
-        except Exception as exc:
-            raise ConfigError(str(exc)) from exc
+        except (ConfigError, KeyError, TypeError, ValueError) as exc:
+            raise ConfigError(f"invalid --store-state profile: {exc}") from exc
         return profile
 
     candidates: list[Path] = []
@@ -1411,6 +1604,21 @@ def _open_remote_slot_context(
     retries: int = 1,
 ) -> tuple[Any, Any, dict[str, Any], str | None]:
     """Build (StoreClient, StoreSession, bag_dict, pod) from injected objects, fresh login, or session.json."""
+    from types import SimpleNamespace
+    from .cli_support import validate_net_options
+
+    validate_net_options(SimpleNamespace(timeout=timeout, retries=retries), default_timeout=25.0)
+    fresh_auth = email is not None
+    if fresh_auth:
+        if not isinstance(email, str) or not email.strip():
+            raise ConfigError("--email must not be empty")
+        if not isinstance(password, str) or not password:
+            raise ConfigError("fresh authentication with --email requires a nonempty password")
+        if not use_sap:
+            raise ConfigError("--no-sap cannot be used with --email; fresh authentication requires SAP")
+    elif password is not None or two_factor is not None:
+        raise ConfigError("password and two-factor inputs require --email")
+    resolve_device_slot_urls(pod=pod)
     if client is not None and session is not None:
         resolved_bag = bag if isinstance(bag, dict) else (getattr(client, "bag", None) or {})
         resolved_pod = pod or resolve_store_pod(session)
@@ -1443,7 +1651,6 @@ def _open_remote_slot_context(
         )
 
     resolved_bag_url = bag_url or STORE_BAG_URL
-    fresh_auth = bool(email and password)
     resolved_session_path: Path | None = None
     if not fresh_auth:
         resolved_session_path = resolve_session_target(session_path, state=state)
@@ -1613,6 +1820,32 @@ def list_remote_device_slots(
     }
 
 
+def validate_unbind_options(
+    *, guid: str | None, slot_index: int | None, remote: bool,
+    yes: bool, dry_run: bool, expect_guid: str | None = None,
+) -> None:
+    """Reject unsafe or incomplete selection options before authentication."""
+    if not remote:
+        raise ConfigError("Remote device slot unbind requires --remote.")
+    if not dry_run and not yes:
+        raise ConfigError("Remote device slot unbind requires either --yes or --dry-run.")
+    clean_guid = str(guid or "").strip()
+    if clean_guid and slot_index is not None:
+        raise ConfigError("Cannot specify both --guid and --index.")
+    if not clean_guid and slot_index is None:
+        raise ConfigError("A target slot selector is required: --guid or --index.")
+    if slot_index is not None and (isinstance(slot_index, bool) or not isinstance(slot_index, int) or slot_index < 1):
+        raise ConfigError("--index must be a positive 1-based slot index")
+    if clean_guid:
+        format_remove_slot_url("https://example.invalid/{guid}", clean_guid)
+        if len(clean_guid) < MIN_GUID_PREFIX_LEN:
+            raise ConfigError(f"--guid requires at least {MIN_GUID_PREFIX_LEN} characters")
+    if expect_guid is not None:
+        if slot_index is None:
+            raise ConfigError("--expect-guid requires --index")
+        format_remove_slot_url("https://example.invalid/{guid}", expect_guid)
+
+
 def remove_remote_device_slot(
     *,
     guid: str | None = None,
@@ -1620,6 +1853,7 @@ def remove_remote_device_slot(
     remote: bool = False,
     yes: bool = False,
     dry_run: bool = False,
+    expect_guid: str | None = None,
     skip_preflight: bool = False,
     method: str = "POST",
     session_path: Path | str | None = None,
@@ -1648,16 +1882,11 @@ def remove_remote_device_slot(
     manageDevicesSlotInfo first to verify target existence, resolve prefix/index,
     and fail fast on cooldown-locked slots (isUnlinkDisabled=True).
     """
-    if not remote:
-        raise ConfigError("Remote device slot unbind requires --remote. Next: pass --remote to target account device slots.")
-    if not dry_run and not yes:
-        raise ConfigError("Remote device slot unbind is irreversible and requires --yes. Next: pass --yes to confirm, or use --dry-run to preview.")
-
+    validate_unbind_options(
+        guid=guid, slot_index=slot_index, remote=remote, yes=yes,
+        dry_run=dry_run, expect_guid=expect_guid,
+    )
     clean_guid = str(guid or "").strip()
-    if clean_guid and slot_index is not None:
-        raise ConfigError("Cannot specify both --guid and --index. Next: pass only one selector.")
-    if not clean_guid and slot_index is None:
-        raise ConfigError("A target slot selector is required. Next: pass either --guid or --index.")
     if skip_preflight and not clean_guid:
         raise ConfigError("--index requires querying the slot list first and cannot be combined with --skip-preflight. Next: pass --guid or omit --skip-preflight.")
 
@@ -1704,6 +1933,8 @@ def remove_remote_device_slot(
         )
         total_before = len(slots)
         matched_index, matched_slot = _match_slot_target(slots, guid=clean_guid or None, slot_index=slot_index)
+        if expect_guid is not None and matched_slot.guid.lower() != expect_guid.strip().lower():
+            raise ConfigError("slot index now refers to a different GUID; list slots again or select with --guid")
         clean_guid = matched_slot.guid
 
     remove_url = format_remove_slot_url(remove_template, clean_guid)

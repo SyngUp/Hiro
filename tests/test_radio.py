@@ -23,7 +23,7 @@ from hiro.net import Response
 
 def _resp(status: int, headers: dict, body: bytes) -> Response:
     return Response(status, headers, body, "https://test.example")
-from hiro.runtime import Runtime
+from hiro.runtime import MediaOutputs, Runtime
 from tests._fixtures_ckc import build_ckc_for_test
 
 
@@ -1432,6 +1432,10 @@ class RadioProtocolTests(unittest.TestCase):
                     out=str(out_dir),
                     duration=10.0,
                     track_limit=4,
+                    media_outputs=MediaOutputs(embed_lyrics=False, embed_artwork=False),
+                    save_sidecars=True, lyrics_format='ttml',
+                    alac_repair=False, ffmpeg_verify=True, fsync=False,
+                    quality_priority=('aac',), save_playlist=True, song_concurrency=2,
                 )
             self.assertEqual(summary["mode"], "batch")
             self.assertEqual(summary["total"], 2)
@@ -1440,6 +1444,16 @@ class RadioProtocolTests(unittest.TestCase):
             self.assertEqual(len(seen_calls), 2)
             self.assertEqual(seen_calls[0]["duration"], 10.0)
             self.assertEqual(seen_calls[0]["track_limit"], 4)
+            self.assertEqual(seen_calls[0]['media_outputs'], MediaOutputs(embed_lyrics=False, embed_artwork=False))
+            self.assertTrue(seen_calls[0]['fetch_lyrics'])
+            self.assertTrue(seen_calls[0]['save_sidecars'])
+            self.assertEqual(seen_calls[0]['lyrics_format'], 'ttml')
+            self.assertFalse(seen_calls[0]['alac_repair'])
+            self.assertTrue(seen_calls[0]['ffmpeg_verify'])
+            self.assertFalse(seen_calls[0]['fsync'])
+            self.assertEqual(seen_calls[0]['quality_priority'], ('aac',))
+            self.assertTrue(seen_calls[0]['save_playlist'])
+            self.assertEqual(seen_calls[0]['song_concurrency'], 2)
 
     def test_cli_radio_lyrics_flag_overrides_config_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1662,8 +1676,8 @@ class RadioProtocolTests(unittest.TestCase):
             mux_calls.append({"out_path": Path(out_path), "faststart": kw.get("faststart"), "overwrite": kw.get("overwrite")})
             Path(out_path).write_bytes(b"MUXED_DATA")
 
-        def recording_finalize(path, *, metadata=None, faststart=True):
-            finalize_calls.append({"path": Path(path), "faststart": faststart, "title": metadata.title if metadata else None})
+        def recording_finalize(path, *, metadata=None, faststart=True, fsync=True):
+            finalize_calls.append({"path": Path(path), "faststart": faststart, "fsync": fsync, "title": metadata.title if metadata else None})
             Path(path).write_bytes(Path(path).read_bytes() + b"_FINALIZED")
 
         meta = TrackMetadata(title="Atomic Episode")
@@ -1688,13 +1702,16 @@ class RadioProtocolTests(unittest.TestCase):
             mux_calls.clear()
             # On success, mux uses faststart=False into temp file, finalize runs once with faststart=True, then atomic commit.
             with patch.object(radio, "mux_av_tracks", side_effect=recording_mux), \
-                 patch.object(radio, "finalize_m4a_file", side_effect=recording_finalize):
+                 patch.object(radio, "finalize_m4a_file", side_effect=recording_finalize), \
+                 patch.object(radio.os, "fsync") as fsync:
                 rec = radio.record_radio_dual_stream(
                     clear_http, object(), object(),
                     "https://cdn.example/v/index.m3u8",
                     "https://cdn.example/a/index.m3u8",
-                    None, target, overwrite=True, metadata=meta, faststart=True,
+                    None, target, overwrite=True, metadata=meta, faststart=True, fsync=False,
                 )
+            fsync.assert_not_called()
+            self.assertFalse(finalize_calls[0]["fsync"])
             self.assertEqual(target.read_bytes(), b"MUXED_DATA_FINALIZED")
             self.assertEqual(rec["bytes"], len(b"MUXED_DATA_FINALIZED"))
             self.assertFalse(mux_calls[0]["faststart"])

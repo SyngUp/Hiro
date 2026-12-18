@@ -7,7 +7,7 @@ from pathlib import Path
 
 from hiro.errors import ConfigError
 from hiro.mux import build_merged_moov, mux_av_fmp4_files, mux_mv
-from hiro.media_pipeline import mux_av_tracks
+from hiro.media_pipeline import mux_av_tracks, resolve_muxer
 from hiro.media import _iter_raw_boxes
 from hiro.defrag import find_child, iter_children, trak_track_id
 from tests.test_defrag import build_fragment, build_init, top_types
@@ -50,6 +50,15 @@ class SyntheticMuxTests(unittest.TestCase):
         self.ainit = build_init(track_id=1, timescale=44100, handler=b"soun", codec=b"mp4a")
         self.vfrag = build_fragment(1, [(bytes([1, 2, 3, 4]), 3750), (bytes([5, 6]), 3750)], tfdt=0)
         self.afrag = build_fragment(1, [(bytes([7, 8, 9]), 1024)], tfdt=0)
+
+    def test_public_python_muxer_and_legacy_alias(self) -> None:
+        for value in ('python', 'none', 'py', ''):
+            with self.subTest(value=value):
+                self.assertEqual(resolve_muxer(value), 'python')
+        self.assertEqual(resolve_muxer('auto'), 'auto')
+        self.assertEqual(resolve_muxer('ffmpeg'), 'ffmpeg')
+        with self.assertRaises(ConfigError):
+            resolve_muxer('unknown')
 
     def test_mux_mv_renumbers_and_merges_tracks(self) -> None:
         out = mux_mv(self.vinit, self.ainit, [self.vfrag], [self.afrag])

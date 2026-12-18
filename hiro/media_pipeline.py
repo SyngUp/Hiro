@@ -105,7 +105,7 @@ def part_path_for(path) -> Path:
 def _refuse_overwrite(target: Path) -> MediaError:
     return MediaError(
         'output file already exists; refusing to overwrite '
-        '(remove the existing file, choose another output path, or pass overwrite=True)',
+        '(remove the existing file, choose another output path, or pass --overwrite)',
         path=str(target),
     )
 

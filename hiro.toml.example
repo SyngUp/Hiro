@@ -4,7 +4,11 @@
 #
 # Supported sections:
 #   Top-level keys or [defaults] / [global] / [network] apply to all commands.
-#   Per-command overrides: [run], [radio], [login], [doctor], [session.show], [session.check], [device.*].
+#   Per-command overrides: [run], [radio], [login], [doctor], [repair-alac],
+#   [session.show], [session.check], [device.<command>], [classic.media-d80],
+#   [classic.derive], [classic.decrypt].
+#   Device commands: new/import/list/show/verify/export/remove/slots/unbind/
+#   restore-backup/migrate-wrapper. Use --no-config to ignore this file.
 #   Key names accept either snake_case or kebab-case (e.g. dir_template or dir-template).
 
 [defaults]
@@ -25,7 +29,7 @@ language = ""
 
 [run]
 # Preferred audio quality:
-#   alac | hi-res | atmos | aac | aac-binaural | aac-downmix | aac-legacy | he-aac | auto
+#   alac | hi-res | atmos | ac3 | aac | auto
 #   or an exact HLS audio GROUP-ID such as "audio-alac-stereo-192000-24"
 quality = "alac"
 
@@ -120,7 +124,7 @@ overwrite = false        # Refuse to overwrite existing files by default
 resume = true            # Resume large Classic/single-file .part downloads
 fsync = true             # Flush finished media and sidecar files to disk
 source = "subplayback"   # subplayback | enhanced-hls
-muxer = "none"           # none (pure-Python) | auto (fallback to ffmpeg)
+muxer = "python"         # python (default) | auto (ffmpeg fallback); legacy alias: none
 subtitles = "sidecar"    # off | embed | sidecar (for video radio streams)
 # lease = false          # Enable subscription playback lease lifecycle
 # skip_precheck = false  # Skip pre-download subscription check
@@ -135,4 +139,4 @@ quality = "auto"
 # cacert = "/path/to/ca-bundle.pem"
 # insecure = false
 # timeout = 30.0
-# retries = 2
+# retries = 8            # Default for run/login/radio/doctor/session check; device slots/unbind default to 1

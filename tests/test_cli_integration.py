@@ -50,7 +50,7 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertTrue(payload['device']['available'])
         self.assertEqual(
             payload['device']['commands'],
-            ['new', 'import', 'list', 'show', 'verify', 'export', 'remove'],
+            ['new', 'import', 'list', 'show', 'verify', 'export', 'remove', 'slots', 'unbind', 'restore-backup', 'migrate-wrapper'],
         )
 
     def test_device_subcommands_registered_on_main_cli(self) -> None:

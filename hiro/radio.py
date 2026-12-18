@@ -993,6 +993,7 @@ def resolve_radio_playlist(
     hls_url: str,
     *,
     quality: str = "auto",
+    quality_priority: tuple[str, ...] | None = None,
     video_quality: str = "best",
     prefer_video: bool = False,
     headers: dict[str, str] | None = None,
@@ -1060,7 +1061,13 @@ def resolve_radio_playlist(
         if (video_variants and audio_variants)
         else master
     )
-    chosen = audio_master.by_quality(quality)
+    chosen = None
+    selected_quality = quality
+    for candidate in dict.fromkeys((quality, *(quality_priority or ()))):
+        chosen = audio_master.by_quality(candidate)
+        if chosen is not None:
+            selected_quality = candidate
+            break
     if chosen is None:
         pool_variants = audio_variants or list(master.variants)
         chosen = audio_master.by_quality("auto") or max(pool_variants, key=lambda v: v.bandwidth)
@@ -1073,7 +1080,7 @@ def resolve_radio_playlist(
     else:
         _log.info(
             "radio: master selected {} ({}, {} kbps)",
-            quality,
+            selected_quality,
             chosen.audio or chosen.codecs,
             int(chosen.bandwidth // 1000),
         )
@@ -1819,6 +1826,7 @@ def record_radio_stream(    http,
     shared_key_lock: AbstractContextManager[Any] | None = None,
     track_label: str = "",
     pre_sliced: bool = False,
+    fsync: bool = True,
 ) -> dict[str, Any]:
     """Download a VOD radio episode in full or record a live-radio CMAF HLS stream to ``out_path``.
 
@@ -2084,10 +2092,11 @@ def record_radio_stream(    http,
             if segments_recorded == 0:
                 raise PlaylistError("radio recording captured zero media segments")
             handle.flush()
-            os.fsync(handle.fileno())
+            if fsync:
+                os.fsync(handle.fileno())
 
         if faststart or (metadata is not None and not metadata.is_empty()):
-            finalize_m4a_file(part, metadata=metadata, faststart=faststart)
+            finalize_m4a_file(part, metadata=metadata, faststart=faststart, fsync=fsync)
         _commit_part(part, target, overwrite=overwrite)
     except BaseException:
         _cleanup_part(part)
@@ -2135,6 +2144,7 @@ def record_radio_dual_stream(
     muxer: str = "python",
     subtitle_tracks: list[dict[str, Any]] | None = None,
     subtitles: str = DEFAULT_SUBTITLES_MODE,
+    fsync: bool = True,
 ) -> dict[str, Any]:
     """Record/download separate radio video and audio HLS tracks and mux them into one MP4.
 
@@ -2171,6 +2181,7 @@ def record_radio_dual_stream(
             "metadata": None,
             "faststart": False,
             "rebase_timestamps": rebase_timestamps,
+            "fsync": fsync,
             "sleep_fn": sleep_fn,
             "concurrency": concurrency,
             "station_id": station_id,
@@ -2224,7 +2235,7 @@ def record_radio_dual_stream(
                 muxer=muxer,
                 ffmpeg_bin=ffmpeg_bin,
             )
-            finalize_m4a_file(muxed_tmp, metadata=metadata, faststart=faststart)
+            finalize_m4a_file(muxed_tmp, metadata=metadata, faststart=faststart, fsync=fsync)
             _commit_part(muxed_tmp, target, overwrite=overwrite)
         else:
             mux_av_tracks(

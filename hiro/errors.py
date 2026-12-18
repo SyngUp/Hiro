@@ -81,7 +81,7 @@ SERVICE_ERROR_HINTS: dict[str, tuple[str, str]] = {
     ),
     '-29004': (
         'Invalid device state',
-        'Run `hiro device verify` to inspect the store profile under --store-state, and reprovision or import a valid profile if needed.',
+        'Run `hiro device verify --state <store-state-dir>` to inspect the store profile, and reprovision or import a valid profile if needed.',
     ),
     '3058': (
         'Authorized device slot limit reached',

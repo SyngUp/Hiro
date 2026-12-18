@@ -34,7 +34,7 @@ hiro --version
 hiro doctor
 ```
 
-`hiro doctor` 用于检查本地运行环境状态；附加 `--net` 参数可同时探测远端服务端点的网络连通性。
+`hiro doctor` 检查本地运行环境；附加 `--net` 可同时按所给代理、CA、TLS 校验和超时设置探测远端端点，也可同时使用 `--selftest`。加上 `--strict` 后，就绪条件或所选检查失败时退出码为 1；默认报告模式即使包含失败项也退出 0。
 
 ## 快速上手
 
@@ -57,7 +57,7 @@ hiro doctor
    ```
 
    - 默认通过终端交互方式输入密码；亦可使用 `--password-file <password-file>` 从文本文件读取密码（文件内仅包含单行密码）。
-   - 新设备首次登录通常需要完成双重认证。请按提示输入受信设备接收的 6 位验证码；在自动化场景下，可通过 `--two-factor file:<code-file>` 或 `--two-factor cmd:<command>` 指定验证码来源。
+   - 新设备首次登录通常需要双重认证。所有认证命令均支持 `--two-factor 123456`、`file:<code-file>` 或 `cmd:<command>`。文件在读取时必须已存在，读取一次且不会删除；命令来源应仅向 stdout 输出 6 位验证码。交互提示写入 stderr，不污染 JSON stdout。密码文件为单行，保留首尾空格，仅去掉末尾换行。
    - 登录成功后，会话信息默认保存至 `state/session.json`（可通过 `--session-out <path>` 自定义输出路径）。后续执行下载命令时将自动读取并复用该会话，无需重复登录。
 
 3. **下载媒体**
@@ -150,7 +150,9 @@ hiro radio ra.978194965 --duration 60 -o am1.m4a
 hiro radio ra.985484943 --limit 5 -o <out-dir>/
 ```
 
-`hiro radio` 的 `--quality` 默认值为 `auto`（视频单集可用 `--video-quality` 选择清晰度，默认 `best`），并支持 `--concurrency`（默认 `4`）与 `--storefront <code2>`（默认沿用当前会话所属地区）。
+`hiro radio` 与传入单个电台 URL 的 `hiro run` 在未显式配置或指定音质时均默认 `--quality auto`，并共用歌词/封面输出、外挂文件、音质回退、播放列表导出、校验、fsync 和并发控制。曲目文件名默认 `{disc}-{track:02d} {title}`。视频清晰度默认 `best`，分段并发数默认 `4`；`radio` 的 `--storefront <code2>` 可选择目录地区，默认沿用会话地区。
+
+`--muxer python`（默认）使用内置合流器，`--muxer auto` 允许回退至 ffmpeg，旧值 `none` 保留为 `python` 的兼容别名。续传仅适用于大型单文件/Classic 下载，progressive 转换适用于下载的歌曲文件；直播录制始终从当前直播位置开始，并保留分片 MP4 结构。
 
 当视频电台单集/直播发布 HLS `SUBTITLES` 字幕轨时，会同时在媒体文件旁保存 `.vtt` 字幕 sidecar（与媒体同名同基名；存在多条字幕轨时追加 `.<语言>` 后缀）。可用 `--subtitles off|embed|sidecar` 控制（默认 `sidecar`；`embed` 目前回退为 sidecar，因为内置纯 Python muxer 暂不支持 `mov_text`）。
 
@@ -209,7 +211,8 @@ hiro run "<URL>" --no-embed-lyrics --no-artwork-sidecar
 # 列出目标曲目可用的音频/视频档位信息后退出
 hiro run "<URL>" --list-variants
 
-# 仅解析链接与匹配结果，不下载媒体或写入文件
+# 解析链接与匹配结果，不下载或写入媒体
+# 仍可能创建状态目录、更新会话和 token 缓存
 hiro run "<URL>" -o <out-dir>/ --dry-run
 ```
 
@@ -233,7 +236,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--save-sidecars` / `--no-sidecars` | 在音轨旁写出歌词与封面文件（默认开启） |
 | `--relogin` | 会话过期时自动重新登录一次（需配合 `--email` 与 `--password-file`，不缓存密码） |
 | `--json` | 在标准输出打印完整 JSON 结果（默认输出人类可读摘要） |
-| `-v` / `-q` | 输出详细调试日志 / 静默模式（仅输出错误） |
+| `-v` / `-q` | stderr 详细调试日志 / 仅错误日志；保留 stdout 结果 |
 
 ## 配置文件
 
@@ -268,7 +271,7 @@ song_concurrency = 4
 
 支持的模板占位符：`{title}`、`{artist}`、`{album}`、`{album_artist}`、`{track}`、`{track_total}`、`{disc}`、`{disc_total}`、`{year}`、`{release_date}`、`{genre}`、`{label}`（别名 `{record_label}`、`{publisher}`）、`{copyright}`、`{upc}`、`{isrc}`、`{id}` / `{adam_id}`、`{album_id}`、`{artist_id}`、`{playlist}`、`{playlist_artist}` 以及 `{playlist_index}`（仅文件名模板）。数字字段支持 Python 格式说明符（如 `{track:02d}`、`{disc:02d}`）。完整带注释配置项详见 [`hiro.toml.example`](hiro.toml.example)。
 
-优先级规则：命令行显式传入的参数优先于配置文件中的对应配置项。
+命令行显式参数优先于配置，包括互斥的检查模式。布尔设置提供反向开关，例如 `--metadata`、`--alac-repair`、`--faststart`、`--fsync` 和 `--no-insecure`。`--no-config` 跳过默认配置文件，配置损坏也不影响帮助和版本查询。长选项不接受缩写，请使用 `--config` 而非 `--conf`；`run` 的多个 URL 之间可以穿插选项。
 
 ## 会话管理与设备管理
 
@@ -282,7 +285,7 @@ hiro session show
 hiro session check
 ```
 
-如需指定非默认路径的会话文件，可传入 `--session <path>`。
+非默认会话文件可用 `--session <path>` 指定。`session show` 的就绪状态仅表示本地凭据满足使用条件，不证明在线有效。`session check` 最多进行两次逻辑调用，HTTP 重试和重定向另计；设备槽位已满等业务拒绝会与认证过期分开报告。
 
 ### 本地设备目录管理
 
@@ -292,7 +295,9 @@ hiro device show      # 查看设备目录摘要
 hiro device verify    # 校验设备文件完整性
 ```
 
-此外，可通过 `hiro device import`、`hiro device export`（支持 `--include-sessions`）与 `hiro device remove --yes` 执行设备目录的导入、导出及备份后移除操作。
+可通过 `hiro device import`、`hiro device export`（`--include-sessions` 包含默认的 `session.json`）与 `hiro device remove --yes` 导入、导出及备份后移除设备。创建和导入默认拒绝已有身份或会话状态，确认替换时使用 `--overwrite`。新状态先在临时目录校验，再替换目标，原目录保留为 `.replaced-*` 备份。导入和导出成套替换已知身份/会话文件，保留目标中的其他文件。导出的 `--include-sessions` 还包括有效的 Classic 账号材料（`IC-Info.sids`、`media_d80.bin`）；导入前会校验这些文件，替换时清除目标中旧账号的材料。
+
+`hiro device restore-backup --list` 列出设备档案备份，`--from <backup>` 选择指定备份；省略时按时间戳和数字后缀选择最新备份。恢复前校验候选档案并保留当前版本，同时清除可能属于其他设备的缓存会话。
 
 ### 迁移 Wrapper 数据目录
 
@@ -321,7 +326,7 @@ hiro device unbind --remote --guid <guid> --dry-run
 hiro device unbind --remote --guid <guid> --yes
 ```
 
-> **注意：** 部分设备槽位可能存在冷却期限制，列表输出中会对此予以标注；处于冷却期内的设备暂无法解绑。
+> **注意：** 槽位序号对应当前服务器列表，两次调用间可能变化。优先使用 `--guid`；使用序号时可通过 `--index N --expect-guid GUID` 校验预期完整 GUID。指定 `--email` 后必须提供非空密码，不会回退到其他账号的缓存会话。部分槽位有冷却期，列表会标注，期间暂不能解绑。
 
 ## 网络配置
 
@@ -333,7 +338,7 @@ hiro doctor --net --proxy http://127.0.0.1:7890
 ```
 
 - **TLS 证书信任**：在使用自签名证书代理的环境中，Hiro 默认信任操作系统受信任的根证书库；亦可通过 `--cacert <ca-bundle>` 指定自定义 CA 证书文件，或使用 `--insecure` 禁用 TLS 证书校验。
-- **超时与重试**：可通过 `--timeout <sec>` 与 `--retries <N>` 调整 HTTP 超时时间与幂等请求自动重试次数（`run`/`login`/`radio` 默认超时 `30.0` 秒、重试 `2` 次；`doctor`/`session check` 默认超时 `15.0` 秒；`device slots`/`unbind` 默认超时 `25` 秒、重试 `1` 次）。
+- **超时与重试**：可通过 `--timeout <sec>` 与 `--retries <N>` 调整 HTTP 超时时间与幂等请求自动重试次数（`run`/`login`/`radio` 默认超时 `30.0` 秒、重试 `8` 次；`doctor`/`session check` 默认超时 `15.0` 秒、重试 `8` 次；`device slots`/`unbind` 默认超时 `25` 秒、重试 `1` 次）。
 
 ## 故障排查
 
@@ -344,20 +349,38 @@ hiro doctor --net --proxy http://127.0.0.1:7890
 - **批量任务中部分曲目失败**：批量下载不会因单曲异常而中断整批任务，结束时将汇总各曲目的执行状态；排查具体曲目时可附加 `-v` 查看详细日志。
 - **提示输出文件已存在**：工具默认拒绝覆盖已有文件以避免数据误删；确认替换时请附加 `--overwrite`。
 
+## 本地 ALAC 修复与 Classic 工具
+
+```bash
+# 仅检查受损情况，不修改源文件
+hiro repair-alac track.m4a --dry-run
+# 写出修复副本；目标已存在时需要 --overwrite
+hiro repair-alac track.m4a -o fixed.m4a
+# 省略 -o 表示明确请求原地修复
+hiro repair-alac track.m4a
+# 完整显示静态 Classic seed；省略 --show 时只显示缩略摘要
+hiro classic media-d80 --state state --show
+```
+
+指定 `-o` 时，即使输入未损坏也会生成副本。修复先在临时文件进行，失败时保留原文件和已有目标。`--order` 与 `--half-window` 必须为正整数。Classic `derive`、`decrypt` 为离线工具，密钥输入方式参见各自的 `--help`。
+
 ## 命令参考
 
 | 命令 | 用途 |
 |---|---|
-| `hiro device new \| import \| list \| show \| verify \| export \| remove` | 本地设备身份管理 |
+| `hiro device new \| import \| list \| show \| verify \| export \| remove \| restore-backup \| migrate-wrapper` | 本地设备身份管理 |
 | `hiro device slots \| unbind` | 账号远端设备槽位查询与解绑 |
 | `hiro login` | 账号登录并保存会话文件 |
 | `hiro run <URL>...` | 下载单曲、专辑、歌单、音乐视频或电台链接 |
 | `hiro radio <station>` | 按电台 ID 或链接录制直播电台 |
 | `hiro session show \| check` | 本地会话摘要查看与在线有效性校验 |
-| `hiro doctor [--net] [--selftest]` | 运行环境检查、网络连通性探测与离线自检 |
-| `hiro classic derive \| decrypt` | 本地 Classic 文件密钥推导与离线解密（进阶） |
+| `hiro doctor [--net] [--selftest] [--strict]` | 合并环境检查、网络探测与离线自检报告 |
+| `hiro repair-alac <input> [-o <output>]` | 检查或修复本地 ALAC 曲目 |
+| `hiro classic media-d80 \| derive \| decrypt` | Seed 查询、密钥推导与 Classic 离线解密（进阶） |
 
-全局选项：`--config <config-file>`（默认加载当前目录 `hiro.toml`）、`-v` / `--verbose`、`-q` / `--quiet`、`--json`、`--version`、`-h` / `--help`。任意子命令均可附加 `--help` 查看完整参数与默认值。
+全局选项：`--config <config-file>`（默认加载当前目录 `hiro.toml`）、`--no-config`、`-v` / `--verbose`、`-q` / `--quiet`、`--json`、`--version`、`-h` / `--help`。各子命令的 `--help` 提供分组选项、模板字段、示例与默认值。
+
+stdout 输出结果，stderr 输出进度、错误和交互提示。查询命令（`doctor`、`session show/check`、`device list/show/verify/export/slots`）与预演默认输出 JSON；动作命令默认输出可读摘要，可用 `--json` 获取完整结果。`-q` 保留结果输出。退出码 0 表示动作成功；1 表示检查失败、批量任务部分失败或运行异常；2 表示输入无效或已知领域错误。Doctor 仅在指定 `--strict` 时因检查失败返回 1。
 
 ## 致谢
 

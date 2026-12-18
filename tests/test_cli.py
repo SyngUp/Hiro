@@ -210,7 +210,7 @@ class CliPackagingTests(unittest.TestCase):
         self.assertEqual(proc_ver.returncode, 0, msg=proc_ver.stderr)
         self.assertTrue(proc_ver.stdout.strip().startswith('hiro '))
 
-    def test_two_factor_file_channel_reads_and_deletes_temp_file(self) -> None:
+    def test_two_factor_file_channel_reads_without_deleting_source(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             code_file = Path(tmp) / 'code.txt'
             code_file.write_text(' 654321\n', encoding='utf-8')
@@ -219,8 +219,8 @@ class CliPackagingTests(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 code = reader()
             self.assertEqual(code, '654321')
-            self.assertFalse(code_file.exists())
-            self.assertIn('2FA', err.getvalue())
+            self.assertTrue(code_file.exists())
+            self.assertEqual(err.getvalue(), '')
 
     def test_login_help_describes_direct_only_and_omits_deprecated_flags(self) -> None:
         parser = cli.build_parser()
@@ -229,7 +229,8 @@ class CliPackagingTests(unittest.TestCase):
             parser.parse_args(['login', '--help'])
         self.assertEqual(ctx.exception.code, 0)
         help_text = buf.getvalue()
-        self.assertIn('Sign in directly to the store', help_text)
+        self.assertIn('Sign in to the store', help_text)
+        self.assertIn('desktop systems', help_text)
         self.assertNotIn('--use-pet', help_text)
         self.assertNotIn('--no-pet', help_text)
         self.assertNotIn('--platform', help_text)
