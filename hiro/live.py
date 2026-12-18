@@ -29,6 +29,7 @@ PLAY_HOST = 'https://play.itunes.apple.com'
 FPS_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/music/fps'
 FPS_CERT_URL = 'https://s.mzstatic.com/skdtool_2021_certbundle.bin'
 WEBPLAYBACK_URL = 'https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback'
+WEBPLAYBACK_LICENSE_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense'
 AMP_TOKEN_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/wa/createMusicToken'
 AMP_API_HOST = 'https://amp-api.music.apple.com'
 AMP_CATALOG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/%(collection)s/%(resource_id)s'
@@ -640,9 +641,9 @@ def request_developer_token(store_client, session, http) -> str:
         return request_api_token(store_client, session)
     except Exception:
         return scrape_developer_token(http)
-def request_master_playlist(http, developer_token: str, media_user_token: str, adam_id: str,
-                            user_agent: str) -> str:
-    """Request the HLS master playlist URL for ``adam_id`` from the playback endpoint."""
+def request_webplayback_manifest(http, developer_token: str, media_user_token: str, adam_id: str,
+                                 user_agent: str) -> dict:
+    """Request webPlayback and normalize song/video HLS manifest details."""
     body = json.dumps({'salableAdamId': str(adam_id)}).encode()
     headers = {
         'Authorization': 'Bearer ' + developer_token,
@@ -656,16 +657,37 @@ def request_master_playlist(http, developer_token: str, media_user_token: str, a
         raise PlaylistError('webPlayback HTTP %d' % response.status)
     document = _json(response.body)
     data = document.get('data') or []
+    if data:
+        attributes = data[0].get('attributes') or {}
+        hls = attributes.get('hls')
+        if isinstance(hls, str) and hls:
+            return {'hls_url': hls, 'key_server_url': '', 'cert_url': '', 'document': document}
+        for asset in attributes.get('assets') or []:
+            if asset.get('flavor') == '28:ctrp256' and asset.get('URL'):
+                return {'hls_url': asset['URL'], 'key_server_url': '', 'cert_url': '', 'document': document}
+    for item in document.get('songList') or []:
+        if not isinstance(item, dict):
+            continue
+        for key in ('hls-playlist-url', 'mp-hls-playlist-url'):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                return {
+                    'hls_url': value.strip(),
+                    'key_server_url': str(item.get('hls-key-server-url') or '').strip(),
+                    'cert_url': str(item.get('hls-key-cert-url') or '').strip(),
+                    'document': document,
+                }
     if not data:
         raise PlaylistError('webPlayback returned no items')
-    attributes = data[0].get('attributes') or {}
-    hls = attributes.get('hls')
-    if isinstance(hls, str) and hls:
-        return hls
-    for asset in attributes.get('assets') or []:
-        if asset.get('flavor') == '28:ctrp256' and asset.get('URL'):
-            return asset['URL']
     raise PlaylistError('webPlayback returned neither hls nor a known asset flavor')
+
+
+def request_master_playlist(http, developer_token: str, media_user_token: str, adam_id: str,
+                            user_agent: str) -> str:
+    """Request the HLS master playlist URL for ``adam_id`` from the playback endpoint."""
+    return request_webplayback_manifest(
+        http, developer_token, media_user_token, adam_id, user_agent,
+    )['hls_url']
 
 
 def select_variant(http, master_url: str, quality: str, headers: dict | None = None,

@@ -14,7 +14,7 @@ import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from . import m3u8 as playlist_mod
 from .errors import ConfigError, MediaError, NetError, PlaylistError
@@ -827,7 +827,14 @@ def iter_segments_concurrent(
 def _join_media_url(base_url: str, uri: str) -> str:
     if uri.startswith(('http://', 'https://')):
         return uri
-    return urljoin(base_url, uri)
+    joined = urljoin(base_url, uri)
+    # Apple Music video media playlists sign the playlist URL with an accessKey
+    # query parameter and reference segments/init maps by relative filename.
+    # Keep that query on resolved relative resources (plain urljoin drops it).
+    base_query = urlparse(base_url).query
+    if base_query and not urlparse(joined).query:
+        joined += '?' + base_query
+    return joined
 
 
 def download_and_decrypt_segments(
