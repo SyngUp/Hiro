@@ -647,7 +647,10 @@ class ClassicPipelineAndRuntimeTests(unittest.TestCase):
             state_dir = _make_store_state(Path(tmp) / "state")
             out_file = Path(tmp) / "out.m4v"
             rt = Runtime.create(state_dir, http=_FakeHttp(fake_http), clock=_FakeClock(), store_state=state_dir)
-            with mock.patch("hiro.runtime.dispatch_document", return_value=doc), \
+            with mock.patch("hiro.runtime.request_developer_token", return_value="dev-tok"), \
+                 mock.patch("hiro.runtime.request_media_user_token", return_value="mut-tok"), \
+                 mock.patch("hiro.runtime.request_webplayback_manifest", side_effect=PlaylistError("no hls")), \
+                 mock.patch("hiro.runtime.dispatch_document", return_value=doc), \
                  mock.patch("hiro.classic.derive_asset_keys", return_value=fake_keys):
                 summary = rt.run(
                     "https://music.apple.com/jp/music-video/1718892420",
@@ -665,9 +668,12 @@ class ClassicPipelineAndRuntimeTests(unittest.TestCase):
             tags = read_mp4_metadata(out_file)
             self.assertEqual(tags.get("title"), "MV Test")
 
-            # CLI --list-variants on Classic MV.
+            # CLI --list-variants on Classic MV (falls back when enhanced-hls has no playlist).
             buf = io.StringIO()
-            with mock.patch("hiro.cli.dispatch_document", return_value=doc), \
+            with mock.patch("hiro.cli.request_developer_token", return_value="dev-tok"), \
+                 mock.patch("hiro.cli.request_media_user_token", return_value="mut-tok"), \
+                 mock.patch("hiro.cli.request_master_playlist", side_effect=PlaylistError("no hls")), \
+                 mock.patch("hiro.cli.dispatch_document", return_value=doc), \
                  contextlib.redirect_stdout(buf):
                 rc = cli.main([
                     "run", "https://music.apple.com/jp/music-video/1718892420",

@@ -449,17 +449,25 @@ def _plan_single_output_path(
     return path
 
 
-def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tuple[str, m3u8_mod.MasterPlaylist | dict[str, Any], CatalogTrack | None]:
+def _resolve_master_for_track(
+    runtime: Runtime,
+    ctx: dict,
+    adam_id: str,
+    *,
+    kind: str = '',
+) -> tuple[str, m3u8_mod.MasterPlaylist | dict[str, Any], CatalogTrack | None]:
     """Resolve master playlist and variants for a track without fetching media segments."""
     normalized_source = ctx['normalized_source']
     store_profile = ctx['store_profile']
     traced_http = ctx['traced_http']
     client = ctx['client']
+    is_music_video = kind in ('music-video', 'music-videos')
+    effective_source = 'enhanced-hls' if is_music_video else normalized_source
 
     amd_retried = False
     while True:
         session = ctx['session']
-        if normalized_source == 'subplayback':
+        if effective_source == 'subplayback':
             cdn_headers = {'User-Agent': session.user_agent or runtime.user_agent}
             cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
             cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
@@ -499,7 +507,7 @@ def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tupl
                 raise
             dispatch_meta = extract_dispatch_metadata(doc, adam_id)
         else:
-            cdn_headers = {}
+            cdn_headers = {'User-Agent': session.user_agent or runtime.user_agent, 'Accept': '*/*'}
             try:
                 clock = getattr(runtime, 'clock', None)
                 saved_offset = getattr(clock, 'offset', None)
@@ -516,12 +524,30 @@ def _resolve_master_for_track(runtime: Runtime, ctx: dict, adam_id: str) -> tupl
                 master_url = request_master_playlist(
                     traced_http, developer_token, media_token, adam_id, runtime.user_agent,
                 )
-            except (FpsError, PlaylistError) as exc:
+            except PlaylistError as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None and runtime._handle_session_expired(ctx, failure_info, source_error=exc):
+                    continue
+                if is_music_video and normalized_source == 'subplayback':
+                    _log.warning(
+                        'video: enhanced-hls unavailable for id={} ({}); falling back to subplayback/classic',
+                        adam_id, exc,
+                    )
+                    effective_source = 'subplayback'
+                    continue
+                raise
+            except FpsError as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None and runtime._handle_session_expired(ctx, failure_info, source_error=exc):
                     continue
                 raise
             dispatch_meta = None
+            cookies = getattr(session, 'cookies', None)
+            header_for = getattr(cookies, 'header_for', None)
+            if callable(header_for):
+                cookie_hdr = header_for(master_url)
+                if cookie_hdr:
+                    cdn_headers['Cookie'] = cookie_hdr
 
         response = traced_http(master_url, b'', dict(cdn_headers), 'GET')
         if response.status != 200:
@@ -761,7 +787,7 @@ def _run_inspect(
     pending_dry_run: list[dict[str, Any]] = []
     for pos, (track_link, adam_id, track_meta, kind) in enumerate(queue, 1):
         try:
-            master_url, master, dispatch_meta = _resolve_master_for_track(runtime, ctx, adam_id)
+            master_url, master, dispatch_meta = _resolve_master_for_track(runtime, ctx, adam_id, kind=kind)
             merged = _merge_catalog_tracks(track_meta, dispatch_meta)
             title = merged.title if merged is not None else ''
             artist = merged.artist if merged is not None else ''
@@ -830,6 +856,48 @@ def _run_inspect(
                     })
             elif not isinstance(master, m3u8_mod.MasterPlaylist):
                 raise PlaylistError('unexpected master playlist object')
+            elif list_variants and kind in ('music-video', 'music-videos') and any(v.is_video for v in master.variants):
+                video_variants = [v for v in master.variants if v.is_video]
+                chosen_video = master.select_video(video_quality)
+                serialized = []
+                for v_idx, v in enumerate(video_variants, 1):
+                    serialized.append({
+                        'protocol': 'hls',
+                        'index': v_idx,
+                        'resolution': v.resolution,
+                        'width': v.width,
+                        'height': v.height,
+                        'bandwidth': v.bandwidth,
+                        'bitrate_kbps': int(v.bandwidth // 1000),
+                        'codecs': v.codecs,
+                        'selected': (chosen_video is not None and v == chosen_video),
+                    })
+                _log.info(
+                    'variants: {}/{} id={}{} ({} video HLS variant(s))',
+                    pos, len(queue), adam_id,
+                    f' title={title!r}' if title else '',
+                    len(serialized),
+                )
+                for item in serialized:
+                    marker = ' *' if item.get('selected') else ''
+                    _log.info(
+                        '  [{}] hls {} | {} | {} kbps{}',
+                        item['index'], item['resolution'] or 'unknown', item['codecs'],
+                        item['bitrate_kbps'], marker,
+                    )
+                entries.append({
+                    'index': pos,
+                    'url': track_link.url,
+                    'adam_id': adam_id,
+                    'kind': kind,
+                    'protocol': 'hls',
+                    'title': title,
+                    'artist': artist,
+                    'album': album,
+                    'master_url': master_url,
+                    'selected_video_quality': video_quality,
+                    'variants': serialized,
+                })
             elif list_variants:
                 chosen = master.by_quality(quality)
                 serialized = [
@@ -869,6 +937,37 @@ def _run_inspect(
                     'master_url': master_url,
                     'selected_quality': quality,
                     'variants': serialized,
+                })
+            elif kind in ('music-video', 'music-videos') and any(v.is_video for v in master.variants):
+                selected_variant = master.select_video(video_quality)
+                if selected_variant is None:
+                    raise PlaylistError('no video variant matches the requested quality', quality=video_quality)
+                codec_tag, quality_tag = stream_template_tags(selected_variant)
+                rank = stream_template_rank(selected_variant, candidate_index=0)
+                item_kind = queue_kinds[pos - 1]
+                item_playlist_name = (queue_playlists[pos - 1] or None) if item_kind == 'playlist' else None
+                group_key = _dir_group_key(
+                    merged,
+                    item_kind,
+                    collection_index=queue_collection_indices[pos - 1],
+                    playlist_name=item_playlist_name,
+                )
+                pending_dry_run.append({
+                    'protocol': 'hls',
+                    'pos': pos,
+                    'track_link': track_link,
+                    'adam_id': adam_id,
+                    'kind': kind,
+                    'merged': merged,
+                    'title': title,
+                    'artist': artist,
+                    'album': album,
+                    'codec_tag': codec_tag,
+                    'quality_tag': quality_tag,
+                    'rank': rank,
+                    'group_key': group_key,
+                    'effective_quality': video_quality,
+                    'selected_variant': selected_variant,
                 })
             else:
                 selected_variant = None
@@ -1597,7 +1696,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         "--source",
         choices=("subplayback", "enhanced-hls"),
         default="subplayback",
-        help="Playback dispatch source (default: subplayback).",
+        help="Playback dispatch source (default: subplayback; music videos prefer enhanced-hls HLS and fall back to Classic).",
     )
     run.add_argument("-o", "--out", help="Output file path (single track) or directory (album/playlist/batch; default dir: downloads).")
     run.add_argument("--overwrite", action="store_true", help="Overwrite existing output files instead of refusing.")

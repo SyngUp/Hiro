@@ -14,7 +14,7 @@ import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from . import m3u8 as playlist_mod
 from .errors import ConfigError, MediaError, NetError, PlaylistError
@@ -827,7 +827,16 @@ def iter_segments_concurrent(
 def _join_media_url(base_url: str, uri: str) -> str:
     if uri.startswith(('http://', 'https://')):
         return uri
-    return urljoin(base_url, uri)
+    joined = urljoin(base_url, uri)
+    # Apple Music video media playlists sign the playlist URL with an accessKey
+    # query parameter and reference segments/init maps by relative filename.
+    # Keep that query on resolved relative resources (plain urljoin drops it).
+    base_query = urlsplit(base_url).query
+    if base_query:
+        parts = urlsplit(joined)
+        if not parts.query:
+            joined = urlunsplit((parts.scheme, parts.netloc, parts.path, base_query, parts.fragment))
+    return joined
 
 
 def download_and_decrypt_segments(
@@ -1252,6 +1261,8 @@ def download_and_decrypt_dual_hls(
     video_keys_by_uri: dict | None = None,
     audio_keys_by_uri: dict | None = None,
     headers: dict | None = None,
+    video_headers: dict | None = None,
+    audio_headers: dict | None = None,
     overwrite: bool = False,
     faststart: bool = True,
     concurrency: int = DEFAULT_CONCURRENCY,
@@ -1276,7 +1287,7 @@ def download_and_decrypt_dual_hls(
             video_iv or b'',
             video_base_url,
             video_tmp,
-            headers=headers,
+            headers=headers if video_headers is None else video_headers,
             keys_by_uri=video_keys_by_uri,
             overwrite=True,
             faststart=False,
@@ -1292,7 +1303,7 @@ def download_and_decrypt_dual_hls(
             audio_iv or b'',
             audio_base_url,
             audio_tmp,
-            headers=headers,
+            headers=headers if audio_headers is None else audio_headers,
             keys_by_uri=audio_keys_by_uri,
             overwrite=True,
             faststart=False,

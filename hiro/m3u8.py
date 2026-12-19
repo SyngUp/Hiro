@@ -441,8 +441,21 @@ class MasterPlaylist:
             candidates = [v for v in videos if v.height <= 1080]
         elif tier == '720p':
             candidates = [v for v in videos if v.height <= 720]
-        elif tier in ('480p', 'sd'):
+        elif tier == '480p':
             candidates = [v for v in videos if v.height <= 576]
+        elif tier == 'sd':
+            candidates = [v for v in videos if v.height <= 480]
+            if not candidates:
+                return None
+            return min(
+                candidates,
+                key=lambda v: (
+                    v.height,
+                    v.width,
+                    0 if v.is_avc else 1,
+                    v.bandwidth,
+                ),
+            )
         else:
             candidates = videos
         if not candidates:

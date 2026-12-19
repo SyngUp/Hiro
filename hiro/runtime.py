@@ -28,7 +28,7 @@ from .backends.port import (
     require_store_profile,
 )
 from .auth_types import SessionProfile
-from .errors import ConfigError, FpsError, LinkError, MediaError, PlaylistError, service_error_hint
+from .errors import CkcError, ConfigError, FpsError, LinkError, MediaError, PlaylistError, service_error_hint
 from .identity import normalize_android_user_agent
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
 from .media import TrackMetadata
@@ -41,7 +41,9 @@ from .alac_repair import (
 from .media_pipeline import (
     DEFAULT_CONCURRENCY,
     download_and_decrypt_classic,
+    download_and_decrypt_dual_hls,
     download_and_decrypt_segments,
+    finalize_m4a_file,
     resolve_muxer,
     segment_progress_context,
     validate_concurrency,
@@ -77,6 +79,8 @@ from .live import (
     request_developer_token,
     request_master_playlist,
     request_media_user_token,
+    request_webplayback_manifest,
+    WEBPLAYBACK_LICENSE_URL,
     resolve_catalog_tracks,
     resolve_song_metadata,
     select_variant,
@@ -96,6 +100,7 @@ from .radio import (
     parse_radio_media_playlist,
     record_radio_dual_stream,
     record_radio_stream,
+    request_radio_ckc,
     resolve_radio_playlist,
     validate_radio_duration,
     validate_radio_track_limit,
@@ -103,6 +108,7 @@ from .radio import (
     validate_subtitles_mode,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
+from .video_kd import derive_video_key
 from .session import (
     classify_session_failure,
     format_session_expired_guidance,
@@ -1225,9 +1231,11 @@ class Runtime:
             return chosen_quality, chosen_index, chosen_variant, urljoin(master_url, chosen_variant.uri)
 
         amd_retried = False
+        is_music_video = link.kind in ('music-video', 'music-videos')
+        effective_source = 'enhanced-hls' if is_music_video else normalized_source
         while True:
             session = ctx['session']
-            if normalized_source == 'subplayback':
+            if effective_source == 'subplayback':
                 cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
                 cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
                 cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
@@ -1239,7 +1247,6 @@ class Runtime:
                     and not seed_ctx.has_account_material
                     and seed_ctx.fallback_seed is None
                 )
-                is_music_video = link.kind in ('music-video', 'music-videos')
                 bootstrap_keybag = need_subkeybag and is_music_video
                 try:
                     doc, sbsync_packet = self._call_dispatch(
@@ -1329,13 +1336,62 @@ class Runtime:
                 master_url = request_master_playlist(
                     traced_http, developer_token, media_token, adam_id, self.user_agent,
                 )
-            except (FpsError, PlaylistError) as exc:
+            except PlaylistError as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None:
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                        continue
+                if is_music_video and normalized_source == 'subplayback':
+                    _log.warning(
+                        'video: enhanced-hls prefetch unavailable for id={} ({}); falling back to subplayback/classic',
+                        adam_id, exc,
+                    )
+                    effective_source = 'subplayback'
+                    continue
+                raise
+            except FpsError as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None:
                     if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                         continue
                 raise
-            chosen_quality, chosen_index, variant, variant_url = _select_from_master(master_url, {})
+            hls_headers = {'User-Agent': session.user_agent or self.user_agent, 'Accept': '*/*'}
+            cookies = getattr(session, 'cookies', None)
+            header_for = getattr(cookies, 'header_for', None)
+            if callable(header_for):
+                cookie_hdr = header_for(master_url)
+                if cookie_hdr:
+                    hls_headers['Cookie'] = cookie_hdr
+            if is_music_video:
+                response = traced_http(master_url, b'', hls_headers, 'GET')
+                if response.status != 200:
+                    raise PlaylistError('master playlist HTTP %d' % response.status)
+                master = playlist_mod.parse_master(response.text())
+                video_variant = master.select_video(video_quality)
+                if video_variant is None:
+                    if normalized_source == 'subplayback':
+                        _log.warning(
+                            'video: no HLS variant matches quality={} for id={}; falling back to subplayback/classic',
+                            video_quality, adam_id,
+                        )
+                        effective_source = 'subplayback'
+                        continue
+                    raise PlaylistError('no video variant matches the requested quality', quality=video_quality)
+                codec_tag, quality_tag = stream_template_tags(video_variant)
+                rank = stream_template_rank(video_variant, candidate_index=0)
+                return _PrefetchedTrackStream(
+                    quality=candidates[0],
+                    candidate_index=0,
+                    codec_tag=codec_tag,
+                    quality_tag=quality_tag,
+                    rank=rank,
+                    source=normalized_source,
+                    cdn_headers=hls_headers,
+                    master_url=master_url,
+                    variant=video_variant,
+                    variant_url=urljoin(master_url, video_variant.uri),
+                )
+            chosen_quality, chosen_index, variant, variant_url = _select_from_master(master_url, hls_headers)
             codec_tag, quality_tag = stream_template_tags(variant)
             rank = stream_template_rank(variant, candidate_index=chosen_index)
             return _PrefetchedTrackStream(
@@ -2014,6 +2070,185 @@ class Runtime:
             packet = subplayback_mod.consume_dispatch_sbsync()
         return doc, packet
 
+    def _execute_hls_music_video(
+        self,
+        ctx: dict,
+        *,
+        link: StoreLink,
+        adam_id: str,
+        quality: str,
+        video_quality: str,
+        target: Path,
+        overwrite: bool = False,
+        track_meta: CatalogTrack | None = None,
+        embed_metadata: bool = True,
+        outputs: MediaOutputs | None = None,
+        artwork_size: int = DEFAULT_ARTWORK_SIZE,
+        artwork_format: str = DEFAULT_ARTWORK_FORMAT,
+        faststart: bool = True,
+        concurrency: int = DEFAULT_CONCURRENCY,
+        target_resolver: Callable[[str, str, CatalogTrack | None], Path] | None = None,
+    ) -> dict:
+        """Download a music video from HLS (video variant + separate audio rendition)."""
+        traced_http = ctx['traced_http']
+        client = ctx['client']
+        session = ctx['session']
+        store_profile = ctx['store_profile']
+        outputs = outputs or _media_outputs(ctx)
+        outputs = outputs.enabled(lyrics=False, artwork=True, sidecars=False)
+        clock = getattr(self, 'clock', None)
+        saved_offset = getattr(clock, 'offset', None)
+        try:
+            developer_token = ctx.get('developer_token') or request_developer_token(
+                client, session, _LoggingHttpProxy(self.http),
+            )
+        finally:
+            if clock is not None and saved_offset is not None and hasattr(clock, 'offset'):
+                clock.offset = saved_offset
+        ctx['developer_token'] = developer_token
+        media_token = ctx.get('media_user_token') or request_media_user_token(
+            client, session, developer_token, self.clock.now(),
+        )
+        ctx['media_user_token'] = media_token
+        manifest = request_webplayback_manifest(
+            traced_http, developer_token, media_token, adam_id, self.user_agent,
+        )
+        master_url = manifest['hls_url']
+        key_server_url = manifest.get('key_server_url') or WEBPLAYBACK_LICENSE_URL
+        def _scoped_cdn_headers(target_url: str) -> dict[str, str]:
+            hdrs = {'User-Agent': session.user_agent or self.user_agent, 'Accept': '*/*'}
+            cookies = getattr(session, 'cookies', None)
+            header_for = getattr(cookies, 'header_for', None)
+            if callable(header_for):
+                cookie_hdr = header_for(target_url)
+                if cookie_hdr:
+                    hdrs['Cookie'] = cookie_hdr
+            return hdrs
+
+        master_headers = _scoped_cdn_headers(master_url)
+        response = traced_http(master_url, b'', master_headers, 'GET')
+        if response.status != 200:
+            raise PlaylistError('master playlist HTTP %d' % response.status)
+        master = playlist_mod.parse_master(response.text())
+        video_variant = master.select_video(video_quality)
+        if video_variant is None:
+            raise PlaylistError('no video variant matches the requested quality', quality=video_quality)
+        audio_rendition = master.select_audio_for(video_variant)
+        video_url = urljoin(master_url, video_variant.uri)
+        audio_url = urljoin(master_url, audio_rendition.uri) if audio_rendition and audio_rendition.uri else ''
+        video_headers = _scoped_cdn_headers(video_url)
+        audio_headers = _scoped_cdn_headers(audio_url) if audio_url else {}
+        _log.info(
+            'master: selected video {} ({} {} kbps){}',
+            video_quality,
+            video_variant.resolution or '', int(video_variant.bandwidth // 1000),
+            f' + audio {audio_rendition.group_id}' if audio_rendition is not None else '',
+        )
+        if not audio_url:
+            raise PlaylistError('music video HLS master has no separate audio rendition')
+        certificate, cert_info = self._ensure_run_certificate(ctx)
+        video_media, _video_info = _fetch_media_with_info(traced_http, video_url, headers=video_headers)
+        if video_media.key is None:
+            raise ConfigError('video media playlist has no key URI')
+
+        def _acquire_playlist_keys(media_playlist, label: str) -> tuple[dict[str, tuple[bytes, bytes]], list[str]]:
+            seen_uris: list[str] = []
+            for key_obj in (getattr(media_playlist, 'keys', ()) or (media_playlist.key,)):
+                if key_obj is not None and key_obj.uri and key_obj.uri not in seen_uris:
+                    seen_uris.append(key_obj.uri)
+            if not seen_uris:
+                raise ConfigError(f'{label} media playlist has no key URI')
+            keys_map: dict[str, tuple[bytes, bytes]] = {}
+            for uri in seen_uris:
+                material = request_radio_ckc(
+                    client, session, uri, certificate,
+                    key_server_url=key_server_url, station_id=adam_id,
+                )
+                content_key = material.key
+                if material.extended:
+                    if not material.extended_payload:
+                        raise ConfigError(f'{label} ExtendedCK payload is missing')
+                    content_key = derive_video_key(material.extended_payload)
+                keys_map[uri] = (content_key, material.iv)
+            _log.info('ckc: acquired {} content key(s) for {}', len(keys_map), label)
+            return keys_map, seen_uris
+
+        video_keys_by_uri, video_key_uris = _acquire_playlist_keys(video_media, 'video')
+        video_content_key, video_content_iv = video_keys_by_uri[video_media.key.uri]
+        audio_media, _audio_info = _fetch_media_with_info(traced_http, audio_url, headers=audio_headers)
+        if audio_media.key is None:
+            raise ConfigError('audio media playlist has no key URI')
+        audio_keys_by_uri, audio_key_uris = _acquire_playlist_keys(audio_media, 'audio')
+        audio_content_key, audio_content_iv = audio_keys_by_uri[audio_media.key.uri]
+        resolved_track = track_meta
+        if resolved_track is None and (embed_metadata or outputs.needs_artwork):
+            resolved_track = self._resolve_song_meta(ctx, link, adam_id)
+        merged_track = _merge_catalog_tracks(resolved_track, None)
+        media_meta, meta_info = self._prepare_media_metadata(
+            ctx, merged_track, link=link, adam_id=adam_id,
+            embed_metadata=embed_metadata, outputs=outputs,
+            artwork_size=artwork_size, artwork_format=artwork_format,
+        )
+        resolved_target = target
+        if target_resolver is not None:
+            codec_tag, quality_tag = stream_template_tags(video_variant)
+            resolved_target = target_resolver(codec_tag, quality_tag, merged_track)
+            resolved_target.parent.mkdir(parents=True, exist_ok=True)
+
+        path, info = download_and_decrypt_dual_hls(
+            traced_http,
+            video_media, video_url, video_content_key,
+            audio_media, audio_url, audio_content_key,
+            resolved_target,
+            video_headers=video_headers,
+            audio_headers=audio_headers,
+            video_iv=video_content_iv,
+            audio_iv=audio_content_iv,
+            video_keys_by_uri=video_keys_by_uri,
+            audio_keys_by_uri=audio_keys_by_uri,
+            overwrite=overwrite,
+            faststart=faststart,
+            concurrency=concurrency,
+            muxer=ctx.get('muxer_backend', 'python'),
+            ffmpeg_bin='ffmpeg',
+        )
+        if embed_metadata and media_meta is not None and not media_meta.is_empty():
+            finalize_m4a_file(path, metadata=media_meta, faststart=faststart, fsync=bool(ctx.get('fsync', True)))
+        ffmpeg_verified = None
+        if ctx.get('ffmpeg_verify', False):
+            ffmpeg_verified = _ffmpeg_decode_verify(path)
+        out_bytes = path.stat().st_size
+        audio_label = audio_rendition.group_id if audio_rendition is not None else ''
+        video_label = video_variant.resolution or video_quality
+        resolved_quality = f'{video_label}+{audio_label}' if audio_label else video_label
+        _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
+        return {
+            'source': ctx['normalized_source'],
+            'protocol': 'hls',
+            'link': link.to_dict(),
+            'quality': resolved_quality,
+            'video_quality': video_quality,
+            'variant': video_variant.resolution or video_variant.uri,
+            'key_uri': video_media.key.uri,
+            'key_uris': video_key_uris + audio_key_uris,
+            'output': str(path),
+            'bytes': out_bytes,
+            'metadata_applied': bool(meta_info['metadata_applied']),
+            'faststart': bool(info.get('faststart', faststart)),
+            'concurrency': concurrency,
+            'relogged_in': bool(ctx.get('relogged_in', False)),
+            'precheck': ctx.get('precheck'),
+            'verification': {
+                'ok': ffmpeg_verified is not False,
+                'warnings': ['ffmpeg decode verification failed'] if ffmpeg_verified is False else [],
+                'actual': {'bytes': out_bytes},
+            },
+            'ffmpeg_verified': ffmpeg_verified,
+            'control_requests': ctx['control_requests'],
+            'media_request_count': ctx['stats']['media_request_count'],
+            'fps_cert': cert_info,
+        }
+
     def _execute_single_track(
         self,
         ctx: dict,
@@ -2056,6 +2291,38 @@ class Runtime:
             )
             active_prefetched = None
             using_prefetched = cur_prefetched is not None
+            is_music_video = link.kind in ('music-video', 'music-videos')
+            if is_music_video:
+                try:
+                    return self._execute_hls_music_video(
+                        ctx,
+                        link=link,
+                        adam_id=adam_id,
+                        quality=quality,
+                        video_quality=video_quality,
+                        target=target,
+                        overwrite=overwrite,
+                        track_meta=track_meta,
+                        embed_metadata=embed_metadata,
+                        outputs=outputs,
+                        artwork_size=artwork_size,
+                        artwork_format=artwork_format,
+                        faststart=faststart,
+                        concurrency=concurrency,
+                        target_resolver=target_resolver,
+                    )
+                except (FpsError, PlaylistError) as exc:
+                    failure_info = classify_session_failure(error=exc)
+                    if failure_info is not None:
+                        if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                            continue
+                    if isinstance(exc, PlaylistError) and normalized_source == 'subplayback':
+                        _log.warning(
+                            'video: enhanced-hls unavailable for id={} ({}); falling back to subplayback/classic',
+                            adam_id, exc,
+                        )
+                    else:
+                        raise
             if normalized_source == 'subplayback':
                 seed_ctx = self.classic_seed_ctx
                 need_subkeybag = (
@@ -4394,16 +4661,20 @@ def _ffmpeg_decode_verify(path: Path) -> bool | None:
         return None
     try:
         completed = subprocess.run(
-            [ffmpeg, '-v', 'error', '-i', str(path), '-map', '0:a:0', '-f', 'null', '-'],
+            [ffmpeg, '-v', 'error', '-xerror', '-i', str(path),
+             '-map', '0:v:0?', '-map', '0:a:0?', '-f', 'null', '-'],
             capture_output=True,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - host dependent
         _log.warning('ffmpeg verify: failed to run ffmpeg: {}', exc)
         return None
-    if completed.returncode != 0:
-        stderr = completed.stderr.decode('utf-8', 'replace').strip().splitlines()
-        _log.warning('ffmpeg verify: decode errors: {}', stderr[0] if stderr else 'unknown')
+    stderr_lines = completed.stderr.decode('utf-8', 'replace').strip().splitlines()
+    if completed.returncode != 0 or stderr_lines:
+        _log.warning(
+            'ffmpeg verify: decode errors: {}',
+            stderr_lines[0] if stderr_lines else f'exit code {completed.returncode}',
+        )
         return False
     _log.info('ffmpeg verify: decoded cleanly ({})', path)
     return True
