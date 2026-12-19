@@ -1231,9 +1231,11 @@ class Runtime:
             return chosen_quality, chosen_index, chosen_variant, urljoin(master_url, chosen_variant.uri)
 
         amd_retried = False
+        is_music_video = link.kind in ('music-video', 'music-videos')
+        effective_source = 'enhanced-hls' if is_music_video else normalized_source
         while True:
             session = ctx['session']
-            if normalized_source == 'subplayback':
+            if effective_source == 'subplayback':
                 cdn_headers = {'User-Agent': session.user_agent or self.user_agent}
                 cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
                 cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
@@ -1245,7 +1247,6 @@ class Runtime:
                     and not seed_ctx.has_account_material
                     and seed_ctx.fallback_seed is None
                 )
-                is_music_video = link.kind in ('music-video', 'music-videos')
                 bootstrap_keybag = need_subkeybag and is_music_video
                 try:
                     doc, sbsync_packet = self._call_dispatch(
@@ -1335,13 +1336,62 @@ class Runtime:
                 master_url = request_master_playlist(
                     traced_http, developer_token, media_token, adam_id, self.user_agent,
                 )
-            except (FpsError, PlaylistError) as exc:
+            except PlaylistError as exc:
+                failure_info = classify_session_failure(error=exc)
+                if failure_info is not None:
+                    if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                        continue
+                if is_music_video and normalized_source == 'subplayback':
+                    _log.warning(
+                        'video: enhanced-hls prefetch unavailable for id={} ({}); falling back to subplayback/classic',
+                        adam_id, exc,
+                    )
+                    effective_source = 'subplayback'
+                    continue
+                raise
+            except FpsError as exc:
                 failure_info = classify_session_failure(error=exc)
                 if failure_info is not None:
                     if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
                         continue
                 raise
-            chosen_quality, chosen_index, variant, variant_url = _select_from_master(master_url, {})
+            hls_headers = {'User-Agent': session.user_agent or self.user_agent, 'Accept': '*/*'}
+            cookies = getattr(session, 'cookies', None)
+            header_for = getattr(cookies, 'header_for', None)
+            if callable(header_for):
+                cookie_hdr = header_for(master_url)
+                if cookie_hdr:
+                    hls_headers['Cookie'] = cookie_hdr
+            if is_music_video:
+                response = traced_http(master_url, b'', hls_headers, 'GET')
+                if response.status != 200:
+                    raise PlaylistError('master playlist HTTP %d' % response.status)
+                master = playlist_mod.parse_master(response.text())
+                video_variant = master.select_video(video_quality)
+                if video_variant is None:
+                    if normalized_source == 'subplayback':
+                        _log.warning(
+                            'video: no HLS variant matches quality={} for id={}; falling back to subplayback/classic',
+                            video_quality, adam_id,
+                        )
+                        effective_source = 'subplayback'
+                        continue
+                    raise PlaylistError('no video variant matches the requested quality', quality=video_quality)
+                codec_tag, quality_tag = stream_template_tags(video_variant)
+                rank = stream_template_rank(video_variant, candidate_index=0)
+                return _PrefetchedTrackStream(
+                    quality=candidates[0],
+                    candidate_index=0,
+                    codec_tag=codec_tag,
+                    quality_tag=quality_tag,
+                    rank=rank,
+                    source=normalized_source,
+                    cdn_headers=hls_headers,
+                    master_url=master_url,
+                    variant=video_variant,
+                    variant_url=urljoin(master_url, video_variant.uri),
+                )
+            chosen_quality, chosen_index, variant, variant_url = _select_from_master(master_url, hls_headers)
             codec_tag, quality_tag = stream_template_tags(variant)
             rank = stream_template_rank(variant, candidate_index=chosen_index)
             return _PrefetchedTrackStream(
@@ -2188,7 +2238,11 @@ class Runtime:
             'concurrency': concurrency,
             'relogged_in': bool(ctx.get('relogged_in', False)),
             'precheck': ctx.get('precheck'),
-            'verification': {'ok': True, 'warnings': [], 'actual': {'bytes': out_bytes}},
+            'verification': {
+                'ok': ffmpeg_verified is not False,
+                'warnings': ['ffmpeg decode verification failed'] if ffmpeg_verified is False else [],
+                'actual': {'bytes': out_bytes},
+            },
             'ffmpeg_verified': ffmpeg_verified,
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
@@ -2257,13 +2311,18 @@ class Runtime:
                         concurrency=concurrency,
                         target_resolver=target_resolver,
                     )
-                except PlaylistError as exc:
-                    if normalized_source != 'subplayback':
+                except (FpsError, PlaylistError) as exc:
+                    failure_info = classify_session_failure(error=exc)
+                    if failure_info is not None:
+                        if self._handle_session_expired(ctx, failure_info, source_error=exc, failed_session=session):
+                            continue
+                    if isinstance(exc, PlaylistError) and normalized_source == 'subplayback':
+                        _log.warning(
+                            'video: enhanced-hls unavailable for id={} ({}); falling back to subplayback/classic',
+                            adam_id, exc,
+                        )
+                    else:
                         raise
-                    _log.warning(
-                        'video: enhanced-hls unavailable for id={} ({}); falling back to subplayback/classic',
-                        adam_id, exc,
-                    )
             if normalized_source == 'subplayback':
                 seed_ctx = self.classic_seed_ctx
                 need_subkeybag = (

@@ -205,4 +205,6 @@ def derive_video_key(extended_payload: bytes) -> bytes:
             if (x >> (7 - bit)) & 1:
                 val ^= basis[bit]
         basis_lut[x] = val
+    if len(set(basis_lut)) != 256:
+        raise ValueError("extended payload basis is singular")
     return _extract_video_key(words, basis_lut)

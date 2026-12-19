@@ -507,7 +507,7 @@ def _resolve_master_for_track(
                 raise
             dispatch_meta = extract_dispatch_metadata(doc, adam_id)
         else:
-            cdn_headers = {}
+            cdn_headers = {'User-Agent': session.user_agent or runtime.user_agent, 'Accept': '*/*'}
             try:
                 clock = getattr(runtime, 'clock', None)
                 saved_offset = getattr(clock, 'offset', None)
@@ -937,6 +937,37 @@ def _run_inspect(
                     'master_url': master_url,
                     'selected_quality': quality,
                     'variants': serialized,
+                })
+            elif kind in ('music-video', 'music-videos') and any(v.is_video for v in master.variants):
+                selected_variant = master.select_video(video_quality)
+                if selected_variant is None:
+                    raise PlaylistError('no video variant matches the requested quality', quality=video_quality)
+                codec_tag, quality_tag = stream_template_tags(selected_variant)
+                rank = stream_template_rank(selected_variant, candidate_index=0)
+                item_kind = queue_kinds[pos - 1]
+                item_playlist_name = (queue_playlists[pos - 1] or None) if item_kind == 'playlist' else None
+                group_key = _dir_group_key(
+                    merged,
+                    item_kind,
+                    collection_index=queue_collection_indices[pos - 1],
+                    playlist_name=item_playlist_name,
+                )
+                pending_dry_run.append({
+                    'protocol': 'hls',
+                    'pos': pos,
+                    'track_link': track_link,
+                    'adam_id': adam_id,
+                    'kind': kind,
+                    'merged': merged,
+                    'title': title,
+                    'artist': artist,
+                    'album': album,
+                    'codec_tag': codec_tag,
+                    'quality_tag': quality_tag,
+                    'rank': rank,
+                    'group_key': group_key,
+                    'effective_quality': video_quality,
+                    'selected_variant': selected_variant,
                 })
             else:
                 selected_variant = None
