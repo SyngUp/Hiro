@@ -108,7 +108,7 @@ from .radio import (
     validate_subtitles_mode,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
-from .video_hls import decrypt_video_segments, derive_video_key_from_payload
+from .video_kd import derive_video_key
 from .session import (
     classify_session_failure,
     format_session_expired_guidance,
@@ -2066,12 +2066,18 @@ class Runtime:
         )
         master_url = manifest['hls_url']
         key_server_url = manifest.get('key_server_url') or WEBPLAYBACK_LICENSE_URL
-        cdn_headers = {'User-Agent': session.user_agent or self.user_agent, 'Accept': '*/*'}
-        cookies_list = getattr(getattr(session, 'cookies', None), 'cookies', ()) or ()
-        cookie_hdr = '; '.join(f'{c.name}={c.value}' for c in cookies_list)
-        if cookie_hdr:
-            cdn_headers['Cookie'] = cookie_hdr
-        response = traced_http(master_url, b'', dict(cdn_headers), 'GET')
+        def _scoped_cdn_headers(target_url: str) -> dict[str, str]:
+            hdrs = {'User-Agent': session.user_agent or self.user_agent, 'Accept': '*/*'}
+            cookies = getattr(session, 'cookies', None)
+            header_for = getattr(cookies, 'header_for', None)
+            if callable(header_for):
+                cookie_hdr = header_for(target_url)
+                if cookie_hdr:
+                    hdrs['Cookie'] = cookie_hdr
+            return hdrs
+
+        master_headers = _scoped_cdn_headers(master_url)
+        response = traced_http(master_url, b'', master_headers, 'GET')
         if response.status != 200:
             raise PlaylistError('master playlist HTTP %d' % response.status)
         master = playlist_mod.parse_master(response.text())
@@ -2081,30 +2087,49 @@ class Runtime:
         audio_rendition = master.select_audio_for(video_variant)
         video_url = urljoin(master_url, video_variant.uri)
         audio_url = urljoin(master_url, audio_rendition.uri) if audio_rendition and audio_rendition.uri else ''
+        video_headers = _scoped_cdn_headers(video_url)
+        audio_headers = _scoped_cdn_headers(audio_url) if audio_url else {}
         _log.info(
             'master: selected video {} ({} {} kbps){}',
             video_quality,
             video_variant.resolution or '', int(video_variant.bandwidth // 1000),
             f' + audio {audio_rendition.group_id}' if audio_rendition is not None else '',
         )
-        video_media, _video_info = _fetch_media_with_info(traced_http, video_url, headers=cdn_headers)
+        video_media, _video_info = _fetch_media_with_info(traced_http, video_url, headers=video_headers)
         if video_media.key is None:
             raise ConfigError('video media playlist has no key URI')
-        video_material = request_radio_ckc(
-            client, session, video_media.key.uri, certificate,
-            key_server_url=key_server_url, station_id=adam_id,
-        )
-        _log.info('ckc: acquired video content key')
+
+        def _acquire_playlist_keys(media_playlist, label: str) -> tuple[dict[str, tuple[bytes, bytes]], list[str]]:
+            seen_uris: list[str] = []
+            for key_obj in (getattr(media_playlist, 'keys', ()) or (media_playlist.key,)):
+                if key_obj is not None and key_obj.uri and key_obj.uri not in seen_uris:
+                    seen_uris.append(key_obj.uri)
+            if not seen_uris:
+                raise ConfigError(f'{label} media playlist has no key URI')
+            keys_map: dict[str, tuple[bytes, bytes]] = {}
+            for uri in seen_uris:
+                material = request_radio_ckc(
+                    client, session, uri, certificate,
+                    key_server_url=key_server_url, station_id=adam_id,
+                )
+                content_key = material.key
+                if material.extended:
+                    if not material.extended_payload:
+                        raise ConfigError(f'{label} ExtendedCK payload is missing')
+                    content_key = derive_video_key(material.extended_payload)
+                keys_map[uri] = (content_key, material.iv)
+            _log.info('ckc: acquired {} content key(s) for {}', len(keys_map), label)
+            return keys_map, seen_uris
+
+        video_keys_by_uri, video_key_uris = _acquire_playlist_keys(video_media, 'video')
+        video_content_key, video_content_iv = video_keys_by_uri[video_media.key.uri]
         if not audio_url:
             raise ConfigError('music video HLS master has no separate audio rendition')
-        audio_media, _audio_info = _fetch_media_with_info(traced_http, audio_url, headers=cdn_headers)
+        audio_media, _audio_info = _fetch_media_with_info(traced_http, audio_url, headers=audio_headers)
         if audio_media.key is None:
             raise ConfigError('audio media playlist has no key URI')
-        audio_material = request_radio_ckc(
-            client, session, audio_media.key.uri, certificate,
-            key_server_url=key_server_url, station_id=adam_id,
-        )
-        _log.info('ckc: acquired audio content key')
+        audio_keys_by_uri, audio_key_uris = _acquire_playlist_keys(audio_media, 'audio')
+        audio_content_key, audio_content_iv = audio_keys_by_uri[audio_media.key.uri]
         resolved_track = track_meta
         if resolved_track is None and (embed_metadata or outputs.needs_artwork):
             resolved_track = self._resolve_song_meta(ctx, link, adam_id)
@@ -2119,35 +2144,23 @@ class Runtime:
             codec_tag, quality_tag = stream_template_tags(video_variant)
             resolved_target = target_resolver(codec_tag, quality_tag, merged_track)
             resolved_target.parent.mkdir(parents=True, exist_ok=True)
-        video_content_key = video_material.key
-        if video_material.extended:
-            if not video_material.extended_payload:
-                raise ConfigError('video ExtendedCK payload is missing')
-            video_content_key = derive_video_key_from_payload(video_material.extended_payload)
-            _log.info('video: derived AES key from ExtendedCK payload')
-        _log.info('video: using pure-Python NfcR cbcs decryptor')
-
-        def _decrypt_video_segments(segments):
-            return decrypt_video_segments(
-                segments,
-                content_key=video_content_key,
-                content_iv=video_material.iv,
-            )
 
         path, info = download_and_decrypt_dual_hls(
             traced_http,
-            video_media, video_url, video_content_key or b'',
-            audio_media, audio_url, audio_material.key,
+            video_media, video_url, video_content_key,
+            audio_media, audio_url, audio_content_key,
             resolved_target,
-            headers=cdn_headers,
-            video_iv=video_material.iv,
-            audio_iv=audio_material.iv,
+            video_headers=video_headers,
+            audio_headers=audio_headers,
+            video_iv=video_content_iv,
+            audio_iv=audio_content_iv,
+            video_keys_by_uri=video_keys_by_uri,
+            audio_keys_by_uri=audio_keys_by_uri,
             overwrite=overwrite,
             faststart=faststart,
             concurrency=concurrency,
             muxer=ctx.get('muxer_backend', 'python'),
             ffmpeg_bin='ffmpeg',
-            video_decryptor=_decrypt_video_segments,
         )
         if embed_metadata and media_meta is not None and not media_meta.is_empty():
             finalize_m4a_file(path, metadata=media_meta, faststart=faststart, fsync=bool(ctx.get('fsync', True)))
@@ -2155,16 +2168,19 @@ class Runtime:
         if ctx.get('ffmpeg_verify', False):
             ffmpeg_verified = _ffmpeg_decode_verify(path)
         out_bytes = path.stat().st_size
+        audio_label = audio_rendition.group_id if audio_rendition is not None else ''
+        video_label = video_variant.resolution or video_quality
+        resolved_quality = f'{video_label}+{audio_label}' if audio_label else video_label
         _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
             'source': ctx['normalized_source'],
             'protocol': 'hls',
             'link': link.to_dict(),
-            'quality': quality,
+            'quality': resolved_quality,
             'video_quality': video_quality,
             'variant': video_variant.resolution or video_variant.uri,
             'key_uri': video_media.key.uri,
-            'key_uris': [video_media.key.uri, audio_media.key.uri],
+            'key_uris': video_key_uris + audio_key_uris,
             'output': str(path),
             'bytes': out_bytes,
             'metadata_applied': bool(meta_info['metadata_applied']),

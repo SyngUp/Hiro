@@ -835,10 +835,24 @@ def _extract_radio_license_ckc(reply: dict[str, Any], fmt: str) -> bytes:
 
     status_val = entry.get("status")
     if isinstance(status_val, bool) or status_val not in (0, None):
+        failure_type = entry.get("failureType")
+        raw_dialog = entry.get("dialog")
+        dialog: dict[str, Any] = raw_dialog if isinstance(raw_dialog, dict) else {}
+        message = str(entry.get("customerMessage") or dialog.get("message") or "").strip()
+        err_parts = [f"status={status_val}"]
+        if entry.get("errorCode") is not None:
+            err_parts.append(f"code={entry.get('errorCode')}")
+        if failure_type not in (None, ""):
+            err_parts.append(f"failureType={failure_type}")
+        detail = f"radio streaming-key-delivery rejected the SPC ({', '.join(err_parts)})"
+        if message:
+            detail = f"{detail}: {message}"
         raise FpsError(
-            "radio streaming-key-delivery rejected the SPC",
+            detail,
             status=status_val,
             code=entry.get("errorCode"),
+            failure_type=failure_type,
+            customer_message=message or None,
         )
     encoded = entry.get("license") or entry.get("ckc")
     if not isinstance(encoded, str) or not encoded.strip():
@@ -904,19 +918,21 @@ def request_radio_ckc(
             anti_replay_seed=materials.anti_replay_seed,
             sk=materials.sk,
         )
-    except CkcError:
+    except CkcError as unwrap_error:
         # Video key URIs (c0/c1) carry an ExtendedCK block rather than the v1
-        # EncryptedCK slab. Validate it here; sample decryption for those
-        # tracks goes through the lifted video VM using the key URI.
-        slabs = ckc_mod.decrypt_ckc_slabs(
-            message,
-            r1=materials.r1,
-            anti_replay_seed=materials.anti_replay_seed,
-        )
-        meta = ckc_mod.inspect_ckc_slabs(slabs)
+        # EncryptedCK slab; leave audio/non-extended CkcErrors untouched.
+        try:
+            slabs = ckc_mod.decrypt_ckc_slabs(
+                message,
+                r1=materials.r1,
+                anti_replay_seed=materials.anti_replay_seed,
+            )
+            meta = ckc_mod.inspect_ckc_slabs(slabs)
+        except CkcError:
+            raise unwrap_error from None
         ext = meta.extended_ck
         if ext is None:
-            raise
+            raise unwrap_error
         extended_payload = ckc_mod.decrypt_extended_blob_payload(ext, materials.sk)
         return KeyMaterial(
             key=b"",
