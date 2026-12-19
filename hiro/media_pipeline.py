@@ -1244,6 +1244,82 @@ def mux_av_tracks(
     return target
 
 
+def _download_segments_raw(
+    http,
+    media,
+    base_url: str,
+    headers: dict | None = None,
+    *,
+    concurrency: int = DEFAULT_CONCURRENCY,
+    segment_retries: int = DEFAULT_SEGMENT_RETRIES,
+    segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
+    sleep_fn=time.sleep,
+) -> tuple[bytes, list[bytes]]:
+    """Download an HLS init segment and all media segments without decrypting."""
+    workers = validate_concurrency(concurrency)
+    init_bytes = b''
+    if media.map_uri:
+        map_range = playlist_mod.parse_range(media.map_range) if getattr(media, 'map_range', '') else None
+        init_bytes = _fetch_range_with_retry(
+            http,
+            _join_media_url(base_url, media.map_uri),
+            headers,
+            map_range,
+            label='init segment',
+            retries=segment_retries,
+            backoff_base=segment_backoff,
+            sleep_fn=sleep_fn,
+        )
+    parts = getattr(media, 'parts', ()) or tuple(playlist_mod.MediaPart(uri=uri) for uri in media.segments)
+
+    def _fetch_part(idx: int, part) -> bytes:
+        byte_range = (part.offset, part.length) if getattr(part, 'ranged', False) else None
+        return _fetch_range_with_retry(
+            http,
+            _join_media_url(base_url, part.uri),
+            headers,
+            byte_range,
+            label=f'segment {idx}',
+            retries=segment_retries,
+            backoff_base=segment_backoff,
+            sleep_fn=sleep_fn,
+        )
+
+    bodies = list(iter_segments_concurrent(parts, _fetch_part, concurrency=workers))
+    return init_bytes, bodies
+
+
+def _write_decrypted_segment_list(
+    path,
+    init: bytes,
+    plain_segments,
+    *,
+    overwrite: bool = False,
+    fsync: bool = True,
+) -> Path:
+    """Write init + already-decrypted fMP4 segments to ``path`` atomically."""
+    target = Path(path)
+    _check_output_target(target, overwrite=overwrite)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = part_path_for(target)
+    init_out = strip_protection(init)
+    delta = len(init_out) - len(init)
+    try:
+        with part.open('wb') as handle:
+            handle.write(init_out)
+            for segment in plain_segments:
+                plain = _shift_segment_base_offsets(segment, delta) if delta else segment
+                handle.write(plain)
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
+        _commit_part(part, target, overwrite=overwrite)
+    except BaseException:
+        _cleanup_part(part)
+        raise
+    return target
+
+
 def download_and_decrypt_dual_hls(
     http,
     video_media,
@@ -1266,6 +1342,7 @@ def download_and_decrypt_dual_hls(
     segment_backoff: float = DEFAULT_SEGMENT_BACKOFF,
     ffmpeg_bin: str = 'ffmpeg',
     muxer: str = 'python',
+    video_decryptor=None,
     sleep_fn=time.sleep,
 ) -> tuple[Path, dict]:
     """Download and decrypt separate HLS video and audio tracks with cbcs, then mux into one MP4."""
@@ -1276,22 +1353,47 @@ def download_and_decrypt_dual_hls(
         tmp_root = Path(tmp_dir)
         video_tmp = tmp_root / 'video.mp4'
         audio_tmp = tmp_root / 'audio.m4a'
-        download_and_decrypt_segments(
-            http,
-            video_media,
-            video_key,
-            video_iv or b'',
-            video_base_url,
-            video_tmp,
-            headers=headers,
-            keys_by_uri=video_keys_by_uri,
-            overwrite=True,
-            faststart=False,
-            concurrency=concurrency,
-            segment_retries=segment_retries,
-            segment_backoff=segment_backoff,
-            sleep_fn=sleep_fn,
-        )
+        if video_decryptor is not None:
+            video_init, raw_video_segments = _download_segments_raw(
+                http,
+                video_media,
+                video_base_url,
+                headers=headers,
+                concurrency=concurrency,
+                segment_retries=segment_retries,
+                segment_backoff=segment_backoff,
+                sleep_fn=sleep_fn,
+            )
+            plain_video_segments = video_decryptor(raw_video_segments)
+            if len(plain_video_segments) != len(raw_video_segments):
+                raise MediaError(
+                    'video decryptor returned a different segment count',
+                    expected=len(raw_video_segments),
+                    actual=len(plain_video_segments),
+                )
+            _write_decrypted_segment_list(
+                video_tmp,
+                video_init,
+                plain_video_segments,
+                overwrite=True,
+            )
+        else:
+            download_and_decrypt_segments(
+                http,
+                video_media,
+                video_key,
+                video_iv or b'',
+                video_base_url,
+                video_tmp,
+                headers=headers,
+                keys_by_uri=video_keys_by_uri,
+                overwrite=True,
+                faststart=False,
+                concurrency=concurrency,
+                segment_retries=segment_retries,
+                segment_backoff=segment_backoff,
+                sleep_fn=sleep_fn,
+            )
         download_and_decrypt_segments(
             http,
             audio_media,

@@ -20,7 +20,7 @@ from urllib.parse import urlencode, urljoin, urlparse
 from . import ckc as ckc_mod
 from . import m3u8 as playlist_mod
 from . import spc as spc_mod
-from .errors import ConfigError, FpsError, LinkError, MediaError, PlaylistError
+from .errors import CkcError, ConfigError, FpsError, LinkError, MediaError, PlaylistError
 from .live import (
     AMP_API_HOST,
     BUNDLE_VERSION,
@@ -897,12 +897,33 @@ def request_radio_ckc(
         reply = _decode_json_body(response.body, stage_label="radio streaming-key-delivery")
         blob = _extract_radio_license_ckc(reply, fmt)
     message = ckc_mod.parse_ckc(blob)
-    unwrapped = ckc_mod.unwrap_ckc(
-        message,
-        r1=materials.r1,
-        anti_replay_seed=materials.anti_replay_seed,
-        sk=materials.sk,
-    )
+    try:
+        unwrapped = ckc_mod.unwrap_ckc(
+            message,
+            r1=materials.r1,
+            anti_replay_seed=materials.anti_replay_seed,
+            sk=materials.sk,
+        )
+    except CkcError:
+        # Video key URIs (c0/c1) carry an ExtendedCK block rather than the v1
+        # EncryptedCK slab. Validate it here; sample decryption for those
+        # tracks goes through the lifted video VM using the key URI.
+        slabs = ckc_mod.decrypt_ckc_slabs(
+            message,
+            r1=materials.r1,
+            anti_replay_seed=materials.anti_replay_seed,
+        )
+        meta = ckc_mod.inspect_ckc_slabs(slabs)
+        ext = meta.extended_ck
+        if ext is None:
+            raise
+        return KeyMaterial(
+            key=b"",
+            iv=ext.content_iv,
+            key_uri=key_uri,
+            ckc_bytes=blob,
+            extended=True,
+        )
     return KeyMaterial(key=unwrapped.key, iv=unwrapped.iv, key_uri=key_uri, ckc_bytes=blob)
 
 

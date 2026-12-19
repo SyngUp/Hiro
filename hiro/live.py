@@ -341,6 +341,8 @@ class KeyMaterial:
     iv: bytes
     key_uri: str
     ckc_bytes: bytes
+    extended: bool = False
+    extended_payload: bytes | None = None
 
 
 DEFAULT_API_TOKEN_SIGNED_HEADERS: tuple[str, ...] = (

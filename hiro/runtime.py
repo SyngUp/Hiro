@@ -108,6 +108,7 @@ from .radio import (
     validate_subtitles_mode,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
+from .video_hls import decrypt_video_segments, resolve_video_session_dir
 from .session import (
     classify_session_failure,
     format_session_expired_guidance,
@@ -2118,9 +2119,20 @@ class Runtime:
             codec_tag, quality_tag = stream_template_tags(video_variant)
             resolved_target = target_resolver(codec_tag, quality_tag, merged_track)
             resolved_target.parent.mkdir(parents=True, exist_ok=True)
+        video_session = resolve_video_session_dir(self.state_dir)
+        _log.info('video: using pure-Python lifted VM session {}', video_session)
+
+        def _decrypt_video_segments(segments):
+            return decrypt_video_segments(
+                segments,
+                session_dir=video_session,
+                adam_id=adam_id,
+                key_uri=video_media.key.uri,
+            )
+
         path, info = download_and_decrypt_dual_hls(
             traced_http,
-            video_media, video_url, video_material.key,
+            video_media, video_url, video_material.key or b'',
             audio_media, audio_url, audio_material.key,
             resolved_target,
             headers=cdn_headers,
@@ -2131,6 +2143,7 @@ class Runtime:
             concurrency=concurrency,
             muxer=ctx.get('muxer_backend', 'python'),
             ffmpeg_bin='ffmpeg',
+            video_decryptor=_decrypt_video_segments,
         )
         if embed_metadata and media_meta is not None and not media_meta.is_empty():
             finalize_m4a_file(path, metadata=media_meta, faststart=faststart, fsync=bool(ctx.get('fsync', True)))
@@ -4556,16 +4569,20 @@ def _ffmpeg_decode_verify(path: Path) -> bool | None:
         return None
     try:
         completed = subprocess.run(
-            [ffmpeg, '-v', 'error', '-i', str(path), '-map', '0:a:0', '-f', 'null', '-'],
+            [ffmpeg, '-v', 'error', '-xerror', '-i', str(path),
+             '-map', '0:v:0?', '-map', '0:a:0?', '-f', 'null', '-'],
             capture_output=True,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - host dependent
         _log.warning('ffmpeg verify: failed to run ffmpeg: {}', exc)
         return None
-    if completed.returncode != 0:
-        stderr = completed.stderr.decode('utf-8', 'replace').strip().splitlines()
-        _log.warning('ffmpeg verify: decode errors: {}', stderr[0] if stderr else 'unknown')
+    stderr_lines = completed.stderr.decode('utf-8', 'replace').strip().splitlines()
+    if completed.returncode != 0 or stderr_lines:
+        _log.warning(
+            'ffmpeg verify: decode errors: {}',
+            stderr_lines[0] if stderr_lines else f'exit code {completed.returncode}',
+        )
         return False
     _log.info('ffmpeg verify: decoded cleanly ({})', path)
     return True
