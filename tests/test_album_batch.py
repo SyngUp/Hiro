@@ -610,12 +610,19 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             rt = self._make_runtime(root, BatchMockWorld())
             template = '{title} {tag} {codec}'
             stdout = io.StringIO()
-            with patch.object(Runtime, 'create', return_value=rt), contextlib.redirect_stdout(stdout):
+            with patch.object(Runtime, 'create', return_value=rt), \
+                 patch('hiro.cli.request_developer_token', return_value='dev-tok'), \
+                 patch('hiro.cli.request_media_user_token', return_value='mut-tok'), \
+                 patch('hiro.cli.request_master_playlist', side_effect=PlaylistError('no hls')), \
+                 contextlib.redirect_stdout(stdout):
                 rc = cli.main(['run', *urls, '-o', tmp, '--state', str(root / 'state'),
                                '--name-template', template, '--dry-run'])
             self.assertEqual(rc, 0)
             planned = json.loads(stdout.getvalue())['tracks']
-            result = rt.run_batch(urls, out=tmp, name_template=template, skip_precheck=True)
+            with patch('hiro.runtime.request_developer_token', return_value='dev-tok'), \
+                 patch('hiro.runtime.request_media_user_token', return_value='mut-tok'), \
+                 patch('hiro.runtime.request_webplayback_manifest', side_effect=PlaylistError('no hls')):
+                result = rt.run_batch(urls, out=tmp, name_template=template, skip_precheck=True)
             self.assertEqual(result['failed'], [])
             for tracks in (planned, result['succeeded']):
                 self.assertEqual([Path(t['output']).name for t in tracks],

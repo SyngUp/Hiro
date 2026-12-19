@@ -2046,7 +2046,6 @@ class Runtime:
         store_profile = ctx['store_profile']
         outputs = outputs or _media_outputs(ctx)
         outputs = outputs.enabled(lyrics=False, artwork=True, sidecars=False)
-        certificate, cert_info = self._ensure_run_certificate(ctx)
         clock = getattr(self, 'clock', None)
         saved_offset = getattr(clock, 'offset', None)
         try:
@@ -2095,6 +2094,9 @@ class Runtime:
             video_variant.resolution or '', int(video_variant.bandwidth // 1000),
             f' + audio {audio_rendition.group_id}' if audio_rendition is not None else '',
         )
+        if not audio_url:
+            raise PlaylistError('music video HLS master has no separate audio rendition')
+        certificate, cert_info = self._ensure_run_certificate(ctx)
         video_media, _video_info = _fetch_media_with_info(traced_http, video_url, headers=video_headers)
         if video_media.key is None:
             raise ConfigError('video media playlist has no key URI')
@@ -2123,8 +2125,6 @@ class Runtime:
 
         video_keys_by_uri, video_key_uris = _acquire_playlist_keys(video_media, 'video')
         video_content_key, video_content_iv = video_keys_by_uri[video_media.key.uri]
-        if not audio_url:
-            raise ConfigError('music video HLS master has no separate audio rendition')
         audio_media, _audio_info = _fetch_media_with_info(traced_http, audio_url, headers=audio_headers)
         if audio_media.key is None:
             raise ConfigError('audio media playlist has no key URI')
@@ -2237,24 +2237,33 @@ class Runtime:
             )
             active_prefetched = None
             using_prefetched = cur_prefetched is not None
-            if normalized_source == 'enhanced-hls' and link.kind in ('music-video', 'music-videos'):
-                return self._execute_hls_music_video(
-                    ctx,
-                    link=link,
-                    adam_id=adam_id,
-                    quality=quality,
-                    video_quality=video_quality,
-                    target=target,
-                    overwrite=overwrite,
-                    track_meta=track_meta,
-                    embed_metadata=embed_metadata,
-                    outputs=outputs,
-                    artwork_size=artwork_size,
-                    artwork_format=artwork_format,
-                    faststart=faststart,
-                    concurrency=concurrency,
-                    target_resolver=target_resolver,
-                )
+            is_music_video = link.kind in ('music-video', 'music-videos')
+            if is_music_video:
+                try:
+                    return self._execute_hls_music_video(
+                        ctx,
+                        link=link,
+                        adam_id=adam_id,
+                        quality=quality,
+                        video_quality=video_quality,
+                        target=target,
+                        overwrite=overwrite,
+                        track_meta=track_meta,
+                        embed_metadata=embed_metadata,
+                        outputs=outputs,
+                        artwork_size=artwork_size,
+                        artwork_format=artwork_format,
+                        faststart=faststart,
+                        concurrency=concurrency,
+                        target_resolver=target_resolver,
+                    )
+                except PlaylistError as exc:
+                    if normalized_source != 'subplayback':
+                        raise
+                    _log.warning(
+                        'video: enhanced-hls unavailable for id={} ({}); falling back to subplayback/classic',
+                        adam_id, exc,
+                    )
             if normalized_source == 'subplayback':
                 seed_ctx = self.classic_seed_ctx
                 need_subkeybag = (
