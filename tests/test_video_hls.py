@@ -83,11 +83,11 @@ class VideoHlsBridgeTests(unittest.TestCase):
         with mock.patch.object(video_hls, "_load_misuzu_video_hls", return_value=FakeModule):
             out = video_hls.decrypt_video_segments(
                 [seg],
-                session_dir="/tmp/session",
-                adam_id="1718892420",
-                key_uri="skd://itunes.apple.com/p828454411/c0",
+                content_key=bytes([7] * 16),
+                content_iv=bytes([9] * 16),
             )
-        self.assertEqual(seen["kwargs"]["adam_id"], "1718892420")
+        self.assertEqual(seen["kwargs"]["content_key"], bytes([7] * 16))
+        self.assertEqual(seen["kwargs"]["content_iv"], bytes([9] * 16))
         self.assertEqual(seen["samples"][0][1], ((4, 16),))
         records = video_hls.extract_segment_samples(out[0])
         self.assertEqual(records[0][2], b"A" * 20)

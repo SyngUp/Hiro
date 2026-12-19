@@ -108,7 +108,7 @@ from .radio import (
     validate_subtitles_mode,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
-from .video_hls import decrypt_video_segments, resolve_video_session_dir
+from .video_hls import decrypt_video_segments
 from .session import (
     classify_session_failure,
     format_session_expired_guidance,
@@ -2119,15 +2119,12 @@ class Runtime:
             codec_tag, quality_tag = stream_template_tags(video_variant)
             resolved_target = target_resolver(codec_tag, quality_tag, merged_track)
             resolved_target.parent.mkdir(parents=True, exist_ok=True)
-        video_session = resolve_video_session_dir(self.state_dir)
-        _log.info('video: using pure-Python lifted VM session {}', video_session)
+        _log.info('video: using pure-Python NfcR cbcs decryptor')
 
         def _decrypt_video_segments(segments):
             return decrypt_video_segments(
                 segments,
-                session_dir=video_session,
-                adam_id=adam_id,
-                key_uri=video_media.key.uri,
+                content_iv=video_material.iv,
             )
 
         path, info = download_and_decrypt_dual_hls(

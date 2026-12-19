@@ -1,10 +1,10 @@
-"""Pure-Python HLS music-video sample decryption using Misuzu's lifted video VM.
+"""Pure-Python HLS music-video sample decryption using Misuzu's NfcR codec.
 
 The video track of Apple Music HLS MVs uses FairPlay ExtendedCK/CBCS.  Misuzu
-provides the pure-Python lifted VM that derives the NfcR context and decrypts
-prepared NAL buffers; this module parses the fMP4 ``senc``/``trun`` metadata,
-maps each sample's protected ranges through that VM, and scatters the plaintext
-back into the original segments.
+provides the pure-Python NfcR AES-128-CBC/cbcs implementation; this module
+parses the fMP4 ``senc``/``trun`` metadata, decrypts each sample's protected
+ranges with that codec, and scatters the plaintext back into the original
+segments.
 """
 from __future__ import annotations
 
@@ -135,15 +135,18 @@ def resolve_video_session_dir(state_dir=None) -> Path:
 def decrypt_video_segments(
     segments,
     *,
-    session_dir,
-    adam_id: str,
-    key_uri: str,
+    content_key=None,
+    content_iv=None,
+    session_dir=None,
+    adam_id=None,
+    key_uri=None,
     data_dir=None,
     runtime_dir=None,
     resume_snapshot=None,
     log_path=None,
 ) -> list[bytes]:
-    """Decrypt all video samples in ``segments`` with the lifted pure-Python VM."""
+    """Decrypt all video samples in ``segments`` with Misuzu's pure-Python NfcR codec."""
+    del session_dir, adam_id, key_uri, data_dir, runtime_dir, resume_snapshot, log_path
     raw_segments = [bytes(segment) for segment in segments]
     if not raw_segments:
         return []
@@ -156,36 +159,29 @@ def decrypt_video_segments(
     module = _load_misuzu_video_hls()
     parsed = []
     samples = []
-    for segment_index, segment in enumerate(raw_segments):
+    for segment in raw_segments:
         records = extract_segment_samples(segment)
         parsed.append(records)
         for _offset, _size, sample, subsamples in records:
             samples.append(module.HlsSample(sample, subsamples))
     if not samples:
         return raw_segments
-    if data_dir is None:
-        data_dir = os.environ.get("HIRO_VIDEO_VM_DATA")
-    if runtime_dir is None:
-        runtime_dir = os.environ.get("HIRO_VIDEO_VM_RUNTIME")
-    if resume_snapshot is None:
-        resume_snapshot = os.environ.get("HIRO_VIDEO_VM_SNAPSHOT")
-    if log_path is None:
-        log_path = os.environ.get("HIRO_VIDEO_VM_LOG")
-    workers_env = os.environ.get("HIRO_VIDEO_VM_WORKERS") or os.environ.get("MISUZU_VIDEO_HLS_WORKERS")
+    if content_key is None:
+        env_key = os.environ.get("HIRO_VIDEO_NFC_KEY")
+        if env_key:
+            content_key = bytes.fromhex(env_key)
+    if content_iv is None:
+        env_iv = os.environ.get("HIRO_VIDEO_NFC_IV")
+        if env_iv:
+            content_iv = bytes.fromhex(env_iv)
     plain_samples = module.decrypt_hls_samples(
         samples,
-        session_dir=session_dir,
-        adam_id=str(adam_id),
-        key_uri=key_uri,
-        data_dir=data_dir,
-        runtime_dir=runtime_dir,
-        resume_snapshot=resume_snapshot,
-        log_path=log_path,
-        workers=int(workers_env) if workers_env else None,
+        content_key=content_key,
+        content_iv=content_iv,
     )
     if len(plain_samples) != len(samples):
         raise MediaError(
-            "video VM returned a different sample count",
+            "video decryptor returned a different sample count",
             expected=len(samples),
             actual=len(plain_samples),
         )
@@ -198,7 +194,7 @@ def decrypt_video_segments(
             cursor += 1
             if len(plain) != size:
                 raise MediaError(
-                    "video VM returned a different sample size",
+                    "video decryptor returned a different sample size",
                     offset=offset,
                     expected=size,
                     actual=len(plain),
