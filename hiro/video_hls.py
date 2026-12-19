@@ -20,6 +20,7 @@ from .media_pipeline import parse_segment_fragments
 __all__ = [
     "extract_segment_samples",
     "decrypt_video_segments",
+    "derive_video_key_from_payload",
     "resolve_video_session_dir",
 ]
 
@@ -108,6 +109,32 @@ def _load_misuzu_video_hls():
             "Misuzu is required for pure-Python HLS music-video decryption "
             "(install Misuzu or set HIRO_MISUZU_PATH)",
         ) from first_error
+
+
+def _load_misuzu_video_kd():
+    try:
+        from misuzu import video_kd_fast as module
+        return module
+    except ImportError as first_error:
+        extra = os.environ.get("HIRO_MISUZU_PATH")
+        if extra:
+            if extra not in sys.path:
+                sys.path.insert(0, extra)
+            try:
+                from misuzu import video_kd_fast as module
+                return module
+            except ImportError:
+                pass
+        raise ConfigError(
+            "Misuzu is required for pure-Python HLS music-video key derivation "
+            "(install Misuzu or set HIRO_MISUZU_PATH)",
+        ) from first_error
+
+
+def derive_video_key_from_payload(extended_payload: bytes) -> bytes:
+    """Derive the 16-byte HLS video AES key from a 448-byte ExtendedCK payload."""
+    module = _load_misuzu_video_kd()
+    return module.derive_video_key(extended_payload)
 
 
 def resolve_video_session_dir(state_dir=None) -> Path:

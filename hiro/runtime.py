@@ -108,7 +108,7 @@ from .radio import (
     validate_subtitles_mode,
 )
 from .net import DEFAULT_RETRIES, Clock, HttpClient, Response
-from .video_hls import decrypt_video_segments
+from .video_hls import decrypt_video_segments, derive_video_key_from_payload
 from .session import (
     classify_session_failure,
     format_session_expired_guidance,
@@ -2119,17 +2119,24 @@ class Runtime:
             codec_tag, quality_tag = stream_template_tags(video_variant)
             resolved_target = target_resolver(codec_tag, quality_tag, merged_track)
             resolved_target.parent.mkdir(parents=True, exist_ok=True)
+        video_content_key = video_material.key
+        if video_material.extended:
+            if not video_material.extended_payload:
+                raise ConfigError('video ExtendedCK payload is missing')
+            video_content_key = derive_video_key_from_payload(video_material.extended_payload)
+            _log.info('video: derived AES key from ExtendedCK payload')
         _log.info('video: using pure-Python NfcR cbcs decryptor')
 
         def _decrypt_video_segments(segments):
             return decrypt_video_segments(
                 segments,
+                content_key=video_content_key,
                 content_iv=video_material.iv,
             )
 
         path, info = download_and_decrypt_dual_hls(
             traced_http,
-            video_media, video_url, video_material.key or b'',
+            video_media, video_url, video_content_key or b'',
             audio_media, audio_url, audio_material.key,
             resolved_target,
             headers=cdn_headers,
@@ -2144,6 +2151,9 @@ class Runtime:
         )
         if embed_metadata and media_meta is not None and not media_meta.is_empty():
             finalize_m4a_file(path, metadata=media_meta, faststart=faststart, fsync=bool(ctx.get('fsync', True)))
+        ffmpeg_verified = None
+        if ctx.get('ffmpeg_verify', False):
+            ffmpeg_verified = _ffmpeg_decode_verify(path)
         out_bytes = path.stat().st_size
         _log.info('done: wrote {} ({}, {} bytes)', path, format_bytes(out_bytes), out_bytes)
         return {
@@ -2163,6 +2173,7 @@ class Runtime:
             'relogged_in': bool(ctx.get('relogged_in', False)),
             'precheck': ctx.get('precheck'),
             'verification': {'ok': True, 'warnings': [], 'actual': {'bytes': out_bytes}},
+            'ffmpeg_verified': ffmpeg_verified,
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,

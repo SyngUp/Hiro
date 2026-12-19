@@ -917,12 +917,14 @@ def request_radio_ckc(
         ext = meta.extended_ck
         if ext is None:
             raise
+        extended_payload = ckc_mod.decrypt_extended_blob_payload(ext, materials.sk)
         return KeyMaterial(
             key=b"",
             iv=ext.content_iv,
             key_uri=key_uri,
             ckc_bytes=blob,
             extended=True,
+            extended_payload=extended_payload,
         )
     return KeyMaterial(key=unwrapped.key, iv=unwrapped.iv, key_uri=key_uri, ckc_bytes=blob)
 
