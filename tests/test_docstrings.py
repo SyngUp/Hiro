@@ -90,7 +90,6 @@ COVERED_MODULES: tuple[str, ...] = (
     "hiro/wrapper_migrate/container.py",
     "hiro/wrapper_migrate/derive_pure.py",
     "hiro/wrapper_migrate/mutate_b.py",
-    "hiro/wrapper_migrate/pure_ops.py",
     "hiro/wrapper_migrate/stages.py",
     "hiro/wrapper_migrate/v_semantic.py",
     "hiro/wrapper_migrate/v_tables.py",

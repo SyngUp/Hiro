@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 from contextlib import closing, redirect_stdout
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,8 +20,14 @@ from hiro.errors import ConfigError
 from hiro.backends.port import load_store_session
 from hiro.session import precheck_subscription, resolve_session_target
 from hiro.wrapper_migrate import migrate_wrapper, read_wrapper
+from hiro.wrapper_migrate import container as wm_container
 from hiro.wrapper_migrate.container import run_flow
+from hiro.wrapper_migrate.derive_pure import derive_ca60
+from hiro.wrapper_migrate.mutate_b import mutate
+from hiro.wrapper_migrate.stages import diffuse_byte, diffuse_state, fold_state_plus83, fold_tables, init_state
 from hiro.wrapper_migrate.v_semantic import v_from_aid
+from hiro.wrapper_migrate.vhelper_unroll import mix_first, mix_second
+from hiro.wrapper_migrate.xform_pure import xform_ct
 from tests.helpers import make_sids_blob
 
 
@@ -184,3 +192,101 @@ class WrapperMigrationTests(unittest.TestCase):
             self.assertEqual(v_from_aid(aid).hex(), expected)
         with self.assertRaises(ValueError):
             run_flow(b"invalid", "0" * 16)
+
+    def test_lifted_primitives_match_reference_vectors(self):
+        cb1 = bytes.fromhex("00112233445566778899aabbccddeeff")
+        cb2 = bytes.fromhex("fedcba98765432100123456789abcdef")
+        ca60 = derive_ca60(cb1)
+        self.assertEqual(ca60.hex(), "b4ad5564ca4283b8bbfbd0d26e977941")
+        self.assertEqual(derive_ca60(cb2).hex(), "f1df411b5b3755161e4556f3dae2a836")
+        with self.assertRaises(ValueError):
+            derive_ca60(b"short")
+
+        iv = bytes.fromhex("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        ct = bytes(range(48))
+        self.assertEqual(
+            xform_ct(ca60, iv, ct).hex(),
+            "dfbdfd9a60222db91a04ef00b7094bbb8308346ed95d4e406d4bf736a6ef5cf6afd5ce5f2d02683e25559fc967cd42ea",
+        )
+        for bad in ((b"short", iv, ct), (ca60, b"short", ct), (ca60, iv, b""), (ca60, iv, b"123")):
+            with self.assertRaises(ValueError):
+                xform_ct(*bad)
+
+        st = bytearray((i * 37 + 11) & 0xFF for i in range(319))
+        tb = bytearray(wm_container.TABLES_INIT)
+        bft = mutate(st, tb)
+        self.assertEqual(bft.hex(), "cb2af7c8d63dfe218d8fa4e1d8652aa5")
+        self.assertEqual(hashlib.sha256(st).hexdigest(), "3052b01c784c3f66eb2e337880f992416a70ed0a1d5202de063d53f35a77e356")
+        self.assertEqual(hashlib.sha256(tb).hexdigest(), "1998c580b0bdc5443f1672965d308874ae114b6a9d6f963484343be9a77f332c")
+        self.assertEqual(wm_container._mix_stage_c(bft).hex(), "a7aeab0d155d707b2650962cd0b5db15")
+        self.assertEqual(
+            [diffuse_byte(a, b, c, d) for a, b, c, d in ((0, 0, 0, 0), (255, 255, 255, 255), (0x12, 0x34, 0x56, 0x78), (0x83, 0x7D, 0x01, 0xFE))],
+            [203, 34, 227, 83],
+        )
+
+        vst = bytes((i * 53 + 17) & 0xFF for i in range(328))
+        r1 = mix_first(vst)
+        r2 = mix_second(vst)
+        self.assertEqual([hashlib.sha256(x).hexdigest()[:16] for x in r1], ["512a84a7bd6dcb97", "fec6b4651e0137af", "df7aae478e8c6302", "9ec9a7baacf1ab72"])
+        self.assertEqual(bytes(r1[3]).hex(), "6c1e9500576ff21c712aa24d8aa80310f63b811050c2d3e0d050")
+        self.assertEqual([hashlib.sha256(x).hexdigest()[:16] for x in r2], ["11a716a3caa8f68a", "8551c3b60682d9ca", "88bd3aed58e5ba76", "7b3a5449f96e2242"])
+        self.assertEqual(bytes(r2[3]).hex(), "29000000000000000000000000000000fb0c4a5642dc1932e682")
+
+    def test_synthetic_container_round_trip(self):
+        aid = "0123456789abcdef"
+        prefix = bytes(range(33))
+        iv = bytes.fromhex("0f1e2d3c4b5a69788796a5b4c3d2e1f0")
+        v = v_from_aid(aid)
+        buf = bytearray(wm_container.T_PRE)
+        for i in range(18):
+            buf[i] ^= v[i]
+        for i, byte in enumerate(prefix):
+            buf[18 + i] ^= byte
+        for i in range(26):
+            buf[i] ^= wm_container.MASK26[i]
+        state = diffuse_state(init_state(buf, 26 + len(prefix), wm_container.A2, wm_container.B2, wm_container.C2), 1276)
+        tables = bytearray(wm_container.TABLES_INIT)
+        before_ft = mutate(state, tables)
+        folded = fold_state_plus83(fold_tables(before_ft, tables), state)
+        buf[:16] = wm_container._mix_stage_c(folded)
+        md5_1 = hashlib.md5(wm_container._xcyc(bytes(buf[:255]), wm_container.M_CA80)).digest()
+        cb80_2 = wm_container._xcyc(wm_container._xcyc(md5_1, wm_container.M_CA80), wm_container.M_5FCF0)
+        cb80_3 = wm_container._xcyc(cb80_2, wm_container.M_5FFD8)
+        ca50 = hashlib.md5(wm_container.P1 + wm_container._xcyc(cb80_3, wm_container.M_CA80) + wm_container.P2).digest()
+        ca60 = derive_ca60(cb80_2)
+
+        body = b"".join([
+            struct.pack(">IIQ", 0x34203837, 8, 0xFFFFFFFFFFFFFFFF),
+            struct.pack(">II", 0x20356520, 60) + bytes(range(60)),
+            struct.pack(">II", 0x63332035, 272) + bytes(i & 0xFF for i in range(272)),
+            struct.pack(">II", 0x320A3030, 32) + bytes(range(32)),
+            struct.pack(">II", 0x8F72B01C, 8) + bytes(range(8)),
+        ])
+        plain = struct.pack(">III", 1, 0x30392033, len(body)) + body
+        plain_padded = plain + bytes((-len(plain)) % 16)
+
+        from hiro.wrapper_migrate.xform_pure import _derive_aes_key
+        k_true = _derive_aes_key(ca60)
+        ct = bytearray()
+        prev = iv
+        for off in range(0, len(plain_padded), 16):
+            blk = wm_container._aes128_ecb_encrypt(k_true, bytes(plain_padded[off + j] ^ prev[j] for j in range(16)))
+            ct.extend(blk)
+            prev = blk
+
+        header_body = struct.pack(">II", 1, len(prefix)) + prefix + iv + bytes(ct)
+        s1 = hashlib.sha1(header_body[4:]).digest()
+        packet = header_body + wm_container._aes128_ecb_encrypt(ca50, s1[:16]) + s1[16:20]
+        self.assertEqual(hashlib.sha256(packet).hexdigest(), "dee4e07dd40165d15d93fc815a0c0cd09f6933b5d5b7e4841ddb1525a8152b3d")
+
+        decoded = run_flow(packet, aid)
+        self.assertEqual(decoded, {
+            "f1": 0xFFFFFFFFFFFFFFFF,
+            "f2": bytes(range(60)),
+            "f3": bytes(i & 0xFF for i in range(272)),
+            "f4": bytes(range(32)),
+            "f5": bytes(range(8)),
+        })
+        tampered = packet[:-1] + bytes([packet[-1] ^ 1])
+        with self.assertRaisesRegex(ValueError, "tail verification failed"):
+            run_flow(tampered, aid)

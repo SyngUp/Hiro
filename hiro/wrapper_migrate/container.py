@@ -42,12 +42,7 @@ A2 = bytes.fromhex('48bcfa29e1c5cd599a8ee714527e9d52')
 B2 = bytes.fromhex('08f042e884970dc8460eddb7880a12837c')
 C2 = bytes.fromhex('7ca22b2f316f2ee3db2099258fc5c99b')
 
-# Stage (c) lookup tables
-T1 = bytes.fromhex('3bc60a047b02c017077047e0c291e96f')
-T2 = bytes.fromhex('44c90d732320c152b71e3ce9f17a6920')
-T3 = bytes.fromhex('23bb655233c713a65f4f5b9ea6fc649b4c')
-
-# Stage (d) periodic masks and MD5 padding
+# Stage (c)/(d) periodic masks and MD5 padding
 M_CA80 = bytes.fromhex('c40d9b710332cdcbc7aae3c21bb4b90a')
 M_5FCF0 = bytes.fromhex('622033652038640a3030363463663020')
 M_5FFD8 = bytes.fromhex('2063642033662062312035322031380a')
@@ -61,51 +56,20 @@ def _xcyc(data: bytes, mask: bytes) -> bytes:
     return bytes(b ^ mask[i % mlen] for i, b in enumerate(data))
 
 
+def _rol8(v: int, s: int) -> int:
+    return ((v << s) | (v >> (8 - s))) & 0xFF
+
+
 def _mix_stage_c(buf16: bytes) -> bytes:
     """Stage (c) 0x5f9e0..0x5fb2c: 256-step 16-byte nonlinear mix."""
     buf = bytearray(buf16)
-    L = len(buf)
+    m = M_CA80
     for step in range(256):
-        r8 = step % L
-        i1 = ((step - 7) & 0xFFFFFFFF) % L
-        a1 = i1 & 15
-        cl = (T1[a1] ^ buf[i1] ^ T2[a1] ^ ((a1 * 0x67) & 0xFF) ^ T3[a1 + 1]) & 0xFF
-        i2 = ((step - 37) & 0xFFFFFFFF) % L
-        a2 = i2 & 15
-        dil = (T1[a2] ^ buf[i2] ^ T2[a2] ^ ((a2 * 0x67) & 0xFF) ^ T3[a2 + 1]) & 0xFF
-        sil = ((cl * 2) - ((cl * 4) & 0x90)) & 0xFF
-        i3 = ((step - 177) & 0xFFFFFFFF) % L
-        a3 = i3 & 15
-        bl = (T1[a3] ^ buf[i3] ^ T2[a3] ^ ((a3 * 0x67) & 0xFF) ^ T3[a3 + 1]) & 0xFF
-        cl = cl >> 7
-        al = (cl * 2) & 0xFF
-        cl = (cl - al) & 0xFF
-        sil = (sil + 0x48) & 0xFF
-        cl = ((cl + 0x65) & 0xFF) ^ 0x65
-        cl = (cl | sil) & 0xFF
-        al = cl ^ 0x48
-        cl = (cl * 2) & 0x26
-        al = (al - cl) & 0xFF
-        cl = dil >> 2
-        dl = (dil >> 1) & 0x48
-        cl = (cl - dl + 0x24) & 0xFF
-        dil = ((dil << 6) & 0xFF) | cl
-        dil ^= 0x24
-        cl = (dil * 2) & 0xFA
-        dil = (dil - cl) & 0xFF
-        cl = bl >> 3
-        dl = (bl >> 2) & 0x3C
-        cl = (cl - dl + 0x1E) & 0xFF
-        bl = ((bl << 5) & 0xFF) | cl
-        cl = bl ^ 0x1E
-        dl = cl & 0x77
-        bl = (bl & 0x20) ^ dl
-        bl = (bl * 2) & 0xFF
-        cl = (cl - bl) & 0xFF
-        dil = (dil + 0x7D) & 0xFF
-        cl = ((cl + 0x57) & 0xFF) ^ dil
-        al = ((al + 0x13) & 0xFF) ^ buf[r8] ^ cl ^ 0x39
-        buf[r8] = al
+        r8 = step & 15
+        i1 = (step - 7) & 15
+        i2 = (step - 37) & 15
+        i3 = (step - 177) & 15
+        buf[r8] ^= _rol8(buf[i1] ^ m[i1], 1) ^ _rol8(buf[i2] ^ m[i2], 6) ^ _rol8(buf[i3] ^ m[i3], 5)
     return bytes(buf)
 
 

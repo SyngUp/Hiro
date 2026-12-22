@@ -21,85 +21,19 @@ def init_state(prepared, length, A, B, C, size=319):
         out[i] = (2 * v + (v ^ 0x7F) + 0xFE) & 0xFF
     return out
 
+def _rol8(v, s):
+    return ((v << s) | (v >> (8 - s))) & 0xFF
+
+def _ror8(v, s):
+    return ((v >> s) | (v << (8 - s))) & 0xFF
+
 def diffuse_byte(a, b, c, d):
     """Execute the diffuse byte operation."""
-    M = 0xFF; M32 = 0xFFFFFFFF
-    def setb(reg, val):
-        """Execute the setb operation."""
-        return (reg & ~0xFF) | (val & 0xFF)
-    edi = a & 0xFF; edx = b & 0xFF; ebx = 0
-    ebx = (edx - 0x7D) & M32
-    ecx = ebx
-    ecx = setb(ecx, (ecx & 0xFF) >> 5)
-    ebx = setb(ebx, (ebx & 0xFF) >> 4)
-    ebx = setb(ebx, (~ebx) & 0xFF)
-    ebx = setb(ebx, (ebx & 0xFF) | 0xFD)
-    ebx = setb(ebx, (ebx & 0xFF) + (ecx & 0xFF))
-    edx = setb(edx, (edx & 0xFF) << 3)
-    ebx = setb(ebx, (ebx & 0xFF) + 0x12)
-    edx = setb(edx, (edx & 0xFF) + 0x18)
-    ebx = setb(ebx, (ebx & 0xFF) ^ 0x11)
-    ebx = setb(ebx, (ebx & 0xFF) | (edx & 0xFF))
-    edx = (ebx * 2) & M32
-    edi = setb(edi, (edi & 0xFF) + 0x83)
-    edx = setb(edx, (edx & 0xFF) & 0x68)
-    ebx = setb(ebx, (ebx & 0xFF) - (edx & 0xFF))
-    ecx = c & 0xFF
-    edx = (ecx - 0x7D) & M32
-    ebx = setb(ebx, (ebx & 0xFF) + 0x34)
-    ecx = (ecx << 5) & M32
-    ecx = (ecx * 3) & M32
-    ecx = setb(ecx, (ecx & 0xFF) | 7)
-    edi = setb(edi, (edi & 0xFF) ^ (ebx & 0xFF))
-    ebx = ecx & 0xFF
-    ecx = edx
-    ecx = setb(ecx, (ecx & 0xFF) >> 3)
-    edx = setb(edx, (edx & 0xFF) >> 2)
-    edi = setb(edi, (edi & 0xFF) ^ 0x34)
-    edx = setb(edx, (edx & 0xFF) & 0x32)
-    ecx = setb(ecx, (ecx & 0xFF) - (edx & 0xFF))
-    ecx = setb(ecx, (ecx & 0xFF) + 0x19)
-    edx = (edi * 2) & M32
-    ebx = (ebx * (-0xD)) & M32
-    ebx = setb(ebx, (ebx & 0xFF) + 0xBB)
-    ebx = setb(ebx, (ebx & 0xFF) | (ecx & 0xFF))
-    ecx = ebx
-    edx = setb(edx, (edx & 0xFF) & 0x14)
-    ecx = setb(ecx, (ecx & 0xFF) ^ 0x66)
-    ebx = setb(ebx, (ebx & 0xFF) * 2)
-    ebx = setb(ebx, (ebx & 0xFF) ^ 0x32)
-    edi = setb(edi, (edi & 0xFF) - (edx & 0xFF))
-    ebx = setb(ebx, (ebx & 0xFF) + (ecx & 0xFF))
-    edi = setb(edi, (edi & 0xFF) + 0x0A)
-    edi = setb(edi, (edi & 0xFF) ^ 0x0A)
-    eax = d & 0xFF
-    edx = eax
-    edx = setb(edx, (~edx) & 0xFF)
-    edi = setb(edi, (edi & 0xFF) + (ebx & 0xFF))
-    edx = setb(edx, (edx & 0xFF) << 7)
-    edx = setb(edx, (edx & 0xFF) | 0x28)
-    edx = edx & 0xFF
-    edi = setb(edi, (edi & 0xFF) + 0x81)
-    ebx = edi
-    eax = setb(eax, (eax & 0xFF) + 0x83)
-    ecx = eax
-    ecx = setb(ecx, (ecx & 0xFF) >> 1)
-    eax = setb(eax, (eax & 0xFF) & 0xA0)
-    ebx = setb(ebx, (ebx & 0xFF) ^ 0x7D)
-    ecx = setb(ecx, (ecx & 0xFF) - (eax & 0xFF))
-    ecx = setb(ecx, (ecx & 0xFF) + 0x50)
-    eax = (edx * (-0x2B)) & M32
-    edi = setb(edi, (edi & 0xFF) * 2)
-    eax = setb(eax, (eax & 0xFF) + 0xB8)
-    eax = setb(eax, (eax & 0xFF) | (ecx & 0xFF))
-    ecx = (eax * 2) & M32
-    edi = setb(edi, (edi & 0xFF) & 0xFA)
-    ecx = setb(ecx, (ecx & 0xFF) ^ 0xA0)
-    eax = setb(eax, (eax & 0xFF) ^ 0x50)
-    eax = setb(eax, (eax & 0xFF) - (ecx & 0xFF))
-    eax = setb(eax, (eax & 0xFF) + (ebx & 0xFF))
-    eax = setb(eax, (eax & 0xFF) + (edi & 0xFF))
-    return eax & 0xFF
+    a8 = (a + 0x83) & 0xFF
+    b8 = (b + 0x83) & 0xFF
+    c8 = (c + 0x83) & 0xFF
+    d8 = (d + 0x83) & 0xFF
+    return ((a8 ^ _rol8(b8, 3)) + _rol8(c8, 5) - _ror8(d8, 1) + 0x7D) & 0xFF
 
 def diffuse_state(state, steps=1276):
     """Execute the diffuse state operation."""
