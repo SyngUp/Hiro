@@ -222,6 +222,7 @@ def build_classic_mp4(
     subtitle_key: bytes | None = None,
     subtitle_iv: bytes | None = None,
     use_co64: bool = False,
+    stz2_field_size: int | None = None,
 ) -> bytes:
     """Build a synthetic encrypted non-fragmented Classic MP4/M4V container for offline tests."""
     from hiro.media import CLASSIC_VIDEO_CHUNK, CLASSIC_VIDEO_OFFSET, CLASSIC_VIDEO_STRIDE
@@ -268,17 +269,36 @@ def build_classic_mp4(
             sinf = build_box('sinf', build_box('frma', (b'avc1' if entry_4cc == 'drmi' else b'mp4a')))
             sample_entry = build_box(entry_4cc, bytes(8) + sinf)
             stsd = build_box('stsd', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + sample_entry)
-            stsz_payload = (0).to_bytes(4, 'big') + (0).to_bytes(4, 'big') + len(enc_samples).to_bytes(4, 'big')
-            for s in enc_samples:
-                stsz_payload += len(s).to_bytes(4, 'big')
-            stsz = build_box('stsz', stsz_payload)
+            if stz2_field_size is None:
+                stsz_payload = (0).to_bytes(4, 'big') + (0).to_bytes(4, 'big') + len(enc_samples).to_bytes(4, 'big')
+                for s in enc_samples:
+                    stsz_payload += len(s).to_bytes(4, 'big')
+                size_box = build_box('stsz', stsz_payload)
+            else:
+                stz2_payload = bytearray(12)
+                stz2_payload[7] = stz2_field_size
+                stz2_payload[8:12] = len(enc_samples).to_bytes(4, 'big')
+                if stz2_field_size == 16:
+                    for s in enc_samples:
+                        stz2_payload += len(s).to_bytes(2, 'big')
+                elif stz2_field_size == 8:
+                    for s in enc_samples:
+                        stz2_payload.append(len(s))
+                elif stz2_field_size == 4:
+                    for i in range(0, len(enc_samples), 2):
+                        hi = len(enc_samples[i]) & 0x0F
+                        lo = (len(enc_samples[i + 1]) & 0x0F) if i + 1 < len(enc_samples) else 0
+                        stz2_payload.append((hi << 4) | lo)
+                else:
+                    raise ValueError(f'unsupported stz2_field_size: {stz2_field_size}')
+                size_box = build_box('stz2', bytes(stz2_payload))
             stsc_payload = (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + len(enc_samples).to_bytes(4, 'big') + (1).to_bytes(4, 'big')
             stsc = build_box('stsc', stsc_payload)
             if use_co64:
                 co_box = build_box('co64', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + chunk_offsets[idx].to_bytes(8, 'big'))
             else:
                 co_box = build_box('stco', (0).to_bytes(4, 'big') + (1).to_bytes(4, 'big') + chunk_offsets[idx].to_bytes(4, 'big'))
-            stbl = build_box('stbl', stsd + stsz + stsc + co_box)
+            stbl = build_box('stbl', stsd + size_box + stsc + co_box)
             minf = build_box('minf', stbl)
             mdia = build_box('mdia', hdlr + minf)
             traks += build_box('trak', mdia)

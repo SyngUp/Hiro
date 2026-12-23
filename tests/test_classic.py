@@ -451,6 +451,30 @@ class ClassicContainerDecryptionTests(unittest.TestCase):
         a_samples = list_classic_track_samples(pt_mp4, b"soun")
         self.assertEqual(pt_mp4[a_samples[0][0] : a_samples[0][0] + a_samples[0][1]], aud_s0)
 
+    def test_decrypt_classic_mp4_stz2_field_sizes(self) -> None:
+        k_a, iv_a = bytes(range(16)), bytes(range(16, 32))
+        cases = [
+            (16, [b"LWHQ_FRAME_0____" * 20 + b"TAIL3", b"LWHQ_FRAME_1____" * 18]),
+            (8, [b"LW_SAMPLE_0_____" * 4 + b"AB", b"SHORT7B", b"LW_SAMPLE_2_____" * 2]),
+            (4, [b"123456789012345", b"ABCDEF", b"123456789"]),
+        ]
+        for field_size, samples in cases:
+            with self.subTest(field_size=field_size):
+                enc_mp4 = build_classic_mp4(
+                    audio_samples=samples,
+                    audio_key=k_a,
+                    audio_iv=iv_a,
+                    stz2_field_size=field_size,
+                )
+                self.assertIn(b"stz2", enc_mp4)
+                self.assertNotIn(b"stsz", enc_mp4)
+                pt_mp4, stats = decrypt_classic_mp4(enc_mp4, {"audio": (k_a, iv_a)})
+                self.assertEqual(stats["boxes_patched"], {"mp4a": 1, "avc1": 0, "free": 1})
+                expected_dec = sum(1 for s in samples if len(s) >= 16)
+                self.assertEqual(stats["tracks_decrypted"], {"audio": expected_dec})
+                spans = list_classic_track_samples(pt_mp4, b"soun")
+                self.assertEqual([pt_mp4[o : o + s] for o, s in spans], samples)
+
     def test_decrypt_classic_mp4_errors(self) -> None:
         with self.assertRaises(MediaError):
             decrypt_classic_mp4(b"not-an-mp4", {"audio": (bytes(16), bytes(16))})
@@ -458,6 +482,76 @@ class ClassicContainerDecryptionTests(unittest.TestCase):
         enc_mp4 = build_classic_mp4(audio_samples=[b"0" * 32], audio_key=k_a, audio_iv=iv_a)
         with self.assertRaises(MediaError):
             decrypt_classic_mp4(enc_mp4, {"video": (k_a, iv_a)})
+        # Missing stsz/stz2 must fail instead of silently patching drms -> mp4a.
+        missing_size = bytearray(enc_mp4)
+        stsz_idx = missing_size.find(b"stsz")
+        self.assertGreater(stsz_idx, 0)
+        missing_size[stsz_idx : stsz_idx + 4] = b"free"
+        with self.assertRaises(MediaError):
+            decrypt_classic_mp4(bytes(missing_size), {"audio": (k_a, iv_a)})
+        # Unsupported stz2 field_size and truncated stz2 table must fail cleanly.
+        enc_stz2 = build_classic_mp4(audio_samples=[b"A" * 32, b"B" * 32], audio_key=k_a, audio_iv=iv_a, stz2_field_size=16)
+        stz2_idx = enc_stz2.find(b"stz2")
+        self.assertGreater(stz2_idx, 0)
+        bad_field = bytearray(enc_stz2)
+        bad_field[stz2_idx + 4 + 7] = 12
+        with self.assertRaises(MediaError):
+            decrypt_classic_mp4(bytes(bad_field), {"audio": (k_a, iv_a)})
+        trunc = bytearray(enc_stz2)
+        trunc[stz2_idx + 4 + 8 : stz2_idx + 4 + 12] = (100).to_bytes(4, "big")
+        with self.assertRaises(MediaError):
+            decrypt_classic_mp4(bytes(trunc), {"audio": (k_a, iv_a)})
+        # Over-mapped stsc (stz2.sample_count=1 while stsc maps 2) must fail.
+        over = bytearray(enc_stz2)
+        over[stz2_idx + 4 + 8 : stz2_idx + 4 + 12] = (1).to_bytes(4, "big")
+        with self.assertRaises(MediaError):
+            decrypt_classic_mp4(bytes(over), {"audio": (k_a, iv_a)})
+
+    def test_decrypt_classic_mp4_multi_audio_preserves_clear_stz2_and_rejects_ambiguous_encrypted(self) -> None:
+        from tests._fixtures_mp4 import build_box
+
+        k_a, iv_a = bytes(range(16)), bytes(range(16, 32))
+        clear_sample = b"CLEAR_STZ2_AUDIO" * 2
+        enc_plain = b"ENCRYPTED_STSZ__" * 2
+
+        # Build two single-track containers, then combine both traks into one moov.
+        clear_mp4 = build_classic_mp4(audio_samples=[clear_sample], audio_key=k_a, audio_iv=iv_a, stz2_field_size=16)
+        clear_mp4, _ = decrypt_classic_mp4(clear_mp4, {"audio": (k_a, iv_a)})  # now mp4a + free + stz2
+        enc_mp4 = build_classic_mp4(audio_samples=[enc_plain], audio_key=k_a, audio_iv=iv_a)
+
+        def _extract_trak_and_sample(mp4_bytes: bytes) -> tuple[bytes, bytes, int]:
+            moov_idx = mp4_bytes.find(b"moov") - 4
+            moov_len = int.from_bytes(mp4_bytes[moov_idx : moov_idx + 4], "big")
+            trak = mp4_bytes[moov_idx + 8 : moov_idx + moov_len]
+            off, sz = list_classic_track_samples(mp4_bytes, b"soun")[0]
+            return trak, mp4_bytes[off : off + sz], off
+
+        clear_trak, clear_raw, _ = _extract_trak_and_sample(clear_mp4)
+        enc_trak, enc_raw, _ = _extract_trak_and_sample(enc_mp4)
+
+        def _patch_stco(trak_bytes: bytes, new_off: int) -> bytes:
+            b = bytearray(trak_bytes)
+            idx = b.find(b"stco")
+            b[idx + 4 + 8 : idx + 4 + 12] = new_off.to_bytes(4, "big")
+            return bytes(b)
+
+        ftyp = build_box("ftyp", b"M4A " + bytes(4) + b"M4A mp42isom")
+        probe_moov = build_box("moov", clear_trak + enc_trak)
+        mdat_start = len(ftyp) + len(probe_moov) + 8
+        moov = build_box("moov", _patch_stco(clear_trak, mdat_start) + _patch_stco(enc_trak, mdat_start + len(clear_raw)))
+        combined = ftyp + moov + build_box("mdat", clear_raw + enc_raw)
+
+        pt, stats = decrypt_classic_mp4(combined, {"audio": (k_a, iv_a)})
+        self.assertEqual(stats["tracks_decrypted"], {"audio": 1})
+        self.assertEqual(stats["boxes_patched"], {"mp4a": 1, "avc1": 0, "free": 1})
+        self.assertEqual(pt[mdat_start : mdat_start + len(clear_raw)], clear_sample)
+        self.assertEqual(pt[mdat_start + len(clear_raw) : mdat_start + len(clear_raw) + len(enc_raw)], enc_plain)
+
+        # Two encrypted audio tracks must fail rather than silently decrypting only one.
+        dup_moov = build_box("moov", _patch_stco(enc_trak, mdat_start) + _patch_stco(enc_trak, mdat_start + len(enc_raw)))
+        dup_combined = ftyp + dup_moov + build_box("mdat", enc_raw + enc_raw)
+        with self.assertRaises(MediaError):
+            decrypt_classic_mp4(dup_combined, {"audio": (k_a, iv_a)})
 
 
 class ClassicAssetSelectionAndVerificationTests(unittest.TestCase):

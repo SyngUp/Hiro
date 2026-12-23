@@ -1322,11 +1322,177 @@ def list_classic_track_handlers(data: bytes | bytearray | memoryview) -> list[by
     return handlers
 
 
+_CLASSIC_ENCRYPTED_ENTRY_TAGS = frozenset({b'drms', b'drmi', b'p608', b'enca', b'encv', b'encs'})
+_MAX_CLASSIC_SAMPLES = 10_000_000
+
+
+def _parse_classic_size_box(
+    data: bytes | bytearray | memoryview,
+    stbl: tuple[int, int, int],
+) -> tuple[str, int, int, int] | None:
+    """Validate an ISO BMFF ``stsz`` or compact ``stz2`` box without allocating a sizes list.
+
+    Returns ``(kind, table_start, sample_count, param)`` where ``kind`` is ``'stsz'``
+    (``param`` = fixed sample_size) or ``'stz2'`` (``param`` = field_size 4/8/16),
+    or ``None`` when neither box is present.
+    """
+    stsz = _find_raw_box(data, stbl[1], stbl[2], b'stsz')
+    if stsz is not None:
+        if stsz[1] + 12 > stsz[2]:
+            raise MediaError('truncated stsz box in classic media container')
+        sample_size, sample_count = struct.unpack_from('>II', data, stsz[1] + 4)
+        if sample_size:
+            if sample_count * sample_size > len(data):
+                raise MediaError(
+                    'stsz fixed sample count exceeds container size',
+                    sample_count=sample_count,
+                    sample_size=sample_size,
+                )
+        elif sample_count * 4 > stsz[2] - (stsz[1] + 12):
+            raise MediaError('truncated stsz table in classic media container', sample_count=sample_count)
+        return ('stsz', stsz[1] + 12, sample_count, sample_size)
+
+    stz2 = _find_raw_box(data, stbl[1], stbl[2], b'stz2')
+    if stz2 is None:
+        return None
+    if stz2[1] + 12 > stz2[2]:
+        raise MediaError('truncated stz2 box in classic media container')
+    field_size = data[stz2[1] + 7]
+    sample_count = struct.unpack_from('>I', data, stz2[1] + 8)[0]
+    table_start = stz2[1] + 12
+    avail = stz2[2] - table_start
+    if field_size == 16:
+        if sample_count * 2 > avail:
+            raise MediaError('truncated stz2 table in classic media container', field_size=field_size)
+    elif field_size == 8:
+        if sample_count > avail:
+            raise MediaError('truncated stz2 table in classic media container', field_size=field_size)
+    elif field_size == 4:
+        if (sample_count + 1) // 2 > avail:
+            raise MediaError('truncated stz2 table in classic media container', field_size=field_size)
+    else:
+        raise MediaError('unsupported stz2 field size in classic media container', field_size=field_size)
+    return ('stz2', table_start, sample_count, field_size)
+
+
+def _extract_classic_stbl_samples(
+    data: bytes | bytearray | memoryview,
+    stbl: tuple[int, int, int],
+    *,
+    handler_label: str = '',
+) -> list[tuple[int, int]]:
+    """Extract ``(file_offset, byte_size)`` spans from one validated ``stbl`` box."""
+    size_meta = _parse_classic_size_box(data, stbl)
+    stsc = _find_raw_box(data, stbl[1], stbl[2], b'stsc')
+    stco = _find_raw_box(data, stbl[1], stbl[2], b'stco')
+    co64 = _find_raw_box(data, stbl[1], stbl[2], b'co64')
+    if size_meta is None or not (stsc and (stco or co64)):
+        raise MediaError(
+            'classic track missing required sample table boxes (stsz/stz2/stsc/stco/co64)',
+            handler=handler_label,
+        )
+    kind, table_start, sample_count, param = size_meta
+    if stco is not None:
+        if stco[1] + 8 > stco[2]:
+            raise MediaError('truncated stco box in classic media container')
+        chunk_count = struct.unpack_from('>I', data, stco[1] + 4)[0]
+        if chunk_count * 4 > stco[2] - (stco[1] + 8):
+            raise MediaError('truncated stco table in classic media container')
+        chunks = list(struct.unpack_from(f'>{chunk_count}I', data, stco[1] + 8))
+    else:
+        assert co64 is not None
+        if co64[1] + 8 > co64[2]:
+            raise MediaError('truncated co64 box in classic media container')
+        chunk_count = struct.unpack_from('>I', data, co64[1] + 4)[0]
+        if chunk_count * 8 > co64[2] - (co64[1] + 8):
+            raise MediaError('truncated co64 table in classic media container')
+        chunks = list(struct.unpack_from(f'>{chunk_count}Q', data, co64[1] + 8))
+    if stsc[1] + 8 > stsc[2]:
+        raise MediaError('truncated stsc box in classic media container')
+    stsc_count = struct.unpack_from('>I', data, stsc[1] + 4)[0]
+    if stsc_count * 12 > stsc[2] - (stsc[1] + 8):
+        raise MediaError('truncated stsc table in classic media container')
+    if stsc_count <= 0:
+        if sample_count != 0:
+            raise MediaError(
+                'classic sample table maps inconsistent sample count',
+                mapped=0,
+                sample_count=sample_count,
+            )
+        return []
+    entries = [struct.unpack_from('>III', data, stsc[1] + 8 + 12 * i) for i in range(stsc_count)]
+    raw_mapped = 0
+    ent_idx = 0
+    for chunk_idx in range(len(chunks)):
+        chunk_num = chunk_idx + 1
+        while ent_idx + 1 < len(entries) and chunk_num >= entries[ent_idx + 1][0]:
+            ent_idx += 1
+        raw_mapped += entries[ent_idx][1]
+    if raw_mapped != sample_count:
+        raise MediaError(
+            'classic sample table maps inconsistent sample count',
+            mapped=raw_mapped,
+            sample_count=sample_count,
+        )
+    if sample_count == 0:
+        return []
+    if sample_count > _MAX_CLASSIC_SAMPLES:
+        raise MediaError('classic sample count exceeds safety limit', sample_count=sample_count)
+
+    samples: list[tuple[int, int]] = []
+    sample_idx = 0
+    ent_idx = 0
+    for chunk_idx, chunk_off in enumerate(chunks):
+        chunk_num = chunk_idx + 1
+        while ent_idx + 1 < len(entries) and chunk_num >= entries[ent_idx + 1][0]:
+            ent_idx += 1
+        spc = entries[ent_idx][1]
+        off = chunk_off
+        for _ in range(spc):
+            if kind == 'stsz':
+                sz = param if param else struct.unpack_from('>I', data, table_start + 4 * sample_idx)[0]
+            elif param == 16:
+                sz = struct.unpack_from('>H', data, table_start + 2 * sample_idx)[0]
+            elif param == 8:
+                sz = data[table_start + sample_idx]
+            else:
+                byte = data[table_start + (sample_idx >> 1)]
+                sz = (byte >> 4) if (sample_idx & 1) == 0 else (byte & 0x0F)
+            samples.append((off, sz))
+            off += sz
+            sample_idx += 1
+    return samples
+
+
+def _classic_stbl_is_encrypted(
+    data: bytes | bytearray | memoryview,
+    handler: bytes,
+    stbl: tuple[int, int, int],
+) -> bool:
+    """Return True if any sample entry in ``stbl/stsd`` uses encrypted 4CC or contains ``sinf``."""
+    stsd = _find_raw_box(data, stbl[1], stbl[2], b'stsd')
+    if stsd is None or stsd[1] + 8 > stsd[2]:
+        return False
+    entry_count = struct.unpack_from('>I', data, stsd[1] + 4)[0]
+    seen_entries = 0
+    for e_type, _e_start, e_payload, e_end in _iter_raw_boxes(data, stsd[1] + 8, stsd[2]):
+        if seen_entries >= entry_count:
+            break
+        seen_entries += 1
+        if e_type in _CLASSIC_ENCRYPTED_ENTRY_TAGS:
+            return True
+        for c_type, _cs, _cp, _ce in _classic_sample_entry_children(data, handler, e_payload, e_end):
+            if c_type == b'sinf':
+                return True
+    return False
+
+
 def list_classic_track_samples(data: bytes | bytearray | memoryview, handler: bytes) -> list[tuple[int, int]]:
     """Extract ``(file_offset, byte_size)`` sample entries for one track handler from ``moov/stbl``."""
     moov = _find_raw_box(data, 0, len(data), b'moov')
     if moov is None:
         raise MediaError('no moov box in classic media container')
+    matched: list[tuple[int, int, int]] = []
     for b_type, _s, b_payload, b_end in _iter_raw_boxes(data, moov[1], moov[2]):
         if b_type != b'trak':
             continue
@@ -1334,48 +1500,13 @@ def list_classic_track_samples(data: bytes | bytearray | memoryview, handler: by
         if info is None:
             continue
         hd, stbl = info
-        if hd != handler:
-            continue
-        stsz = _find_raw_box(data, stbl[1], stbl[2], b'stsz')
-        stsc = _find_raw_box(data, stbl[1], stbl[2], b'stsc')
-        stco = _find_raw_box(data, stbl[1], stbl[2], b'stco')
-        co64 = _find_raw_box(data, stbl[1], stbl[2], b'co64')
-        if not (stsz and stsc and (stco or co64)):
-            continue
-        sample_size, sample_count = struct.unpack_from('>II', data, stsz[1] + 4)
-        if sample_size:
-            sizes = [sample_size] * sample_count
-        else:
-            sizes = list(struct.unpack_from(f'>{sample_count}I', data, stsz[1] + 12))
-        if stco is not None:
-            chunk_count = struct.unpack_from('>I', data, stco[1] + 4)[0]
-            chunks = list(struct.unpack_from(f'>{chunk_count}I', data, stco[1] + 8))
-        else:
-            assert co64 is not None
-            chunk_count = struct.unpack_from('>I', data, co64[1] + 4)[0]
-            chunks = list(struct.unpack_from(f'>{chunk_count}Q', data, co64[1] + 8))
-        stsc_count = struct.unpack_from('>I', data, stsc[1] + 4)[0]
-        if stsc_count <= 0:
-            return []
-        entries = [struct.unpack_from('>III', data, stsc[1] + 8 + 12 * i) for i in range(stsc_count)]
-        samples: list[tuple[int, int]] = []
-        sample_idx = 0
-        ent_idx = 0
-        for chunk_idx, chunk_off in enumerate(chunks):
-            chunk_num = chunk_idx + 1
-            while ent_idx + 1 < len(entries) and chunk_num >= entries[ent_idx + 1][0]:
-                ent_idx += 1
-            spc = entries[ent_idx][1]
-            off = chunk_off
-            for _ in range(spc):
-                if sample_idx >= sample_count:
-                    break
-                sz = sizes[sample_idx]
-                samples.append((off, sz))
-                off += sz
-                sample_idx += 1
-        return samples
-    return []
+        if hd == handler:
+            matched.append(stbl)
+    if not matched:
+        return []
+    enc = [stbl for stbl in matched if _classic_stbl_is_encrypted(data, handler, stbl)]
+    chosen = enc[0] if len(enc) == 1 else matched[0]
+    return _extract_classic_stbl_samples(data, chosen, handler_label=handler.decode('latin-1', 'replace'))
 
 
 def decrypt_classic_audio_samples(buf: bytearray, samples: list[tuple[int, int]], key: bytes, iv: bytes) -> int:
@@ -1420,7 +1551,7 @@ def decrypt_classic_video_samples(buf: bytearray, samples: list[tuple[int, int]]
 
 
 def _classic_sample_entry_children(
-    buf: bytearray, handler: bytes, entry_payload: int, entry_end: int,
+    buf: bytes | bytearray | memoryview, handler: bytes, entry_payload: int, entry_end: int,
 ) -> list[tuple[bytes, int, int, int]]:
     """Locate child boxes inside a Classic ``stsd`` sample entry cleanly."""
     candidates: list[int] = []
@@ -1479,17 +1610,19 @@ def patch_classic_codec_boxes(
     buf: bytearray,
     *,
     handlers: Iterable[bytes] | None = None,
+    stbl_starts: Iterable[int] | None = None,
 ) -> dict[str, int]:
     """Patch Classic encrypted codec sample entries (``drms``/``drmi``/``p608``) and ``sinf`` boxes inside ``moov/trak/.../stsd``.
 
-    When ``handlers`` is given, only tracks whose ``hdlr`` matches one of those
-    4CCs are patched, leaving undecrypted tracks and non-sample-entry boxes untouched.
+    When ``handlers`` or ``stbl_starts`` is given, only matching tracks are patched,
+    leaving undecrypted tracks and non-sample-entry boxes untouched.
     """
     counts = {'mp4a': 0, 'avc1': 0, 'free': 0}
     moov = _find_raw_box(buf, 0, len(buf), b'moov')
     if moov is None:
         return counts
     allowed = set(handlers) if handlers is not None else None
+    allowed_stbl = set(stbl_starts) if stbl_starts is not None else None
     entry_map = {b'drms': b'mp4a', b'drmi': b'avc1', b'p608': b'c608'}
     for b_type, _s, b_payload, b_end in _iter_raw_boxes(buf, moov[1], moov[2]):
         if b_type != b'trak':
@@ -1499,6 +1632,8 @@ def patch_classic_codec_boxes(
             continue
         handler, stbl = info
         if allowed is not None and handler not in allowed:
+            continue
+        if allowed_stbl is not None and stbl[0] not in allowed_stbl:
             continue
         stsd = _find_raw_box(buf, stbl[1], stbl[2], b'stsd')
         if stsd is None or stsd[1] + 8 > stsd[2]:
@@ -1535,11 +1670,25 @@ def decrypt_classic_mp4(
 ) -> tuple[bytes, dict]:
     """Decrypt a non-fragmented Classic MP4/M4V/M4P container across audio, video, and subtitle tracks."""
     buf = bytearray(data)
-    present_handlers = set(list_classic_track_handlers(buf))
+    moov = _find_raw_box(buf, 0, len(buf), b'moov')
+    if moov is None:
+        raise MediaError('no moov box in classic media container')
+    tracks_by_handler: dict[bytes, list[tuple[tuple[int, int, int], bool]]] = {}
+    for b_type, _s, b_payload, b_end in _iter_raw_boxes(buf, moov[1], moov[2]):
+        if b_type != b'trak':
+            continue
+        info = _classic_track_stbl(buf, b_payload, b_end)
+        if info is None:
+            continue
+        hd, stbl = info
+        tracks_by_handler.setdefault(hd, []).append((stbl, _classic_stbl_is_encrypted(buf, hd, stbl)))
+    present_handlers = set(tracks_by_handler.keys())
     tracks_decrypted: dict[str, int] = {}
     decrypted_handlers: set[bytes] = set()
+    decrypted_stbl_starts: set[int] = set()
     for track_name, handler in CLASSIC_TRACK_HANDLERS.items():
-        if handler not in present_handlers:
+        handler_tracks = tracks_by_handler.get(handler)
+        if not handler_tracks:
             continue
         material = keys_by_track.get(track_name)
         if material is None:
@@ -1548,8 +1697,19 @@ def decrypt_classic_mp4(
             key, iv = material.key, material.iv
         else:
             key, iv = material
-        samples = list_classic_track_samples(buf, handler)
+        enc_tracks = [stbl for stbl, is_enc in handler_tracks if is_enc]
+        if len(enc_tracks) > 1:
+            raise MediaError(
+                f'multiple encrypted {track_name} tracks; cannot disambiguate',
+                handler=handler.decode('latin-1', 'replace'),
+                count=len(enc_tracks),
+            )
+        if not enc_tracks:
+            continue
+        chosen_stbl = enc_tracks[0]
+        samples = _extract_classic_stbl_samples(buf, chosen_stbl, handler_label=handler.decode('latin-1', 'replace'))
         decrypted_handlers.add(handler)
+        decrypted_stbl_starts.add(chosen_stbl[0])
         if not samples:
             tracks_decrypted[track_name] = 0
             continue
@@ -1564,7 +1724,7 @@ def decrypt_classic_mp4(
             provided=sorted(keys_by_track.keys()),
         )
     patched = (
-        patch_classic_codec_boxes(buf, handlers=decrypted_handlers)
+        patch_classic_codec_boxes(buf, handlers=decrypted_handlers, stbl_starts=decrypted_stbl_starts)
         if patch_boxes
         else {'mp4a': 0, 'avc1': 0, 'free': 0}
     )
