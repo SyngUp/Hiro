@@ -19,6 +19,8 @@ from hiro.errors import ConfigError
 
 @dataclass(frozen=True)
 class PreparedAudio:
+    """Source and prepared audio paths, upload metadata, and conversion details."""
+
     source: Path
     path: Path
     metadata: dict[str, Any]

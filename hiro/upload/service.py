@@ -38,6 +38,8 @@ _log = get_logger(__name__)
 
 @dataclass(frozen=True)
 class UploadOptions:
+    """Session, network, media preparation, and matching settings for uploads."""
+
     state: str | Path = "state"
     store_state: str | Path | None = None
     session_file: str | Path | None = None
@@ -170,15 +172,18 @@ class CloudLibrary:
             self.http.close()
 
     def emit(self, phase: str, **fields):
+        """Log an upload phase and pass its fields to the optional event callback."""
         _log.info("upload: {}", phase)
         if self.callback:
             self.callback({"phase": phase, **fields})
 
     def guard(self):
+        """Raise LibraryError when the current upload deadline has expired."""
         if time.monotonic() >= self.deadline:
             raise LibraryError("Upload deadline reached before completion")
 
     def wait(self, milliseconds):
+        """Wait for a service retry delay while enforcing the upload deadline."""
         if type(milliseconds) is not int or milliseconds < 0:
             raise LibraryError("Invalid service retry delay")
         remaining = milliseconds / 1000
@@ -192,6 +197,7 @@ class CloudLibrary:
         self.guard()
 
     def raw(self, url, body=b"", headers=None, method="POST"):
+        """Send a deadline-bounded request, retrying transient GET and HEAD failures."""
         attempts = self.options.retries if method.upper() in ("GET", "HEAD") else 0
         for attempt in range(attempts + 1):
             self.guard()
@@ -208,6 +214,7 @@ class CloudLibrary:
 
     @staticmethod
     def decode(reply):
+        """Decode a successful plist or JSON response into a dictionary."""
         if reply.status != 200:
             raise LibraryError("Cloud library HTTP " + str(reply.status))
         body = reply.body
@@ -224,6 +231,7 @@ class CloudLibrary:
         return value
 
     def post(self, phase: str, url: str, value: dict, *, sign=True, allowed=(0,)):
+        """Post a compressed plist and validate the response status for an upload phase."""
         self.guard()
         _trusted_url(url)
         wire = gzip.compress(plistlib.dumps(value, fmt=plistlib.FMT_XML, sort_keys=False), mtime=0)
@@ -253,6 +261,7 @@ class CloudLibrary:
             Path(temporary).unlink(missing_ok=True)
 
     def initialize(self):
+        """Load the saved session and prepare cloud identity, DAAP, and upload state."""
         state = Path(self.options.state).expanduser()
         store = Path(self.options.store_state or state).expanduser()
         profile = require_store_profile(store / "device.json")
@@ -296,6 +305,7 @@ class CloudLibrary:
         return {"initialized": True, "daap_ready": True}
 
     def daap(self, suffix, body=None, content_type=None):
+        """Send a library DAAP request and return its validated DMAP tree."""
         url = _trusted_url(self.daap_base + suffix)
         headers = {"Client-DAAP-Version": "3.9", "Client-Cloud-DAAP-Version": "1.4/UnknownAndroid", "Client-Cloud-DAAP-Request-Reason": "7", "X-Apple-Cuid": self.common["cuid"], "Content-Type": content_type or ("application/x-dmap-tagged" if body is not None else "application/x-www-form-urlencoded"), "Date": formatdate(self.clock.now(), usegmt=True)}
         reply = self.client.request(self.session, url, body or b"", "POST" if body is not None else "GET", headers)
@@ -308,6 +318,7 @@ class CloudLibrary:
         return tree
 
     def track(self, metadata, identity):
+        """Copy media metadata and add library track defaults and a persistent identity."""
         track = dict(metadata)
         now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         track.update({"persistent-id": identity, "added-date": now, "modified-date": now, "kind": "song", "item-checked": True, "album-id": 0, "bookmarkable": False, "cddb-fingerprint-not-avail": True, "cddb-track-number": 0, "compilation": False, "gapless-duration": int(track["duration"] * track["sample-rate"] / 1000), "gapless-encoding-delay": 0, "gapless-heuristic": 0, "is-ams-video": False, "is-playlist-only": False, "lacks-cover-art": True, "normalized-volume": 0, "show-composer-as-artist": False, "use-work-name-as-display-name": False, "valid-fields": True})
@@ -317,6 +328,7 @@ class CloudLibrary:
         return track
 
     def declare(self, track):
+        """Declare a track and return its cloud identifier and upload work session."""
         start = self.post("request-update", self.bag.get("cloud-library-update-request"), dict(self.common, **{"num-tracks": 1}))
         if "update-id" not in start or "url" not in start:
             raise LibraryError("Update request did not return a task")
@@ -351,6 +363,7 @@ class CloudLibrary:
             self.wait(max(1000, info.get("retry-in-ms", 5000)))
 
     def blob(self, method, url, headers, data):
+        """Send a blob request, record transfer metrics, and return its HTTP status."""
         self.guard()
         _trusted_url(url, blob=True)
         if self.blobs is None:
@@ -369,6 +382,7 @@ class CloudLibrary:
         return reply.status_code
 
     def readback(self, cloud_id):
+        """Read a track's library availability, match status, and media identifier."""
         tree = self.daap("/databases/1/items?" + urlencode({"session-id": self.mlid, "revision-number": 0, "meta": "all", "type": "music"}))
         item = find_item(tree, cloud_id)
         if item is None:
@@ -380,6 +394,7 @@ class CloudLibrary:
         return {"found": True, "available": num("mavl"), "match_status": num("aeCM"), "universal_id": universal.decode("utf-8") if isinstance(universal, bytes) else ""}
 
     def upload_one(self, path, metadata, *, identity_hash, provider=None, document=None):
+        """Add or reuse one track and return transfer and verification results."""
         self.deadline = time.monotonic() + self.options.deadline
         self.item_start_bytes, self.item_start_puts = self.uploaded_bytes, self.blob_requests
         key = hashlib.sha256((identity_hash + json.dumps(metadata, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
@@ -430,6 +445,10 @@ def initialize_library(options: UploadOptions) -> dict:
 
 
 def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=None, dry_run: bool = False) -> dict:
+    """Prepare audio or fingerprint inputs and return per-item upload results.
+
+    Dry runs perform local preparation without contacting the cloud library.
+    """
     _validate(options)
     if not paths:
         raise ConfigError("At least one upload input is required")

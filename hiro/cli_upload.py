@@ -111,6 +111,7 @@ def _compute_fingerprint(args) -> int:
 
 
 def register_upload_command(subparsers, *, default_state: Path) -> None:
+    """Register the upload command, its options, and local fingerprint calculation."""
     parser = subparsers.add_parser(
         'upload', help='Upload local audio files using an existing login session.',
         description='Upload local audio or fingerprint bundles using a saved session. Use upload fingerprint FILE to compute a local acoustic fingerprint without network requests.',

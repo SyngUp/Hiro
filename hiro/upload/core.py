@@ -36,19 +36,27 @@ class UploadError(Exception):
 
 
 class ProtocolError(UploadError):
+    """A work request or response violates the upload protocol."""
+
     pass
 
 
 class CapabilityError(UploadError):
+    """A requested operation needs media or a provider that is unavailable."""
+
     pass
 
 
 class WorkLimitError(UploadError):
+    """The work loop reaches its request limit or deadline."""
+
     pass
 
 
 @dataclass(frozen=True)
 class TrackMedia:
+    """Local audio, duration in milliseconds, and optional companion files."""
+
     audio: Path
     duration_ms: int
     signature: Path | None = None
@@ -68,9 +76,11 @@ class NoFingerprintProvider:
     """缺少指纹时使用原协议失败码；不生成有效声学匹配。"""
 
     def get_fingerprint(self, media: TrackMedia, fingerprint_type: str):
+        """Return None to indicate that no fingerprint is available."""
         return None
 
     def prepare_fingerprint(self, media: TrackMedia, fingerprint_type: str):
+        """Raise CapabilityError because fingerprint preparation is unavailable."""
         raise CapabilityError("未配置该类型声学指纹文件或 provider")
 
 
@@ -78,12 +88,14 @@ class FileFingerprintProvider(NoFingerprintProvider):
     """按类型读取调用方提供的实际声学指纹字节，不解释或重编码。"""
 
     def get_fingerprint(self, media: TrackMedia, fingerprint_type: str):
+        """Read the supplied fingerprint file, or return None when absent."""
         path = {"partial": media.partial, "signature": media.signature}.get(fingerprint_type)
         if path is None:
             return None
         return _read_nonempty(path)
 
     def prepare_fingerprint(self, media: TrackMedia, fingerprint_type: str):
+        """Read supplied fingerprint bytes or raise CapabilityError when absent."""
         value = self.get_fingerprint(media, fingerprint_type)
         if value is None:
             return super().prepare_fingerprint(media, fingerprint_type)
@@ -145,6 +157,7 @@ def mdat_hash(path: Path, algorithm: str = "sha256") -> str:
 
 
 def audio_hash(path: Path, algorithm: str = "sha256") -> str:
+    """Return an uppercase digest of MP4 mdat payloads or other file bytes."""
     path = Path(path)
     with path.open("rb") as stream:
         head = stream.read(8)
@@ -177,6 +190,8 @@ def _integer(value, label, minimum=0):
 
 @dataclass
 class WorkResult:
+    """Completion status, request and action counts, and completed work items."""
+
     all_work_completed: bool = False
     requests: int = 0
     blob_requests: int = 0
@@ -298,6 +313,7 @@ class WorkLoop:
             raise ProtocolError("all-work-completed 与未处理工单冲突")
 
     def run(self, max_requests: int = 250, deadline: float | None = None) -> WorkResult:
+        """Run once to completion within a request limit and optional monotonic deadline."""
         if self._started:
             raise ProtocolError("WorkLoop 实例只可运行一次")
         self._started = True

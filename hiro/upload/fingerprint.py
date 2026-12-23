@@ -441,6 +441,7 @@ class FingerprintProvider:
 
     @property
     def document(self) -> dict[str, Any]:
+        """Return a copy of the fingerprint bundle, generating it on first access."""
         if self._document is None:
             if self.source is None:
                 raise FingerprintError("指纹 provider 缺少音频源。")
@@ -448,11 +449,13 @@ class FingerprintProvider:
         return copy.deepcopy(self._document)
 
     def get_fingerprint(self, media, fingerprint_type: str) -> bytes | None:
+        """Return signature bytes, or None for an unsupported fingerprint type."""
         if fingerprint_type != "signature":
             return None
         return base64.b64decode(self.document["value"], validate=True)
 
     def prepare_fingerprint(self, media, fingerprint_type: str) -> bytes:
+        """Return fingerprint bytes or raise CapabilityError for an unsupported type."""
         value = self.get_fingerprint(media, fingerprint_type)
         if value is None:
             raise CapabilityError("当前未提供 partial/Cantametrix 声学指纹。")
