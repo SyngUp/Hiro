@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hiro import cli
@@ -252,18 +253,20 @@ class CliPackagingTests(unittest.TestCase):
             ('explicit', 'loaded from --cert:'),
         ):
             with self.subTest(source=source):
-                def fake_run(self, *_args, _source=source, **_kwargs):
+                def fake_run(*_args, _source=source, **_kwargs):
                     return {'done': True, 'fps_cert': {'source': _source, 'path': 'state/fps_cert.der'}}
 
                 out = io.StringIO()
                 err = io.StringIO()
-                with patch.object(Runtime, 'run', fake_run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                runtime = SimpleNamespace(run=fake_run)
+                with patch.object(Runtime, 'create', return_value=runtime) as create, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     rc = cli.main(['run', 'https://example.com/song/1', '--json'])
+                create.assert_called_once()
                 self.assertEqual(rc, 0)
                 parsed = json.loads(out.getvalue())
                 self.assertEqual(parsed['fps_cert']['source'], source)
                 err_lines = [line for line in err.getvalue().splitlines() if line.strip()]
-                self.assertEqual(len(err_lines), 1)
+                self.assertEqual(len(err_lines), 1, err.getvalue())
                 self.assertIn(expected, err_lines[0])
 
         parser = cli.build_parser()
