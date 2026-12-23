@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import tempfile
@@ -256,6 +257,7 @@ class CliPackagingTests(unittest.TestCase):
                 def fake_run(*_args, _source=source, **_kwargs):
                     return {'done': True, 'fps_cert': {'source': _source, 'path': 'state/fps_cert.der'}}
 
+                gc.collect()
                 out = io.StringIO()
                 err = io.StringIO()
                 runtime = SimpleNamespace(run=fake_run)
