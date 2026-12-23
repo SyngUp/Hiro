@@ -80,7 +80,9 @@ class CliIntegrationTests(unittest.TestCase):
             pw.write_text('secret', encoding='utf-8')
             out_path = Path(tmp) / 'custom' / 'my-session.json'
             buf = io.StringIO()
-            with mock.patch.object(Runtime, 'login', fake_login), contextlib.redirect_stdout(buf):
+            with mock.patch.object(Runtime, 'login', fake_login), mock.patch(
+                'hiro.upload.initialize_library', return_value={'initialized': True, 'daap_ready': True},
+            ) as library_init, contextlib.redirect_stdout(buf):
                 rc = cli.main([
                     'login', '--email', 'u@example.com', '--password-file', str(pw),
                     '--state', str(Path(tmp) / 'st'),
@@ -90,6 +92,9 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(captured['session_out'], str(out_path))
         self.assertEqual(json.loads(buf.getvalue())['session'], str(out_path))
+        self.assertEqual(json.loads(buf.getvalue())['library'], {'initialized': True, 'daap_ready': True})
+        library_init.assert_called_once()
+        self.assertEqual(library_init.call_args.args[0].session_file, str(out_path))
 
     def test_runtime_login_writes_custom_session_out_consumable_by_run(self) -> None:
         auth_url = 'https://buy.example/auth'

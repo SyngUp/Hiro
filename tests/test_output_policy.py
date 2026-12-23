@@ -136,7 +136,9 @@ class OutputPolicyTests(unittest.TestCase):
                 }
 
             out = io.StringIO()
-            with patch.object(Runtime, "login", fake_login), contextlib.redirect_stdout(out):
+            with patch.object(Runtime, "login", fake_login), patch(
+                'hiro.upload.initialize_library', return_value={'initialized': True, 'daap_ready': True},
+            ) as library_init, contextlib.redirect_stdout(out):
                 rc = cli.main([
                     "login", "--email", "u@example.com",
                     "--password-file", str(pw_file),
@@ -146,6 +148,8 @@ class OutputPolicyTests(unittest.TestCase):
         text = out.getvalue().strip()
         self.assertIn("storefront=143441-1,29", text)
         self.assertIn("guid=store-12hex", text)
+        self.assertIn('library=initialized', text)
+        library_init.assert_called_once()
         self.assertIn(str(sess_file), text)
         self.assertNotIn("9988776655", text)
         self.assertNotIn("secret-adsid-99", text)

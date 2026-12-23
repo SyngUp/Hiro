@@ -29,6 +29,7 @@ from .alac_repair import (
     write_alac_broken_tag,
 )
 from .device_cli import register_device_commands
+from .cli_upload import register_upload_command
 from .cli_support import (
     HiroArgumentParser, TWO_FACTOR_HELP, positive_int, read_password_file,
     two_factor_callback, validate_net_options,
@@ -165,6 +166,14 @@ def _format_login_summary(result: dict[str, Any]) -> str:
         parts.append(f"guid={guid_shape}")
     if session_path:
         parts.append(f"session={session_path}")
+    library = result.get('library')
+    if isinstance(library, dict):
+        if library.get('initialized'):
+            parts.append('library=initialized')
+        elif library.get('skipped'):
+            parts.append('library=skipped')
+        else:
+            parts.append('library=not initialized (session saved)')
     return f"login: {' | '.join(parts)}" if parts else "login: ok"
 
 
@@ -328,6 +337,20 @@ def _login(args) -> int:
     if getattr(args, 'session_out', None):
         kwargs['session_out'] = args.session_out
     result = runtime.login(args.email, password, _two_factor(args.two_factor), **kwargs)
+    if getattr(args, 'library_init', True):
+        try:
+            from .upload import UploadOptions, initialize_library
+            result['library'] = initialize_library(UploadOptions(
+                state=args.state, store_state=store_state, session_file=result.get('session'),
+                proxy=args.proxy, cafile=args.cacert, insecure=args.insecure,
+                timeout=timeout, retries=retries,
+            ))
+        except Exception as exc:
+            error = redact_text(str(exc))
+            result['library'] = {'initialized': False, 'error': error}
+            _log.warning('Login session saved; library initialization failed: {}', error)
+    else:
+        result['library'] = {'initialized': False, 'skipped': True}
     emit_action_output(args, result, _format_login_summary(result))
     return 0
 
@@ -1727,7 +1750,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     """Build the top-level ``hiro`` CLI argument parser, optionally seeded with ``config``."""
     parser = HiroArgumentParser(
         prog="hiro",
-        description="Download songs, collections, videos, and radio; manage account and device state.",
+        description="Download media, upload local audio, and manage account and device state.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Examples:\n  hiro run URL --quality alac\n  hiro radio ra.978194965 --duration 60\n  hiro doctor --net --selftest --strict\n\nUse COMMAND --help for options. Query commands output JSON; other commands\noutput a summary unless --json is given. -q only suppresses stderr logs.",
     )
@@ -1738,6 +1761,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     sub = parser.add_subparsers(dest="command", required=True)
 
     register_device_commands(sub, default_state=DEFAULT_STATE)
+    register_upload_command(sub, default_state=DEFAULT_STATE)
 
     login = sub.add_parser(
         "login",
@@ -1761,6 +1785,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     login.add_argument("--proxy", help="HTTP/HTTPS proxy URL.")
     login.add_argument("--cacert", help="Custom CA certificate bundle path.")
     login.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
+    login.add_argument('--no-library-init', dest='library_init', action='store_false', default=True,
+                       help='Skip cloud library initialization after saving the login session.')
     login.set_defaults(func=_login)
 
     run = sub.add_parser("run", help="Download songs, albums, playlists, artists, videos, or station URLs.")

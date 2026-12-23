@@ -100,10 +100,13 @@ class CliAuditTests(unittest.TestCase):
                 self.assertEqual(two_factor(), '123456')
                 return {'ok': True}
             runtime = SimpleNamespace(login=login)
-            with patch.object(Runtime, 'create', return_value=runtime), patch('sys.stdin', io.StringIO('123456\n')):
+            with patch.object(Runtime, 'create', return_value=runtime), patch(
+                'hiro.upload.initialize_library', return_value={'initialized': True, 'daap_ready': True},
+            ) as library_init, patch('sys.stdin', io.StringIO('123456\n')):
                 rc, out, err = self.invoke(['login', '--email', 'test@example.invalid', '--password-file', str(pw), '--json'])
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out), {'ok': True})
+            self.assertEqual(json.loads(out), {'ok': True, 'library': {'initialized': True, 'daap_ready': True}})
+            library_init.assert_called_once()
             self.assertIn('verification code', err)
             code = Path(tmp) / 'code'
             code.write_text('123456\n', encoding='utf-8')

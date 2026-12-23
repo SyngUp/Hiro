@@ -328,13 +328,30 @@ class Clock:
             return self.offset
 
 
+def _configure_tls_versions(context, minimum, maximum) -> None:
+    """Apply optional protocol bounds to native and truststore contexts."""
+    if minimum is not None and maximum is not None and maximum > 0 and minimum > maximum:
+        raise ValueError("TLS minimum version exceeds maximum version")
+    for name, value in (("minimum_version", minimum), ("maximum_version", maximum)):
+        if value is None:
+            continue
+        if isinstance(context, _raw_ssl_context_cls()):
+            # Native descriptors remain valid after optional truststore injection.
+            getattr(_ssl._SSLContext, name).__set__(context, value)
+        else:
+            setattr(context, name, value)
+
+
 class HttpClient:
     """Synchronous HTTP/HTTPS client with TLS truststore support, retries, and clock tracking."""
     def __init__(self, clock: Clock | None = None, timeout: float = 30.0,
                  user_agent: str = DEFAULT_UA, proxy: str | None = None,
                  cafile: str | None = None, insecure: bool = False,
                  retries: int = DEFAULT_RETRIES,
-                 backoff_base: float = DEFAULT_BACKOFF_BASE) -> None:
+                 backoff_base: float = DEFAULT_BACKOFF_BASE,
+                 http2: bool | None = None,
+                 tls_minimum_version: ssl.TLSVersion | None = None,
+                 tls_maximum_version: ssl.TLSVersion | None = None) -> None:
         if retries < 0:
             raise ValueError('retries must be >= 0')
         if backoff_base < 0:
@@ -346,9 +363,12 @@ class HttpClient:
         self.backoff_base = float(backoff_base)
         self._cafile = cafile
         self._insecure = insecure
+        self._tls_minimum_version = tls_minimum_version
+        self._tls_maximum_version = tls_maximum_version
         self.context, self.truststore_active = _build_ssl_context(cafile, insecure)
+        _configure_tls_versions(self.context, tls_minimum_version, tls_maximum_version)
         self.proxy = proxy
-        self.http2 = _http2_available()
+        self.http2 = _http2_available() if http2 is None else bool(http2)
         normalized_proxy = _normalize_proxy(proxy)
         self._normalized_proxy = normalized_proxy
         self._gsa_lock = threading.Lock()
@@ -371,6 +391,7 @@ class HttpClient:
                     self._insecure,
                     include_apple_roots=True,
                 )
+                _configure_tls_versions(gsa_context, self._tls_minimum_version, self._tls_maximum_version)
                 self._gsa_client = httpx.Client(
                     verify=gsa_context,
                     timeout=self.timeout,
@@ -409,12 +430,13 @@ class HttpClient:
 
     def request(self, method: str, url: str, *, headers: dict | None = None,
                 body: bytes | None = None, retries: int | None = None,
-                timeout: float | None = None) -> Response:
+                timeout: float | None = None, follow_redirects: bool | None = None) -> Response:
         """Execute an HTTP request with retry handling for idempotent methods and clock sync."""
         method_upper = method.upper()
         merged = _merge_headers(self.user_agent, headers)
         content = None if (method_upper in ('GET', 'HEAD') and not body) else body
-        follow_redirects = method_upper in ('GET', 'HEAD')
+        if follow_redirects is None:
+            follow_redirects = method_upper in ('GET', 'HEAD')
         configured_retries = self.retries if retries is None else int(retries)
         if configured_retries < 0:
             raise ValueError('retries must be >= 0')

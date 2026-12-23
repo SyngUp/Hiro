@@ -75,7 +75,9 @@ class CliStoreStateTests(unittest.TestCase):
             pw_file = Path(tmp) / 'pw.txt'
             pw_file.write_text('secret-pass\n', encoding='utf-8')
             out = io.StringIO()
-            with patch.object(Runtime, 'login', fake_login), contextlib.redirect_stdout(out):
+            with patch.object(Runtime, 'login', fake_login), patch(
+                'hiro.upload.initialize_library', return_value={'initialized': True, 'daap_ready': True},
+            ) as library_init, contextlib.redirect_stdout(out):
                 code = cli.main([
                     'login', '--email', 'user@example.com',
                     '--password-file', str(pw_file),
@@ -83,7 +85,11 @@ class CliStoreStateTests(unittest.TestCase):
                     '--json',
                 ])
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out.getvalue()), {'status': 'ok'})
+        self.assertEqual(json.loads(out.getvalue()), {
+            'status': 'ok', 'library': {'initialized': True, 'daap_ready': True},
+        })
+        library_init.assert_called_once()
+        self.assertEqual(library_init.call_args.args[0].store_state, str(state_dir))
         self.assertEqual(captured['email'], 'user@example.com')
         self.assertEqual(captured['password'], 'secret-pass')
         self.assertEqual(captured['store_state'], str(state_dir))
@@ -100,7 +106,9 @@ class CliStoreStateTests(unittest.TestCase):
             store_dir = Path(tmp) / 'store'
             pw_file = Path(tmp) / 'pw.txt'
             pw_file.write_text('pw', encoding='utf-8')
-            with patch.object(Runtime, 'login', fake_login), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(Runtime, 'login', fake_login), patch(
+                'hiro.upload.initialize_library', return_value={'initialized': True, 'daap_ready': True},
+            ) as library_init, contextlib.redirect_stdout(io.StringIO()):
                 code1 = cli.main([
                     'login', '--email', 'user@example.com',
                     '--password-file', str(pw_file),
@@ -109,6 +117,8 @@ class CliStoreStateTests(unittest.TestCase):
                 ])
         self.assertEqual(code1, 0)
         self.assertEqual(calls, [{'store_state': str(store_dir)}])
+        library_init.assert_called_once()
+        self.assertEqual(library_init.call_args.args[0].store_state, str(store_dir))
 
     def test_run_forwards_store_state_default_and_explicit(self):
         calls = []

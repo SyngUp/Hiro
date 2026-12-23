@@ -413,11 +413,15 @@ class ConfigLoaderTests(unittest.TestCase):
                 f"password-file = \"{pw.as_posix()}\"\n",
                 encoding="utf-8",
             )
-            with patch.object(Runtime, "login", fake_login), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(Runtime, "login", fake_login), patch(
+                'hiro.upload.initialize_library', return_value={'initialized': True, 'daap_ready': True},
+            ) as library_init, contextlib.redirect_stdout(io.StringIO()):
                 rc = cli.main(["--config", str(cfg), "login"])
         self.assertEqual(rc, 0)
         self.assertEqual(captured[0]["email"], "cfg@example.com")
         self.assertEqual(captured[0]["password"], "secret")
+        library_init.assert_called_once()
+        self.assertEqual(Path(library_init.call_args.args[0].store_state), root / 'st')
 
 
 class DryRunAndListVariantsTests(unittest.TestCase):

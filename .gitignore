@@ -4,6 +4,7 @@ __pycache__/
 
 # session material and run artifacts never go into git
 run/
+downloads/
 state/
 tmp/
 fixtures/

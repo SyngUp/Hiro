@@ -28,7 +28,7 @@ from .urls import (
 DEFAULT_CONFIG_FILENAME = "hiro.toml"
 
 _GLOBAL_SECTIONS = frozenset({"defaults", "global", "network"})
-_FLAT_COMMANDS = frozenset({"run", "radio", "login", "doctor", "repair-alac"})
+_FLAT_COMMANDS = frozenset({"run", "radio", "login", "upload", "doctor", "repair-alac"})
 _NESTED_COMMANDS: dict[str, frozenset[str]] = {
     "session": frozenset({"show", "check"}),
     "device": frozenset({"new", "import", "list", "show", "verify", "export", "remove", "slots", "unbind", "migrate-wrapper", "restore-backup"}),
@@ -48,6 +48,8 @@ _STRING_KEYS = frozenset({
     "password_file",
     "two_factor",
     "session_out",
+    "title", "artist", "album", "album_artist",
+    "fingerprint_file",
     "pod",
     "bag_url",
     "start_url",
@@ -78,6 +80,10 @@ _BOOL_KEYS = frozenset({
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
+    "verify": ("verify", False),
+    "no_verify": ("verify", True),
+    "library_init": ("library_init", False),
+    "no_library_init": ("library_init", True),
     "metadata": ("no_metadata", True),
     "no_metadata": ("no_metadata", False),
     "artwork": ("no_artwork", True),
@@ -389,7 +395,7 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["lyrics_format"] = raw_fmt
             continue
 
-        if key in ("artwork_size", "order", "half_window"):
+        if key in ("artwork_size", "order", "half_window", "bitrate", "track_number", "track_count", "year"):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ConfigError(
                     f"config key {raw_key!r} must be a positive integer",
@@ -405,15 +411,29 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             parsed["artwork_format"] = validate_artwork_format(raw_art_fmt)
             continue
 
-        if key == "timeout":
+        if key == "mode":
+            mode = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
+            if mode not in ("auto", "file", "fingerprint"):
+                raise ConfigError("config key 'mode' must be auto, file, or fingerprint", key=raw_key, path=str(path))
+            parsed[key] = mode
+            continue
+
+        if key == "transcode":
+            transcode = _require_str(value, key=raw_key, path=path, allow_empty=False).strip().lower()
+            if transcode not in ("auto", "always", "never"):
+                raise ConfigError("config key 'transcode' must be auto, always, or never", key=raw_key, path=str(path))
+            parsed[key] = transcode
+            continue
+
+        if key in ("timeout", "deadline"):
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
                 raise ConfigError(
-                    "config key 'timeout' must be a positive number",
+                    f"config key {raw_key!r} must be a positive number",
                     key=raw_key,
                     value=value,
                     path=str(path),
                 )
-            parsed["timeout"] = float(value)
+            parsed[key] = float(value)
             continue
 
         if key == "retries":
