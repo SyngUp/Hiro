@@ -14,7 +14,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit
 
 from . import ckc as ckc_mod
 from . import m3u8 as playlist_mod
@@ -34,7 +34,7 @@ AMP_TOKEN_URL = PLAY_HOST + '/WebObjects/MZPlay.woa/wa/createMusicToken'
 AMP_API_HOST = 'https://amp-api.music.apple.com'
 AMP_CATALOG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/%(collection)s/%(resource_id)s'
 AMP_SONG_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs/%(adam_id)s'
-AMP_LYRICS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/songs/%(adam_id)s/lyrics'
+AMP_LYRICS_URL = AMP_SONG_URL + '/lyrics'
 AMP_ARTIST_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s'
 AMP_ARTIST_ALBUMS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/albums'
 AMP_ARTIST_SONGS_URL = AMP_API_HOST + '/v1/catalog/%(storefront)s/artists/%(resource_id)s/songs'
@@ -1040,6 +1040,18 @@ _STOREFRONT_PRIMARY_LANGUAGE: dict[str, str] = {
 }
 
 
+def validate_language(value: str | None) -> str:
+    """Validate a catalog language tag, preserving its spelling or the storefront default."""
+    if value is None:
+        return ''
+    if not isinstance(value, str):
+        raise ConfigError('language must be a string')
+    tag = value.strip()
+    if tag and not re.fullmatch(r'[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]+)*', tag):
+        raise ConfigError('invalid language tag (expected e.g. en-US or zh-Hans_CN)', language=value)
+    return tag
+
+
 def storefront_language(storefront: str | None, fallback: str = 'en-US') -> str:
     """Return the primary catalog language for a storefront from an offline table."""
     code = storefront_country_code(storefront, fallback='')
@@ -1088,6 +1100,20 @@ def _extract_amp_artist_names(items: list[Any]) -> tuple[str, ...]:
         if name:
             names.append(name)
     return tuple(names)
+
+
+def _with_catalog_language(url: str, language: str | None) -> str:
+    """Replace any language in an AMP continuation without re-encoding other parameters."""
+    tag = validate_language(language)
+    parts = urlsplit(url)
+    query = [pair for pair in parts.query.split('&') if pair and unquote_plus(pair.partition('=')[0]) != 'l']
+    if tag:
+        query.append('l=' + tag)
+    return parts._replace(query='&'.join(query)).geturl()
+
+
+def _catalog_track_kind(kind: str) -> str:
+    return 'music-videos' if kind in ('music-video', 'music-videos') else 'songs'
 
 
 def _ensure_query_csv_tokens(url: str, tokens_by_key: Mapping[str, Sequence[str]]) -> str:
@@ -1226,7 +1252,8 @@ def _parse_amp_track_entry(
 
 
 def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
-                             developer_token: str, *, max_pages: int = 20) -> CatalogCollection:
+                             developer_token: str, *, max_pages: int = 20,
+                             language: str | None = None) -> CatalogCollection:
     """Fetch ordered album or playlist tracks from the AMP web catalog API."""
     collection_map = {'album': 'albums', 'playlist': 'playlists'}
     collection_path = collection_map.get(kind)
@@ -1247,7 +1274,7 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
         'Origin': AMP_WEB,
         'Accept': 'application/json',
     }
-    response = http(url, b'', headers, 'GET')
+    response = http(_with_catalog_language(url, language), b'', headers, 'GET')
     if response.status != 200:
         raise PlaylistError('amp catalog HTTP %d' % response.status, kind=kind, id=resource_id)
     try:
@@ -1286,7 +1313,7 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
     pages = 1
     while isinstance(next_path, str) and next_path and pages < max_pages:
         next_url = _ensure_query_csv_tokens(urljoin(AMP_API_HOST + '/', next_path), page_include)
-        next_resp = http(next_url, b'', headers, 'GET')
+        next_resp = http(_with_catalog_language(next_url, language), b'', headers, 'GET')
         if next_resp.status != 200:
             raise PlaylistError('amp catalog page HTTP %d' % next_resp.status, kind=kind, id=resource_id)
         try:
@@ -1345,7 +1372,8 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
     )
 
 
-def fetch_amp_artist_info(http, resource_id: str, storefront: str, developer_token: str) -> tuple[str, str]:
+def fetch_amp_artist_info(http, resource_id: str, storefront: str, developer_token: str, *,
+                          language: str | None = None) -> tuple[str, str]:
     """Return ``(artist_name, artist_id)`` for an artist catalog id."""
     sf = storefront_country_code(storefront)
     url = AMP_ARTIST_URL % {'storefront': sf, 'resource_id': resource_id}
@@ -1354,7 +1382,7 @@ def fetch_amp_artist_info(http, resource_id: str, storefront: str, developer_tok
         'Origin': AMP_WEB,
         'Accept': 'application/json',
     }
-    response = http(url, b'', headers, 'GET')
+    response = http(_with_catalog_language(url, language), b'', headers, 'GET')
     if response.status != 200:
         raise PlaylistError('amp artist HTTP %d' % response.status, kind='artist', id=resource_id)
     try:
@@ -1370,12 +1398,13 @@ def fetch_amp_artist_info(http, resource_id: str, storefront: str, developer_tok
     return name, artist_id
 
 
-def _iter_amp_paged(http, url: str, headers: dict, *, kind: str, resource_id: str, max_pages: int):
+def _iter_amp_paged(http, url: str, headers: dict, *, kind: str, resource_id: str,
+                    max_pages: int, language: str | None = None):
     """Yield every item across a paginated AMP catalog relationship collection."""
     next_url: str | None = url
     pages = 0
     while isinstance(next_url, str) and next_url and pages < max_pages:
-        response = http(next_url, b'', headers, 'GET')
+        response = http(_with_catalog_language(next_url, language), b'', headers, 'GET')
         if response.status != 200:
             raise PlaylistError(
                 'amp %s page HTTP %d' % (kind, response.status),
@@ -1392,7 +1421,8 @@ def _iter_amp_paged(http, url: str, headers: dict, *, kind: str, resource_id: st
         pages += 1
 
 
-def fetch_amp_artist_albums(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 20) -> list[tuple[str, str, str]]:
+def fetch_amp_artist_albums(http, resource_id: str, storefront: str, developer_token: str, *,
+                            max_pages: int = 20, language: str | None = None) -> list[tuple[str, str, str]]:
     """Return ``[(album_id, album_name, release_date)]`` for an artist, oldest first."""
     sf = storefront_country_code(storefront)
     url = AMP_ARTIST_ALBUMS_URL % {'storefront': sf, 'resource_id': resource_id}
@@ -1403,7 +1433,8 @@ def fetch_amp_artist_albums(http, resource_id: str, storefront: str, developer_t
     }
     albums: list[tuple[str, str, str]] = []
     seen: set[str] = set()
-    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages):
+    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages,
+                                language=language):
         if not isinstance(item, dict):
             continue
         attrs = _as_dict(item.get('attributes'))
@@ -1416,7 +1447,8 @@ def fetch_amp_artist_albums(http, resource_id: str, storefront: str, developer_t
     return albums
 
 
-def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 20) -> list[CatalogTrack]:
+def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_token: str, *,
+                           max_pages: int = 20, language: str | None = None) -> list[CatalogTrack]:
     """Return ``CatalogTrack`` entries for an artist participating-songs catalog."""
     sf = storefront_country_code(storefront)
     url = _ensure_query_csv_tokens(
@@ -1430,7 +1462,8 @@ def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_to
     }
     tracks: list[CatalogTrack] = []
     seen: set[str] = set()
-    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages):
+    for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages,
+                                language=language):
         parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
         if parsed is not None and parsed.adam_id not in seen:
             seen.add(parsed.adam_id)
@@ -1441,6 +1474,7 @@ def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_to
 def fetch_amp_artist_collection(
     http, resource_id: str, storefront: str, developer_token: str, *,
     include_songs: bool = False, max_albums: int = 100, max_pages: int = 20,
+    language: str | None = None,
 ) -> CatalogCollection:
     """Resolve an artist page into an ordered collection of its albums or songs.
 
@@ -1450,19 +1484,23 @@ def fetch_amp_artist_collection(
     Duplicate ``adam_id`` values (e.g. a track on multiple releases) are collapsed.
     """
     sf = storefront_country_code(storefront)
-    artist_name, _artist_id = fetch_amp_artist_info(http, resource_id, storefront, developer_token)
+    artist_name, _artist_id = fetch_amp_artist_info(http, resource_id, storefront, developer_token, language=language)
     tracks: list[CatalogTrack] = []
     seen: set[str] = set()
     skipped_albums = 0
     if include_songs:
-        collected = fetch_amp_artist_songs(http, resource_id, storefront, developer_token, max_pages=max_pages)
+        collected = fetch_amp_artist_songs(
+            http, resource_id, storefront, developer_token, max_pages=max_pages, language=language,
+        )
         source = 'amp-artist-songs'
     else:
         collected = []
-        albums = fetch_amp_artist_albums(http, resource_id, storefront, developer_token, max_pages=max_pages)
+        albums = fetch_amp_artist_albums(
+            http, resource_id, storefront, developer_token, max_pages=max_pages, language=language,
+        )
         for album_id, _album_name, _release in albums[:max_albums]:
             try:
-                album = fetch_amp_catalog_tracks(http, 'album', album_id, storefront, developer_token)
+                album = fetch_amp_catalog_tracks(http, 'album', album_id, storefront, developer_token, language=language)
             except Exception:  # noqa: BLE001 - skip unavailable album, keep the rest
                 skipped_albums += 1
                 continue
@@ -1489,7 +1527,8 @@ def fetch_amp_artist_collection(
     )
 
 
-def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *, max_pages: int = 5) -> CatalogCollection:
+def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *,
+                max_pages: int = 5, language: str | None = None) -> CatalogCollection:
     """Resolve an ``isrc:<CODE>`` input via the AMP catalog ISRC filter."""
     sf = storefront_country_code(storefront)
     code = str(resource_id).strip().upper()
@@ -1503,7 +1542,8 @@ def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *
     }
     tracks: list[CatalogTrack] = []
     seen: set[str] = set()
-    for item in _iter_amp_paged(http, url, headers, kind='isrc', resource_id=code, max_pages=max_pages):
+    for item in _iter_amp_paged(http, url, headers, kind='isrc', resource_id=code, max_pages=max_pages,
+                                language=language):
         parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
         if parsed is not None and parsed.adam_id not in seen:
             seen.add(parsed.adam_id)
@@ -1622,8 +1662,10 @@ def fetch_itunes_lookup_tracks(http, album_id: str, storefront: str = 'us') -> C
 
 def resolve_catalog_tracks(http, kind: str, resource_id: str, storefront: str = 'us', *,
                            developer_token: str | None = None,
-                           get_developer_token=None) -> tuple[CatalogCollection, str | None]:
+                           get_developer_token=None,
+                           language: str | None = None) -> tuple[CatalogCollection, str | None]:
     """Resolve album/playlist/artist/ISRC tracks via the AMP catalog API (album lookup fallback)."""
+    language = validate_language(language)
     token = developer_token
 
     def _ensure_token() -> str | None:
@@ -1639,19 +1681,19 @@ def resolve_catalog_tracks(http, kind: str, resource_id: str, storefront: str = 
         active = _ensure_token()
         if not active:
             raise PlaylistError('artist catalog requires a developer token', kind=kind, id=resource_id)
-        return fetch_amp_artist_collection(http, resource_id, storefront, active), token
+        return fetch_amp_artist_collection(http, resource_id, storefront, active, language=language), token
     if kind == 'isrc':
         active = _ensure_token()
         if not active:
             raise PlaylistError('ISRC lookup requires a developer token', kind=kind, id=resource_id)
-        return search_isrc(http, resource_id, storefront, active), token
+        return search_isrc(http, resource_id, storefront, active, language=language), token
 
     amp_error = None
     try:
         active = _ensure_token()
         if not active:
             raise PlaylistError('album catalog requires a developer token', kind=kind, id=resource_id)
-        collection = fetch_amp_catalog_tracks(http, kind, resource_id, storefront, active)
+        collection = fetch_amp_catalog_tracks(http, kind, resource_id, storefront, active, language=language)
         return collection, token
     except Exception as exc:
         amp_error = exc
@@ -1686,11 +1728,12 @@ def _join(base: str, uri: str) -> str:
     return head + '/' + uri
 
 
-def fetch_amp_song_metadata(http, adam_id: str, storefront: str, developer_token: str) -> CatalogTrack:
-    """Fetch single-song metadata and artwork template from the AMP web catalog API."""
+def fetch_amp_song_metadata(http, adam_id: str, storefront: str, developer_token: str, *,
+                            language: str | None = None, kind: str = 'songs') -> CatalogTrack:
+    """Fetch song or music video metadata and artwork template from the AMP web catalog API."""
     sf = storefront_country_code(storefront)
     url = _ensure_query_csv_tokens(
-        AMP_SONG_URL % {'storefront': sf, 'adam_id': str(adam_id)},
+        AMP_CATALOG_URL % {'storefront': sf, 'collection': _catalog_track_kind(kind), 'resource_id': adam_id},
         {'include': ('albums', 'artists')},
     )
     headers = {
@@ -1698,7 +1741,7 @@ def fetch_amp_song_metadata(http, adam_id: str, storefront: str, developer_token
         'Origin': AMP_WEB,
         'Accept': 'application/json',
     }
-    response = http(url, b'', headers, 'GET')
+    response = http(_with_catalog_language(url, language), b'', headers, 'GET')
     if response.status != 200:
         raise PlaylistError('amp song catalog HTTP %d' % response.status, id=str(adam_id))
     try:
@@ -1780,8 +1823,11 @@ def resolve_song_metadata(
     *,
     developer_token: str | None = None,
     get_developer_token=None,
+    language: str | None = None,
+    kind: str = 'songs',
 ) -> tuple[CatalogTrack | None, str | None]:
     """Best-effort single-song metadata lookup (AMP catalog -> public lookup -> None)."""
+    language = validate_language(language)
     token = developer_token
     try:
         if not token:
@@ -1789,7 +1835,7 @@ def resolve_song_metadata(
                 token = get_developer_token()
             else:
                 token = scrape_developer_token()
-        return fetch_amp_song_metadata(http, adam_id, storefront, token), token
+        return fetch_amp_song_metadata(http, adam_id, storefront, token, language=language, kind=kind), token
     except Exception:
         pass
     try:
@@ -2225,8 +2271,11 @@ def fetch_amp_lyrics(
     storefront: str,
     developer_token: str,
     media_user_token: str,
+    *,
+    language: str | None = None,
 ) -> dict | None:
     """Fetch TTML lyrics from the AMP lyrics endpoint (requires developer_token + Media-User-Token)."""
+    language = validate_language(language)
     if not developer_token or not media_user_token:
         return None
     sf = storefront_country_code(storefront)
@@ -2237,6 +2286,16 @@ def fetch_amp_lyrics(
         'Origin': AMP_WEB,
         'Accept': 'application/json',
     }
+    if not language:
+        return _fetch_lyrics_document(http, url, headers, adam_id)
+
+    query = '?' + urlencode({'extend': 'ttmlLocalizations', 'l[lyrics]': language})
+    syllable_url = urljoin(url, 'syllable-lyrics')
+    return (_fetch_lyrics_document(http, syllable_url + query, headers, adam_id)
+            or _fetch_lyrics_document(http, url + query, headers, adam_id))
+
+
+def _fetch_lyrics_document(http, url: str, headers: dict, adam_id: str) -> dict | None:
     response = http(url, b'', headers, 'GET')
     if response.status == 404:
         return None
@@ -2252,14 +2311,15 @@ def fetch_amp_lyrics(
     if not isinstance(data, list) or not data or not isinstance(data[0], dict):
         return None
     attrs = _as_dict(data[0].get('attributes'))
-    ttml = attrs.get('ttml')
-    if not isinstance(ttml, str) or not ttml.strip():
-        return None
-    return {
-        'ttml': ttml,
-        'plain': parse_ttml_lyrics(ttml),
-        'play_params': _as_dict(attrs.get('playParams')),
-    }
+    for field in ('ttmlLocalizations', 'ttml'):
+        ttml = attrs.get(field)
+        if isinstance(ttml, str) and ttml.strip():
+            return {
+                'ttml': ttml,
+                'plain': parse_ttml_lyrics(ttml),
+                'play_params': _as_dict(attrs.get('playParams')),
+            }
+    return None
 
 
 @dataclass(frozen=True)
@@ -2357,20 +2417,59 @@ def _index_extra_text(element, target: dict[str, str]) -> None:
         target[key] = _normalize_text(''.join(element.itertext()))
 
 
-def _collect_lyrics_extras(root) -> tuple[dict[str, str], dict[str, str], str]:
-    """Index ``<translation>``/``<transliteration>`` lines by their ``for`` key."""
+def _translation_tag(track: ET.Element) -> str:
+    return _ttml_attr(track, 'lang').lower().replace('_', '-')
+
+
+def _select_translation(tracks: list[ET.Element], language: str) -> ET.Element | None:
+    """Prefer the requested tag or script, then a track in the same base language."""
+    if not language:
+        return tracks[0] if tracks else None
+    parts = language.lower().replace('_', '-').split('-')
+    if len(parts) >= 3 and len(parts[1]) == 4 and parts[1].isalpha():
+        parts = parts[:2]
+    requested = '-'.join(parts)
+    fallback = None
+    for track in tracks:
+        tag = _translation_tag(track)
+        if tag == requested or tag.startswith(requested + '-'):
+            return track
+        if fallback is None and tag.split('-')[0] == parts[0]:
+            fallback = track
+    return fallback
+
+
+def _collect_lyrics_extras(root, language: str) -> tuple[dict[str, str], dict[str, str], str]:
+    """Index only the selected translation and keep transliteration independent."""
     translations: dict[str, str] = {}
     transliterations: dict[str, str] = {}
-    translation_type = ''
+    tracks: list[ET.Element] = []
+    parents: dict[ET.Element, ET.Element] = {}
     for element in root.iter():
         name = _local_tag(element.tag)
         if name == 'translations':
-            translation_type = translation_type or _ttml_attr(element, 'type')
+            for child in element:
+                parents[child] = element
         elif name == 'translation':
-            translation_type = translation_type or _ttml_attr(element, 'type')
-            _index_extra_text(element, translations)
+            tracks.append(element)
         elif name == 'transliteration':
             _index_extra_text(element, transliterations)
+    selected = _select_translation(tracks, language)
+    translation_type = ''
+    if selected is not None:
+        parent = parents.get(selected)
+        translation_type = _ttml_attr(selected, 'type')
+        if parent is not None and not translation_type:
+            translation_type = _ttml_attr(parent, 'type')
+        if _ttml_attr(selected, 'for'):
+            # Older documents use one <translation for="..."> per line of a track.
+            tag = _translation_tag(selected)
+            for track in tracks:
+                if (parents.get(track) is parent and _ttml_attr(track, 'for')
+                        and _translation_tag(track) == tag):
+                    _index_extra_text(track, translations)
+        else:
+            _index_extra_text(selected, translations)
     return translations, transliterations, translation_type
 
 
@@ -2413,7 +2512,7 @@ def _parse_ttml_line(
     )
 
 
-def parse_ttml(ttml: str) -> TtmlLyrics:
+def parse_ttml(ttml: str, *, language: str | None = None) -> TtmlLyrics:
     """Parse a TTML lyric document into timed lines, stanzas, and translation extras."""
     if not isinstance(ttml, str) or not ttml.strip():
         return TtmlLyrics()
@@ -2421,7 +2520,7 @@ def parse_ttml(ttml: str) -> TtmlLyrics:
         root = ET.fromstring(ttml.strip())
     except ET.ParseError:
         return TtmlLyrics()
-    translations, transliterations, translation_type = _collect_lyrics_extras(root)
+    translations, transliterations, translation_type = _collect_lyrics_extras(root, validate_language(language))
     body = None
     for element in root.iter():
         if _local_tag(element.tag) == 'body':
@@ -2477,6 +2576,7 @@ def _lrc_line(
     translation: bool,
     transliteration: bool,
     translation_type: str,
+    localized: bool,
 ) -> list[str]:
     stamp = _lrc_stamp(line.begin_ms)
     prefix = '[%s]' % stamp if stamp else ''
@@ -2484,7 +2584,8 @@ def _lrc_line(
     replacement = bool(translation and line.translation and translation_type == 'replacement')
     if replacement:
         body = line.translation
-    if karaoke:
+    # Preserve the default word timings unless a requested translation replaces the line.
+    if karaoke and not (localized and replacement):
         timed = [segment for segment in line.segments if segment.begin_ms is not None and segment.text]
         if timed:
             pieces: list[str] = []
@@ -2508,6 +2609,7 @@ def render_lyrics(
     *,
     translation: bool = True,
     transliteration: bool = False,
+    language: str | None = None,
 ) -> str:
     """Render a TTML lyric document as plain text, LRC, karaoke LRC, or raw TTML."""
     requested = (fmt or 'plain').strip().lower()
@@ -2515,7 +2617,7 @@ def render_lyrics(
         raise ValueError('unsupported lyrics format: %r' % (fmt,))
     if requested == 'ttml':
         return ttml if isinstance(ttml, str) else ''
-    document = parse_ttml(ttml)
+    document = parse_ttml(ttml, language=language)
     if requested == 'plain':
         blocks: list[str] = []
         for stanza in document.stanzas:
@@ -2526,6 +2628,7 @@ def render_lyrics(
                 blocks.append('\n'.join(lines))
         return '\n\n'.join(blocks)
     karaoke = requested == 'karaoke'
+    localized = bool(language and language.strip())
     rendered: list[str] = []
     for stanza in document.stanzas:
         for line in stanza:
@@ -2535,6 +2638,7 @@ def render_lyrics(
                 translation=translation,
                 transliteration=transliteration,
                 translation_type=document.translation_type,
+                localized=localized,
             ))
     return '\n'.join(rendered)
 

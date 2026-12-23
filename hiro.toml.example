@@ -18,6 +18,11 @@ state = "state"
 # Output root directory (used for albums, playlists, batches, and single tracks)
 out = "downloads"
 
+# Catalog language for run and radio (e.g. "en-US" or "zh-Hans_CN").
+# Empty follows the storefront. Localized names affect output paths and tags.
+# iTunes Lookup may return different names. Lyrics omit unavailable translations.
+language = ""
+
 [run]
 # Preferred audio quality:
 #   alac | hi-res | atmos | aac | aac-binaural | aac-downmix | aac-legacy | he-aac | auto

@@ -30,6 +30,7 @@ from .live import (
     KeyMaterial,
     _parse_amp_track_entry,
     _supports_sign_kwargs,
+    _with_catalog_language,
     format_artwork_url,
     storefront_country_code,
 )
@@ -489,12 +490,13 @@ def fetch_station_info(
     user_agent: str = BUNDLE_VERSION,
     artwork_size: int = DEFAULT_ARTWORK_SIZE,
     artwork_format: str = DEFAULT_ARTWORK_FORMAT,
+    language: str | None = None,
 ) -> StationInfo:
     """Fetch station metadata, ``playParams``, and optional ``radio-show`` info from AMP catalog."""
     normalized_id, _ = normalize_station_id(station_id)
     sf = storefront_country_code(storefront)
     base_url = AMP_STATION_URL % {"storefront": sf, "station_id": normalized_id}
-    url = f"{base_url}?include=radio-show"
+    url = _with_catalog_language(f"{base_url}?include=radio-show", language)
     headers = build_android_amp_headers(api_token, media_user_token, user_agent=user_agent)
     response = http(url, b"", headers, "GET")
     if response.status != 200:
@@ -563,6 +565,7 @@ def fetch_station_next_tracks(
     limit: int = DEFAULT_RADIO_TRACK_LIMIT,
     user_agent: str = BUNDLE_VERSION,
     max_requests: int | None = None,
+    language: str | None = None,
 ) -> tuple[CatalogTrack, ...]:
     """Fetch upcoming tracks from a ``format=tracks`` station via ``POST /v1/me/stations/next-tracks``."""
     normalized_id, _ = normalize_station_id(station_id)
@@ -581,7 +584,7 @@ def fetch_station_next_tracks(
         remaining = target_count - len(collected)
         batch_size = min(RADIO_NEXT_TRACKS_BATCH_SIZE, max(1, remaining))
         url = f"{AMP_STATION_NEXT_TRACKS_URL % {'station_id': normalized_id}}?limit={batch_size}"
-        response = http(url, b"", headers, "POST")
+        response = http(_with_catalog_language(url, language), b"", headers, "POST")
         if response.status != 200:
             raise PlaylistError(
                 f"radio next-tracks HTTP {response.status}",

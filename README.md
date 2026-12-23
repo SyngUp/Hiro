@@ -175,6 +175,12 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 | `--no-metadata` | Skip standard MP4 metadata tags |
 | `--no-faststart` | Disable M4A faststart remuxing |
 
+#### Metadata language
+
+Use `hiro run --language en-US "<URL>"` or `hiro radio --language ja-JP "<STATION_URL>"` to request localized names for output paths and tags. Set `language` in `hiro.toml` for a persistent preference. By default Hiro follows the storefront and ignores `?l=` in pasted links. Pass `--language ""` to reset the preference for one command.
+
+Apple Music determines which names are available. If AMP falls back to iTunes Lookup, the result may use the storefront language. Embedded and sidecar LRC and karaoke lyrics use a matching translation when available, otherwise they keep the original lyrics. Plain text keeps the original lines and raw TTML preserves the full document.
+
 #### Choosing lyrics and artwork outputs
 
 For song downloads, `hiro run` enables all four outputs by default. Turn off any one independently. The master switches above take precedence. Use `--artwork` or `--lyrics` to re-enable retrieval if it was disabled in `hiro.toml`.
@@ -238,6 +244,7 @@ Copy [`hiro.toml.example`](hiro.toml.example) to `hiro.toml` in the working dire
 [defaults]
 state = "state"
 out = "downloads"
+language = ""                             # storefront default, or e.g. "zh-Hans_CN"
 
 [run]
 quality = "alac"

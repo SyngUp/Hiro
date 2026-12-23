@@ -38,6 +38,7 @@ from .live import (
     request_master_playlist,
     request_media_user_token,
     validate_artwork_format,
+    validate_language,
 )
 from .log import emit_action_output, format_bytes, get_logger, print_json, redact_text, sanitize_url, setup_logging
 from .media_pipeline import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY, validate_concurrency
@@ -109,6 +110,14 @@ def _quality_arg(value: str) -> str:
     """argparse type adapter for --quality: accept tier aliases and audio-* group ids."""
     try:
         return validate_quality(value)
+    except ConfigError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _language_arg(value: str) -> str:
+    """Validate --language before opening a session."""
+    try:
+        return validate_language(value)
     except ConfigError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
@@ -617,6 +626,7 @@ def _run_inspect(
                 out=args.out,
                 duration=kwargs.get('duration'),
                 storefront=first_link.storefront,
+                language=kwargs.get('language'),
                 store_state=store_state,
                 session_path=kwargs.get('session_path'),
                 cert_path=kwargs.get('cert_path'),
@@ -660,6 +670,7 @@ def _run_inspect(
             two_factor=kwargs.get('two_factor'),
             skip_precheck=bool(kwargs.get('skip_precheck', False)),
         )
+        ctx['language'] = kwargs.get('language', '')
         runtime._run_subscription_precheck(ctx)
         link = first_link
         if _is_collection_link(link):
@@ -721,6 +732,7 @@ def _run_inspect(
             two_factor=kwargs.get('two_factor'),
             skip_precheck=bool(kwargs.get('skip_precheck', False)),
         )
+        ctx['language'] = kwargs.get('language', '')
         all_batch_stations = (
             bool(parsed_batch_links)
             and all(lk.kind == 'station' for lk in parsed_batch_links)
@@ -1159,6 +1171,7 @@ def _run_inspect(
                 out=str(out_dir) if out_dir is not None else args.out,
                 duration=kwargs.get('duration'),
                 storefront=station_link.storefront,
+                language=kwargs.get('language'),
                 store_state=store_state,
                 session_path=kwargs.get('session_path'),
                 cert_path=kwargs.get('cert_path'),
@@ -1299,6 +1312,8 @@ def _run(args) -> int:
         kwargs['alac_repair'] = False
     if getattr(args, 'ffmpeg_verify', False):
         kwargs['ffmpeg_verify'] = True
+    if getattr(args, 'language', None) is not None:
+        kwargs['language'] = args.language
     if getattr(args, 'lyrics_format', None):
         kwargs['lyrics_format'] = args.lyrics_format
     if not getattr(args, 'save_sidecars', True):
@@ -1421,6 +1436,8 @@ def _radio(args) -> int:
         'dry_run': bool(getattr(args, 'dry_run', False)),
         'subtitles': getattr(args, 'subtitles', 'sidecar'),
     }
+    if getattr(args, 'language', None) is not None:
+        kwargs['language'] = args.language
     if getattr(args, 'storefront', None):
         kwargs['storefront'] = args.storefront
     if getattr(args, 'session', None):
@@ -1641,6 +1658,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("urls", nargs="*", metavar="URL", help="One or more media link URLs (song, album, playlist, or video).")
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")
+    run.add_argument("--language", type=_language_arg, default=None, help="Catalog and lyrics language (e.g. en-US, zh-Hans_CN). Pass an empty string for the storefront default.")
     run.add_argument("--quality", type=_quality_arg, default="alac", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: alac." % ", ".join(SUPPORTED_QUALITIES))
     run.add_argument("--quality-priority", default=None, help="Comma-separated codec fallback chain tried when the requested --quality is unavailable (e.g. 'alac,aac').")
     run.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for music-video/Classic assets (default: best).")
@@ -1775,6 +1793,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("station", help="Station ID (e.g. ra.978194965) or full station URL.")
     radio.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds (default: full episode for VOD, 30s for live streams).")
     radio.add_argument("--limit", type=int, default=DEFAULT_RADIO_TRACK_LIMIT, help=f"Number of tracks to fetch from a tracks-based station (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
+    radio.add_argument("--language", type=_language_arg, default=None, help="Catalog and lyrics language (e.g. en-US, zh-Hans_CN). Pass an empty string for the storefront default.")
     radio.add_argument("--quality", type=_quality_arg, default="auto", help="Preferred audio quality: %s, or an HLS audio group id (e.g. audio-alac-stereo-192000-24, audio-HE-stereo-64); default: auto." % ", ".join(SUPPORTED_QUALITIES))
     radio.add_argument("--subtitles", choices=("off", "embed", "sidecar"), default="sidecar", help="Subtitle handling for video radio streams that expose a SUBTITLES track: off, embed (falls back to sidecar; pure-Python muxer has no mov_text), or sidecar (default).")
     radio.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for video radio episodes/streams (default: best).")

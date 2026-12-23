@@ -174,6 +174,12 @@ hiro run "<PLAYLIST_URL>" --playlist-name-template "{playlist_index:02d} - {titl
 | `--no-metadata` | 跳过写入常规 MP4 元数据标签 |
 | `--no-faststart` | 禁用 M4A `faststart` 流式优化重封装 |
 
+#### 元数据语言
+
+用 `hiro run --language en-US "<URL>"` 或 `hiro radio --language ja-JP "<STATION_URL>"` 指定元数据语言。返回的本地化名称会用于生成输出路径和写入标签。可在 `hiro.toml` 中设置 `language`。默认跟随商店地区，忽略粘贴链接中的 `?l=`。传入 `--language ""` 可让本次命令恢复默认。
+
+可用语言取决于 Apple Music。AMP 查询失败并回退到 iTunes Lookup 时，名称可能沿用商店默认语言。内嵌和外挂的 LRC、卡拉 OK 歌词会选用匹配的译文，找不到时保留原文。纯文本只输出原文，原始 TTML 保留完整文档。
+
 #### 单独控制歌词和封面
 
 `hiro run` 下载歌曲时，以下四项默认开启。关闭其中一项不影响其他三项。上表的总开关优先。如果在 `hiro.toml` 中关闭了封面或歌词获取，可以用 `--artwork` 或 `--lyrics` 重新开启。
@@ -237,6 +243,7 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 [defaults]
 state = "state"
 out = "downloads"
+language = ""                             # 默认跟随商店地区，也可填 "zh-Hans_CN"
 
 [run]
 quality = "alac"
