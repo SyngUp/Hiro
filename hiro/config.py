@@ -10,7 +10,7 @@ import tomllib
 from typing import Any, Sequence
 
 from .errors import ConfigError
-from .live import validate_artwork_format
+from .live import validate_artwork_format, validate_language
 from .media_pipeline import validate_concurrency
 from .radio import validate_radio_duration, validate_radio_track_limit, validate_subtitles_mode
 from .urls import (
@@ -242,6 +242,10 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
             seen_dest_sources[dest] = raw_key
             flag = _require_bool(value, key=raw_key, path=path)
             parsed[dest] = (not flag) if invert else flag
+            continue
+
+        if key == "language":
+            parsed[key] = validate_language(_require_str(value, key=raw_key, path=path, allow_empty=True))
             continue
 
         if key == "quality":

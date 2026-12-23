@@ -58,6 +58,8 @@ from .live import (
     DEFAULT_ARTWORK_FORMAT,
     DEFAULT_ARTWORK_SIZE,
     validate_artwork_format,
+    validate_language,
+    _catalog_track_kind,
     FPS_CERT_URL,
     dispatch_classic_assets,
     dispatch_hls_playlist_url,
@@ -1161,7 +1163,7 @@ class Runtime:
     def _resolve_catalog(self, ctx: dict, link: StoreLink):
         session = ctx['session']
         storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
-        if link.storefront:
+        if link.storefront and not ctx.get('language'):
             _language, _language_warning = resolve_storefront_language(link.storefront)
             if _language_warning:
                 _log.warning('storefront: {}', _language_warning)
@@ -1179,6 +1181,7 @@ class Runtime:
                 storefront,
                 developer_token=ctx.get('developer_token'),
                 get_developer_token=_get_dev_token,
+                language=ctx.get('language'),
             )
             if token:
                 ctx['developer_token'] = token
@@ -1550,10 +1553,10 @@ class Runtime:
         raise ConfigError('no quality candidate available')
 
     def _resolve_song_meta(self, ctx: dict, link: StoreLink, adam_id: str) -> CatalogTrack | None:
-        """Resolve song metadata once per (storefront, adam_id) with in-flight coalescing."""
+        """Coalesce lookups for the same storefront, resource kind, language and ID."""
         session = ctx['session']
         storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
-        key = (storefront, str(adam_id))
+        key = (storefront, _catalog_track_kind(link.kind), ctx.get('language') or '', str(adam_id))
         cache = ctx.setdefault('meta_cache', {})
         inflight = ctx.setdefault('meta_inflight', {})
         lock = ctx.setdefault('meta_lock', threading.Lock())
@@ -1594,8 +1597,10 @@ class Runtime:
                 ctx['traced_http'],
                 adam_id,
                 storefront,
+                kind=link.kind,
                 developer_token=ctx.get('developer_token'),
                 get_developer_token=_get_dev_token,
+                language=ctx.get('language'),
             )
             if token:
                 ctx['developer_token'] = token
@@ -1666,7 +1671,9 @@ class Runtime:
                 session = ctx['session']
                 storefront = link.storefront or storefront_country_code(getattr(session, 'storefront', None))
                 try:
-                    lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok, mut)
+                    lyric_doc = fetch_amp_lyrics(
+                        ctx['traced_http'], adam_id, storefront, dev_tok, mut, language=ctx.get('language'),
+                    )
                 except FpsError as exc:
                     if used_cached_token:
                         with lyrics_lock:
@@ -1678,7 +1685,9 @@ class Runtime:
                             )
                         if mut2 and dev_tok2:
                             try:
-                                lyric_doc = fetch_amp_lyrics(ctx['traced_http'], adam_id, storefront, dev_tok2, mut2)
+                                lyric_doc = fetch_amp_lyrics(
+                                    ctx['traced_http'], adam_id, storefront, dev_tok2, mut2, language=ctx.get('language'),
+                                )
                             except Exception as retry_exc:  # noqa: BLE001
                                 lyric_doc = None
                                 lyrics_status = f'skipped: {retry_exc}'
@@ -1701,7 +1710,10 @@ class Runtime:
                         lyrics_ttml = raw_ttml
                         if outputs.embed_lyrics:
                             try:
-                                lyrics_text = render_lyrics(raw_ttml, lyrics_format, translation=True, transliteration=True)
+                                lyrics_text = render_lyrics(
+                                    raw_ttml, lyrics_format, translation=True, transliteration=True,
+                                    language=ctx.get('language'),
+                                )
                             except ValueError:
                                 lyrics_text = str(lyric_doc.get('plain') or '') if lyric_doc else ''
                             lyrics_status = 'embedded' if lyrics_text else 'unavailable'
@@ -2722,6 +2734,7 @@ class Runtime:
             embed_metadata: bool = True, embed_artwork: bool = True,
             artwork_size: int = DEFAULT_ARTWORK_SIZE,
             artwork_format: str = DEFAULT_ARTWORK_FORMAT,
+            language: str | None = None,
             fetch_lyrics: bool = True, media_user_token: str | None = None,
             lyrics_format: str = 'lrc', save_sidecars: bool = True,
             media_outputs: MediaOutputs = MediaOutputs(),
@@ -2745,6 +2758,7 @@ class Runtime:
             subtitles: str = 'sidecar',
             fsync: bool = True) -> dict:
         """Resolve, download, decrypt, and tag a single track, collection, or radio station URL."""
+        language = validate_language(language)
         song_concurrency = validate_concurrency(song_concurrency)
         link = parse_link(url)
         if link.kind == 'station':
@@ -2754,6 +2768,7 @@ class Runtime:
                 out=out,
                 duration=duration,
                 storefront=link.storefront,
+                language=language,
                 store_state=store_state,
                 session_path=session_path,
                 cert_path=cert_path,
@@ -2827,6 +2842,7 @@ class Runtime:
         ctx['save_playlist'] = bool(save_playlist)
         ctx['muxer'] = str(muxer or 'none').strip().lower()
         ctx['muxer_backend'] = resolve_muxer(ctx['muxer'])
+        ctx['language'] = language
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
         ctx['fsync'] = bool(fsync)
@@ -3222,6 +3238,7 @@ class Runtime:
         *,
         duration: float | None = None,
         storefront: str | None = None,
+        language: str | None = None,
         store_state=None,
         session_path=None,
         cert_path=None,
@@ -3263,6 +3280,7 @@ class Runtime:
         subtitles: str = 'sidecar',
     ) -> dict:
         """Resolve any Apple Music ``ra.`` station (tracks queue, VOD episode, or live stream)."""
+        language = validate_language(language)
         station_id, url_storefront = normalize_station_id(station)
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
@@ -3298,6 +3316,7 @@ class Runtime:
             skip_precheck=skip_precheck,
             lease=lease,
         )
+        ctx['language'] = language
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
         if media_user_token:
@@ -3321,7 +3340,7 @@ class Runtime:
 
         try:
             station_info = fetch_station_info(
-                http, station_id, sf, api_token, mut, user_agent=ua,
+                http, station_id, sf, api_token, mut, user_agent=ua, language=language,
                 artwork_size=artwork_size, artwork_format=artwork_format,
             )
         except PlaylistError as exc:
@@ -3333,7 +3352,7 @@ class Runtime:
                         detail=token_err or 'unavailable',
                     ) from exc
                 station_info = fetch_station_info(
-                    http, station_id, sf, api_token, mut, user_agent=ua,
+                    http, station_id, sf, api_token, mut, user_agent=ua, language=language,
                     artwork_size=artwork_size, artwork_format=artwork_format,
                 )
             else:
@@ -3370,6 +3389,7 @@ class Runtime:
                     api_token,
                     mut,
                     limit=limit_val,
+                    language=language,
                     user_agent=ua,
                 )
             except PlaylistError as exc:
@@ -3386,6 +3406,7 @@ class Runtime:
                         api_token,
                         mut,
                         limit=limit_val,
+                        language=language,
                         user_agent=ua,
                     )
                 else:
@@ -3959,6 +3980,7 @@ class Runtime:
                   embed_metadata: bool = True, embed_artwork: bool = True,
                   artwork_size: int = DEFAULT_ARTWORK_SIZE,
                   artwork_format: str = DEFAULT_ARTWORK_FORMAT,
+                  language: str | None = None,
                   fetch_lyrics: bool = True, media_user_token: str | None = None,
                   lyrics_format: str = 'lrc', save_sidecars: bool = True,
                   media_outputs: MediaOutputs = MediaOutputs(),
@@ -3982,6 +4004,7 @@ class Runtime:
                   subtitles: str = 'sidecar',
                   fsync: bool = True) -> dict:
         """Process multiple media URLs under shared session/lease state and return a summary."""
+        language = validate_language(language)
         quality = validate_quality(quality)
         video_quality = validate_video_quality(video_quality)
         concurrency = validate_concurrency(concurrency)
@@ -4030,6 +4053,7 @@ class Runtime:
         ctx['save_playlist'] = bool(save_playlist)
         ctx['muxer'] = str(muxer or 'none').strip().lower()
         ctx['muxer_backend'] = resolve_muxer(ctx['muxer'])
+        ctx['language'] = language
         ctx['progressive'] = bool(progressive)
         ctx['resume'] = bool(resume)
         ctx['fsync'] = bool(fsync)
@@ -4401,6 +4425,7 @@ class Runtime:
                     out=str(out_dir),
                     duration=duration_val,
                     storefront=station_link.storefront,
+                    language=language,
                     store_state=store_state,
                     session_path=session_path,
                     cert_path=cert_path,
@@ -4777,7 +4802,10 @@ def _write_lyrics_sidecar(
     lyrics_format = str(meta_info.get('lyrics_format') or 'plain')
     try:
         name = lyrics_sidecar_name(str(path), lyrics_format)
-        content = render_lyrics(ttml, lyrics_format, translation=True, transliteration=True)
+        content = render_lyrics(
+            ttml, lyrics_format, translation=True, transliteration=True,
+            language=ctx.get('language'),
+        )
     except ValueError as exc:
         _log.warning('lyrics sidecar skipped: {}', exc)
         return None

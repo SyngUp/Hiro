@@ -332,7 +332,7 @@ class CollectionConcurrencyTests(unittest.TestCase):
                 refreshed.set()
             return "dev", ctx["media_user_token"], None
 
-        def fetch(http, track_id, storefront, dev, token):
+        def fetch(http, track_id, storefront, dev, token, *, language=None):
             if token == "old":
                 ready.wait()
                 # One response arrives after a sibling has replaced the cached value.
