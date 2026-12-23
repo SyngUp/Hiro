@@ -70,60 +70,6 @@ First-time use consists of three steps: initialize a device identity, sign in, a
 
    On completion, a summary with the output path, file size, and duration is printed. The resulting file opens directly in any local media player.
 
-## Uploading Local Audio
-
-Use an existing login session to upload local audio to your cloud library:
-
-```bash
-hiro upload audio/song.m4a
-hiro upload audio/song.m4a --mode file
-hiro upload audio/song.fingerprint.json --mode fingerprint
-hiro upload audio/first.m4a audio/second.flac --artist "Example Artist" --album "Example Album"
-hiro upload audio/song.flac --title "Example Song" --track-number 1 --track-count 8 --year 2026
-hiro upload audio/song.flac --dry-run --json
-```
-
-Uploads reuse `--state` (default: `state`) and the saved session. Use `--store-state` for a separate store profile or `--session` for an explicit session file. No new sign-in is requested by `upload`.
-
-Within the same state directory, Hiro can reuse a completed upload with exactly the same source bytes and metadata when its library entry is still available, avoiding another upload. Changed content or metadata requires a new upload. The maximum supported audio file size is 512 MiB.
-
-Choose `--mode auto` (default) to try fingerprint matching with file-upload fallback, `--mode file` to upload the user-provided audio directly, or `--mode fingerprint` to send only a fingerprint for matching. Fingerprint-only mode also accepts a saved fingerprint bundle as its input. `--fingerprint-file <bundle>` supplies a precomputed bundle for a single source; it cannot be combined with `--mode file` or a multi-file batch. A direct file upload does not perform acoustic matching against the catalog. Computing or sending a fingerprint does not itself prove a match; use the returned match and verification status to determine the outcome.
-
-Fingerprint-only mode never sends the audio file. If the service needs audio because no match was found, the result reports `needs_audio: true` and exits 1; use `--mode auto` or `--mode file` to allow audio upload. Direct uploads and automatic file fallback have been verified against the service. Fingerprint submission is available, but a positive match against the official catalog has not yet been verified. Partial fingerprints and Cantametrix fingerprints are not supported.
-
-Compute an acoustic fingerprint locally without signing in or making network requests:
-
-```bash
-hiro upload fingerprint audio/song.flac
-hiro upload fingerprint audio/song.flac -o audio/song.fingerprint.json --duration 120 --overwrite --json
-```
-
-The default output is the source path with `.fingerprint.json` appended. Existing output files require `--overwrite`. `--duration` limits the analyzed audio duration in seconds (default: 120). `fingerprint` is reserved as the first positional word; use `./fingerprint` to upload a file with that literal name. The calculation options `--output`, `--duration`, and `--overwrite` apply only to the local `upload fingerprint` command.
-
-Acoustic fingerprint extraction uses NumPy, which is installed as a required Python dependency. Ordinary audio requires `ffmpeg` for decoding and `ffprobe` for media probing, both on PATH. Only 16 kHz mono PCM WAV input can be decoded entirely in Python. These requirements also apply when `--mode auto` or `--mode fingerprint` computes a fingerprint from an audio file.
-
-Compatible AAC audio uploads directly with the default `--transcode auto`; other formats require `ffmpeg` and `ffprobe` on PATH for AAC conversion and media probing. `--transcode always` forces conversion, while `--transcode never` refuses media that needs conversion. Set the conversion bitrate with `--bitrate <kbps>` (default: 256). `--dry-run` prepares and inspects media locally, including conversion when needed, without making network requests or uploading. Dry runs and local preparation of precomputed fingerprint bundles do not change the cloud library; submitting a bundle with `upload` can add a library entry.
-
-Metadata defaults to the local media tags. Overrides include `--title`, `--artist`, `--album`, `--album-artist`, `--track-number`, `--track-count`, and `--year`. Artist and album overrides can be shared across a batch; title and track-number overrides require exactly one file.
-
-By default, Hiro waits for upload completion and verifies both the library entry and uploaded media. The summary and `--json` result distinguish work completion, library verification, and media verification. `--no-verify` skips media verification and leaves `media_verified` false, while Hiro still checks that the library entry is available after completion. A fingerprint match that adds an existing catalog item uses `verification: "library-only"`; no audio is uploaded and media verification is skipped. TLS certificate verification remains enabled. Uploads require verified TLS: `--insecure` is refused. Use `--cacert <ca-bundle>` for a custom CA and `--proxy <url>` for a proxy. Upload defaults are a 30-second request timeout, 0 retries, and a 300-second completion deadline; change them with `--timeout`, `--retries`, and `--deadline`.
-
-Individual file failures do not stop the remaining batch. Exit status is 0 when all files succeed, 1 when any file fails, and 2 for invalid options or a known global error such as an unusable login session. The final JSON contains per-file results and success/failure counts; dry runs use `mode: "upload-dry-run"` and include preparation details.
-
-Upload defaults can also be set in `hiro.toml`; explicit command-line options take precedence:
-
-```toml
-[upload]
-state = "state"
-mode = "auto"
-transcode = "auto"
-bitrate = 256
-verify = true
-timeout = 30.0
-retries = 0
-deadline = 300.0
-```
-
 ## Downloading
 
 ### Albums and Playlists
@@ -293,6 +239,60 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--relogin` | Re-authenticate once automatically when the session expires (requires `--email` and `--password-file`; the password is not cached) |
 | `--json` | Print the full JSON result to stdout (a human-readable summary is printed by default) |
 | `-v` / `-q` | Verbose stderr logging / errors-only stderr logging; result stdout is retained |
+
+## Uploading Local Audio
+
+Use an existing login session to upload local audio to your cloud library:
+
+```bash
+hiro upload audio/song.m4a
+hiro upload audio/song.m4a --mode file
+hiro upload audio/song.fingerprint.json --mode fingerprint
+hiro upload audio/first.m4a audio/second.flac --artist "Example Artist" --album "Example Album"
+hiro upload audio/song.flac --title "Example Song" --track-number 1 --track-count 8 --year 2026
+hiro upload audio/song.flac --dry-run --json
+```
+
+Uploads reuse `--state` (default: `state`) and the saved session. Use `--store-state` for a separate store profile or `--session` for an explicit session file. No new sign-in is requested by `upload`.
+
+Within the same state directory, Hiro can reuse a completed upload with exactly the same source bytes and metadata when its library entry is still available, avoiding another upload. Changed content or metadata requires a new upload. The maximum supported audio file size is 512 MiB.
+
+Choose `--mode auto` (default) to try fingerprint matching with file-upload fallback, `--mode file` to upload the user-provided audio directly, or `--mode fingerprint` to send only a fingerprint for matching. Fingerprint-only mode also accepts a saved fingerprint bundle as its input. `--fingerprint-file <bundle>` supplies a precomputed bundle for a single source; it cannot be combined with `--mode file` or a multi-file batch. A direct file upload does not perform acoustic matching against the catalog. Computing or sending a fingerprint does not itself prove a match; use the returned match and verification status to determine the outcome.
+
+Fingerprint-only mode never sends the audio file. If the service needs audio because no match was found, the result reports `needs_audio: true` and exits 1; use `--mode auto` or `--mode file` to allow audio upload. Direct uploads and automatic file fallback have been verified against the service. Fingerprint submission is available, but a positive match against the official catalog has not yet been verified. Partial fingerprints and Cantametrix fingerprints are not supported.
+
+Compute an acoustic fingerprint locally without signing in or making network requests:
+
+```bash
+hiro upload fingerprint audio/song.flac
+hiro upload fingerprint audio/song.flac -o audio/song.fingerprint.json --duration 120 --overwrite --json
+```
+
+The default output is the source path with `.fingerprint.json` appended. Existing output files require `--overwrite`. `--duration` limits the analyzed audio duration in seconds (default: 120). `fingerprint` is reserved as the first positional word; use `./fingerprint` to upload a file with that literal name. The calculation options `--output`, `--duration`, and `--overwrite` apply only to the local `upload fingerprint` command.
+
+Acoustic fingerprint extraction uses NumPy, which is installed as a required Python dependency. Ordinary audio requires `ffmpeg` for decoding and `ffprobe` for media probing, both on PATH. Only 16 kHz mono PCM WAV input can be decoded entirely in Python. These requirements also apply when `--mode auto` or `--mode fingerprint` computes a fingerprint from an audio file.
+
+Compatible AAC audio uploads directly with the default `--transcode auto`; other formats require `ffmpeg` and `ffprobe` on PATH for AAC conversion and media probing. `--transcode always` forces conversion, while `--transcode never` refuses media that needs conversion. Set the conversion bitrate with `--bitrate <kbps>` (default: 256). `--dry-run` prepares and inspects media locally, including conversion when needed, without making network requests or uploading. Dry runs and local preparation of precomputed fingerprint bundles do not change the cloud library; submitting a bundle with `upload` can add a library entry.
+
+Metadata defaults to the local media tags. Overrides include `--title`, `--artist`, `--album`, `--album-artist`, `--track-number`, `--track-count`, and `--year`. Artist and album overrides can be shared across a batch; title and track-number overrides require exactly one file.
+
+By default, Hiro waits for upload completion and verifies both the library entry and uploaded media. The summary and `--json` result distinguish work completion, library verification, and media verification. `--no-verify` skips media verification and leaves `media_verified` false, while Hiro still checks that the library entry is available after completion. A fingerprint match that adds an existing catalog item uses `verification: "library-only"`; no audio is uploaded and media verification is skipped. TLS certificate verification remains enabled. Uploads require verified TLS: `--insecure` is refused. Use `--cacert <ca-bundle>` for a custom CA and `--proxy <url>` for a proxy. Upload defaults are a 30-second request timeout, 0 retries, and a 300-second completion deadline; change them with `--timeout`, `--retries`, and `--deadline`.
+
+Individual file failures do not stop the remaining batch. Exit status is 0 when all files succeed, 1 when any file fails, and 2 for invalid options or a known global error such as an unusable login session. The final JSON contains per-file results and success/failure counts; dry runs use `mode: "upload-dry-run"` and include preparation details.
+
+Upload defaults can also be set in `hiro.toml`; explicit command-line options take precedence:
+
+```toml
+[upload]
+state = "state"
+mode = "auto"
+transcode = "auto"
+bitrate = 256
+verify = true
+timeout = 30.0
+retries = 0
+deadline = 300.0
+```
 
 ## Configuration File
 
