@@ -403,21 +403,24 @@ def summarize_session_file(
     path: Path | str,
     *,
     now: float | None = None,
+    state: Path | str | None = None,
+    store_state: Path | str | None = None,
 ) -> dict:
     """Summarize a local session JSON file with zero credential values."""
     target = Path(path).expanduser()
+    recovery = _session_recovery_guidance(target, state=state, store_state=store_state)
     if not target.exists():
         raise ConfigError(
-            f"Store session file does not exist: {target}. Next: run `hiro login` to generate session.json."
+            f"Store session file does not exist: {target}. {recovery}"
         )
     if target.is_dir():
         raise ConfigError(f"store session path is a directory, expected a file: {target}")
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        raise ConfigError(f"invalid store session file {target}: {exc}") from exc
+        raise ConfigError(f"invalid store session file {target}: {exc}. Preserve the original file, check the selected file and UTF-8 encoding. {recovery}") from exc
     if not isinstance(raw, dict):
-        raise ConfigError("store session file must contain a JSON object")
+        raise ConfigError(f"store session file must contain a JSON object: {target}. Preserve the original file. {recovery}")
 
     if "account" in raw:
         session_format = "store"
@@ -609,7 +612,8 @@ def check_session_online(
     target = Path(path).expanduser()
     if max_requests <= 0:
         raise NetError("session check requires a positive logical request budget")
-    summary = summarize_session_file(target)
+    summary = summarize_session_file(target, state=state, store_state=store_state)
+    recovery = _session_recovery_guidance(target, state=state, store_state=store_state)
     if not summary["has_dsid"] or not summary["has_password_token"]:
         return {
             "path": str(target),
@@ -622,7 +626,7 @@ def check_session_online(
             "guid_shape": summary["guid"]["shape"],
             "used_device_profile": False,
             "reason": "missing dsid or passwordToken in session",
-            "guidance": INCOMPLETE_SESSION_GUIDANCE,
+            "guidance": "Session file is missing required fields (dsid or passwordToken). " + recovery,
         }
 
     raw_dict = read_run_session_dict(target)
@@ -734,7 +738,7 @@ def check_session_online(
             "guid_shape": summary["guid"]["shape"],
             "used_device_profile": profile is not None,
             "reason": (failure_info or {}).get("reason") or str(exc),
-            "guidance": RELOGIN_GUIDANCE if failure_info is not None else PROBE_ERROR_GUIDANCE,
+            "guidance": "Session expired or invalid. " + recovery if failure_info is not None else PROBE_ERROR_GUIDANCE,
         }
     finally:
         if http is None:
@@ -754,7 +758,7 @@ def check_session_online(
         "used_device_profile": profile is not None,
         "reason": reason,
         "guidance": (
-            None if valid else RELOGIN_GUIDANCE if status_label == "expired"
+            None if valid else "Session expired or invalid. " + recovery if status_label == "expired"
             else PROBE_REJECTED_GUIDANCE if status_label == "rejected" else PROBE_ERROR_GUIDANCE
         ),
     }
@@ -907,6 +911,20 @@ def classify_session_failure(
                 "error_code": code_val,
             }
     return None
+
+
+def _session_recovery_guidance(
+    target: Path,
+    *,
+    state: Path | str | None = None,
+    store_state: Path | str | None = None,
+) -> str:
+    device_dir = Path(store_state).expanduser() if store_state is not None else target.parent
+    command = build_relogin_command(
+        state=state if state is not None else target.parent,
+        store_state=device_dir, session_path=target,
+    )
+    return f"Next: run `{command}` to regenerate {target}; this replaces that session file. Replace YOUR_EMAIL with your account email."
 
 
 def build_relogin_command(

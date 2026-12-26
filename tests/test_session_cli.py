@@ -15,8 +15,8 @@ from hiro.auth.store import STORE_BAG_URL
 from hiro.errors import ConfigError, NetError
 from hiro.identity import build_identity
 from hiro.session import (
-    INCOMPLETE_SESSION_GUIDANCE,
     RELOGIN_GUIDANCE,
+    build_relogin_command,
     check_session_online,
     classify_guid_shape,
     resolve_session_target,
@@ -80,6 +80,31 @@ def _write_sample_session(
 
 
 class SessionShowTests(unittest.TestCase):
+    def test_missing_and_corrupt_custom_files_preserve_recovery_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, store = root / "auth state", root / "store device"
+            custom = root / "custom's sessions" / "saved.json"
+            command = build_relogin_command(state=state, store_state=store, session_path=custom)
+            for content in (None, b"{broken", b"[]", bytes([255])):
+                with self.subTest(content=content):
+                    if content is not None:
+                        custom.parent.mkdir(parents=True, exist_ok=True)
+                        custom.write_bytes(content)
+                    with self.assertRaises(ConfigError) as caught:
+                        summarize_session_file(custom, state=state, store_state=store)
+                    self.assertIn(command, str(caught.exception))
+                    self.assertIn("replaces that session file", str(caught.exception))
+                    if content is not None:
+                        self.assertIn("Preserve the original file", str(caught.exception))
+                        self.assertEqual(custom.read_bytes(), content)
+            custom.unlink()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cli.main(["--no-config", "session", "show", "--session", str(custom), "--state", str(state)])
+            self.assertEqual(rc, 2)
+            self.assertIn(build_relogin_command(state=state, store_state=custom.parent, session_path=custom), err.getvalue())
+
     def test_classify_guid_shape_variants(self) -> None:
         self.assertEqual(classify_guid_shape(""), "absent")
         self.assertEqual(classify_guid_shape(None), "absent")
@@ -246,7 +271,8 @@ class SessionCheckTests(unittest.TestCase):
             self.assertFalse(res["valid"])
             self.assertEqual(res["status"], "expired")
             self.assertEqual(res["requests"], 2)
-            self.assertEqual(res["guidance"], RELOGIN_GUIDANCE)
+            self.assertIn("--session-out", res["guidance"])
+            self.assertIn(str(session_file), res["guidance"])
             self.assertIn("hiro login", res["guidance"])
             serialized = json.dumps(res, ensure_ascii=False)
             self.assertNotIn("PT-SECRET-VALUE-9999", serialized)
@@ -261,8 +287,31 @@ class SessionCheckTests(unittest.TestCase):
         self.assertFalse(result["valid"])
         self.assertEqual(result["status"], "incomplete")
         self.assertEqual(result["requests"], 0)
-        self.assertEqual(result["guidance"], INCOMPLETE_SESSION_GUIDANCE)
+        self.assertIn("--session-out", result["guidance"])
+        self.assertIn(str(session_file), result["guidance"])
         self.assertEqual(calls, [])
+
+    def test_custom_expired_incomplete_and_failed_checks_keep_all_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state, store = root / "auth state", root / "store device"
+            custom = _write_sample_session(root / "custom sessions" / "saved.json")
+            command = build_relogin_command(state=state, store_state=store, session_path=custom)
+            expired_http, _ = self._make_fake_http(401, b"unauthorized")
+            def failed_http(*args, **kwargs):
+                raise NetError("HTTP 401")
+            with patch("hiro.session._resolve_optional_store_profile", return_value=None):
+                for http in (expired_http, failed_http):
+                    before = custom.read_bytes()
+                    result = check_session_online(custom, state=state, store_state=store, http=http)
+                    self.assertEqual(result["status"], "expired")
+                    self.assertIn(command, result["guidance"])
+                    self.assertEqual(custom.read_bytes(), before)
+            _write_sample_session(custom, password_token="")
+            result = check_session_online(custom, state=state, store_state=store, http=expired_http)
+            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(result["requests"], 0)
+            self.assertIn(command, result["guidance"])
 
     def test_check_explicit_store_state_missing_device_fails_fast(self) -> None:
         fake_http, calls = self._make_fake_http(200, b"{}")

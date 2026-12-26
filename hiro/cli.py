@@ -1644,7 +1644,9 @@ def _session_show(args) -> int:
         session=getattr(args, "session", None),
         state=getattr(args, "state", str(DEFAULT_STATE)),
     )
-    summary = summarize_session_file(target)
+    summary = summarize_session_file(
+        target, state=getattr(args, "state", str(DEFAULT_STATE)),
+    )
     emit_query_output(args, summary)
     return 0
 
