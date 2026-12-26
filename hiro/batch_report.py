@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .log import redact_text, sanitize_url
+from .urls import STORE_HOST
 
 _ITEM_FIELDS = ('index', 'adam_id', 'title', 'url', 'output', 'status', 'error_type', 'error', 'stage', 'code', 'retryable')
 
@@ -18,8 +19,11 @@ def _safe_item(item: dict[str, Any]) -> dict[str, Any]:
     return {key: redact_text(str(value)) if isinstance(value, str) else value for key in _ITEM_FIELDS if (value := item.get(key)) is not None and isinstance(value, (str, int, float, bool))}
 
 
-def _retry_input(item: dict[str, Any]) -> str | None:
+def _retry_input(item: dict[str, Any], *, storefront: str | None = None) -> str | None:
     url = str(item.get('url') or '')
+    resource = str(item.get('adam_id') or '')
+    if not url and resource.isascii() and resource.isdigit() and storefront:
+        url = 'https://' + STORE_HOST + '/' + storefront + '/song/' + resource
     if not url or '\n' in url or '\r' in url or sanitize_url(url) != url:
         return None
     try:
@@ -28,7 +32,6 @@ def _retry_input(item: dict[str, Any]) -> str | None:
         return None
     if parts.scheme not in ('http', 'https') or not parts.netloc:
         return None
-    resource = str(item.get('adam_id') or '')
     if resource and '/album/' in parts.path:
         query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != 'i']
         query.append(('i', resource))
@@ -51,10 +54,15 @@ def save_batch_report(summary: dict[str, Any], *, directory: str | Path | None =
         payload[key] = [_safe_item(item) for item in summary.get(key, ()) if isinstance(item, dict)]
     retry: list[str] = []
     unavailable = 0
+    collection = summary.get('collection') or {}
+    link = summary.get('link') or {}
+    storefront = (collection.get('storefront') if isinstance(collection, dict) else None) or (link.get('storefront') if isinstance(link, dict) else None) or summary.get('storefront')
+    if not isinstance(storefront, str) or len(storefront) != 2 or not storefront.isascii() or not storefront.isalpha():
+        storefront = None
     for item in [*summary.get('failed', ()), *summary.get('not_started', ())]:
         if not isinstance(item, dict):
             continue
-        source = _retry_input(item)
+        source = _retry_input(item, storefront=storefront)
         if source is None:
             unavailable += 1
         elif source not in retry:

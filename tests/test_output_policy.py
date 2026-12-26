@@ -247,6 +247,11 @@ class OutputPolicyTests(unittest.TestCase):
             self.assertEqual(len(retries), 8)
             self.assertNotIn('https://example.invalid/us/song/99', retries)
             self.assertIn('i=8', retries[-1])
+            collection = {'mode': 'batch', 'collection': {'storefront': 'jp'}, 'failed': [{'adam_id': '123', 'title': 'No source URL', 'error': 'unavailable'}]}
+            saved = save_batch_report(collection, directory=tmp)
+            retry_text = Path(saved['retry_file']).read_text(encoding='utf-8')
+            self.assertIn(f'https://{STORE_HOST}/jp/song/123', retry_text)
+            self.assertEqual(json.loads(Path(saved['report_path']).read_text(encoding='utf-8'))['retry_unavailable_count'], 0)
 
     def test_local_input_errors_precede_runtime_or_password_side_effects(self) -> None:
         cases = [['run', 'not-a-link'], ['run', f'https://{STORE_HOST}/us/song/1', '--duration', 'nan'], ['run', f'https://{STORE_HOST}/us/song/1', '--concurrency', '0'], ['run', f'https://{STORE_HOST}/us/song/1', '--tracks', '²'], ['login', '--email', '  '], ['radio', 'invalid-station'] ]
