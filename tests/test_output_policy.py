@@ -110,6 +110,82 @@ class OutputPolicyTests(unittest.TestCase):
         self.assertNotIn("supersecret123", text)
         self.assertIn(REDACTED, text)
 
+    def test_failed_summaries_list_every_item_with_context(self) -> None:
+        failed = [{
+            "index": number + 2,
+            "adam_id": str(100 + number),
+            "title": "Same title",
+            "url": f"https://example.invalid/collection/{number}",
+            "output": f"out/item-{number}.m4a",
+            "error_type": "NetError",
+            "error": f"request failed for item {number}",
+        } for number in range(1, 9)]
+        for mode in ("batch", "radio"):
+            with self.subTest(mode=mode):
+                text = cli._format_run_summary({
+                    "mode": mode, "station_type": "tracks",
+                    "total": 10, "succeeded_count": 2,
+                    "failed_count": 8, "failed": failed,
+                })
+                self.assertEqual(text.count("  failed "), 8)
+                self.assertNotIn("more failed", text)
+                for number, item in enumerate(failed, 1):
+                    self.assertIn(f"failed {number}/8: Same title", text)
+                    self.assertIn(f"item={item['index']} | id={item['adam_id']}", text)
+                    self.assertIn(f"URL: {item['url']}", text)
+                    self.assertIn(f"Output: {item['output']}", text)
+                    self.assertIn(f"Reason: NetError: {item['error']}", text)
+
+    def test_failed_summary_redacts_context_and_indents_multiline_errors(self) -> None:
+        text = "\n".join(cli._format_failed_items([None, {
+            "index": 4,
+            "adam_id": "104",
+            "title": "First line\nSecond line token=synthetic-title-secret",
+            "url": "https://user:synthetic-url-secret@example.invalid/item/104?token=synthetic-query-secret",
+            "output": "out/token=synthetic-path-secret",
+            "error_type": "NetError",
+            "error": "HTTP 503 token=synthetic-error-secret\nTry again later",
+        }, {
+            "url": "https://example.invalid/unresolved",
+            "error_type": "LinkError",
+        }, {}]))
+        self.assertIn("failed 1/3: First line Second line", text)
+        self.assertIn("Reason: NetError: HTTP 503", text)
+        self.assertIn("\n      Try again later", text)
+        self.assertIn("Reason: LinkError", text)
+        self.assertNotIn("Reason: LinkError: LinkError", text)
+        self.assertIn("failed 3/3: unknown", text)
+        for secret in ("title", "url", "query", "path", "error"):
+            self.assertNotIn(f"synthetic-{secret}-secret", text)
+        self.assertIn(REDACTED, text)
+
+    def test_run_batch_quiet_keeps_all_failures_and_json_keeps_records(self) -> None:
+        failed = [{
+            "index": number, "adam_id": str(number),
+            "title": f"Item {number}", "error": f"Failure {number}",
+        } for number in range(1, 9)]
+        batch_result = {
+            "mode": "batch", "total": 8, "succeeded_count": 0,
+            "failed_count": 8, "failed": failed,
+        }
+        for json_mode in (False, True):
+            with self.subTest(json=json_mode), patch.object(Runtime, "create") as create:
+                create.return_value.run_batch.return_value = batch_result
+                out, err = io.StringIO(), io.StringIO()
+                args = ["--no-config", "run", "https://example.invalid/a", "https://example.invalid/b", "-q"]
+                if json_mode:
+                    args.append("--json")
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = cli.main(args)
+                self.assertEqual(rc, 1)
+                self.assertEqual(err.getvalue(), "")
+                if json_mode:
+                    self.assertEqual(json.loads(out.getvalue()), batch_result)
+                else:
+                    self.assertEqual(out.getvalue().count("  failed "), 8)
+                    self.assertIn("failed 8/8: Item 8", out.getvalue())
+                    self.assertIn("Reason: Failure 8", out.getvalue())
+
     def test_login_summary_omits_credentials_and_includes_guid_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

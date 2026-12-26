@@ -177,6 +177,37 @@ def _format_login_summary(result: dict[str, Any]) -> str:
     return f"login: {' | '.join(parts)}" if parts else "login: ok"
 
 
+def _format_failed_items(items: list[Any]) -> list[str]:
+    """List every failed item with enough context to identify it, redacting all fields."""
+    failed = [item for item in items if isinstance(item, dict)]
+    lines: list[str] = []
+
+    def field(value: Any) -> str:
+        return " ".join(redact_text(str(value)).splitlines()).strip()
+
+    for number, item in enumerate(failed, 1):
+        ident = item.get("title") or item.get("adam_id") or item.get("url") or "unknown"
+        lines.append(f"  failed {number}/{len(failed)}: {field(ident)}")
+        context = []
+        if item.get("index") is not None:
+            context.append(f"item={field(item['index'])}")
+        if item.get("adam_id"):
+            context.append(f"id={field(item['adam_id'])}")
+        if context:
+            lines.append(f"    {' | '.join(context)}")
+        for key, label in (("url", "URL"), ("output", "Output")):
+            if item.get(key):
+                lines.append(f"    {label}: {field(item[key])}")
+        error = redact_text(str(item.get("error") or item.get("error_type") or "failed"))
+        error_type = field(item.get("error_type") or "")
+        if item.get("error") and error_type:
+            error = f"{error_type}: {error}"
+        error_lines = error.splitlines() or ["failed"]
+        lines.append(f"    Reason: {error_lines[0]}")
+        lines.extend(f"      {line}" for line in error_lines[1:])
+    return lines
+
+
 def _format_run_summary(summary: dict[str, Any]) -> str:
     if summary.get("mode") == "batch":
         total = int(summary.get("total", 0) or 0)
@@ -204,12 +235,7 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
         if covers:
             parts.append(f"playlist_covers={covers}")
         lines = [f"run: {' | '.join(parts)}"]
-        for item in failed_items[:5]:
-            ident = item.get("title") or item.get("adam_id") or item.get("url") or "unknown"
-            err = redact_text(str(item.get("error") or item.get("error_type") or "failed"))
-            lines.append(f"  failed: {ident}: {err}")
-        if len(failed_items) > 5:
-            lines.append(f"  ... and {len(failed_items) - 5} more failed")
+        lines.extend(_format_failed_items(failed_items))
         return "\n".join(lines)
 
     if summary.get("mode") == "radio":
@@ -233,12 +259,7 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
             lines = [f"radio: {' | '.join(parts)}"]
             raw_radio_failed = summary.get("failed")
             radio_failed: list[Any] = raw_radio_failed if isinstance(raw_radio_failed, list) else []
-            for item in radio_failed[:5]:
-                ident = item.get("title") or item.get("adam_id") or "unknown"
-                err = redact_text(str(item.get("error") or item.get("error_type") or "failed"))
-                lines.append(f"  failed: {ident}: {err}")
-            if len(radio_failed) > 5:
-                lines.append(f"  ... and {len(radio_failed) - 5} more failed")
+            lines.extend(_format_failed_items(radio_failed))
             return "\n".join(lines)
         parts = []
         output = summary.get("output")
