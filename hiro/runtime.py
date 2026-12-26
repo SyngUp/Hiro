@@ -3065,6 +3065,7 @@ class Runtime:
                             'bytes': result['bytes'],
                             'variant': result['variant'],
                             'key_uri': result['key_uri'],
+                            **{key: result[key] for key in ('verification', 'alac_repair', 'ffmpeg_verified', 'status', 'warnings') if key in result},
                             'metadata_applied': result['metadata_applied'],
                             'artwork_embedded': result['artwork_embedded'],
                             'artwork_sidecar': result.get('artwork_sidecar'),
@@ -3686,6 +3687,7 @@ class Runtime:
                             'bytes': result['bytes'],
                             'variant': result['variant'],
                             'key_uri': result['key_uri'],
+                            **{key: result[key] for key in ('verification', 'alac_repair', 'ffmpeg_verified', 'status', 'warnings') if key in result},
                             'metadata_applied': result['metadata_applied'],
                             'artwork_embedded': result['artwork_embedded'],
                             'artwork_sidecar': result.get('artwork_sidecar'),
@@ -4503,6 +4505,7 @@ class Runtime:
                         'bytes': result['bytes'],
                         'variant': result['variant'],
                         'key_uri': result['key_uri'],
+                        **{key: result[key] for key in ('verification', 'alac_repair', 'ffmpeg_verified', 'status', 'warnings') if key in result},
                         'metadata_applied': result['metadata_applied'],
                         'artwork_embedded': result['artwork_embedded'],
                         'artwork_sidecar': result.get('artwork_sidecar'),
@@ -4831,11 +4834,16 @@ def _ffmpeg_decode_verify(path: Path) -> bool | None:
         return None
     try:
         completed = subprocess.run(
-            [ffmpeg, '-v', 'error', '-xerror', '-i', str(path),
+            [ffmpeg, '-nostdin', '-v', 'error', '-xerror', '-i', str(path),
              '-map', '0:v:0?', '-map', '0:a:0?', '-f', 'null', '-'],
             capture_output=True,
             check=False,
+            stdin=subprocess.DEVNULL,
+            timeout=300.0,
         )
+    except subprocess.TimeoutExpired:
+        _log.warning('ffmpeg verify: timed out after 300 seconds; output retained for verification')
+        return False
     except (OSError, subprocess.SubprocessError) as exc:  # pragma: no cover - host dependent
         _log.warning('ffmpeg verify: failed to run ffmpeg: {}', exc)
         return None

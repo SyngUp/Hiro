@@ -208,7 +208,62 @@ def _format_failed_items(items: list[Any]) -> list[str]:
     return lines
 
 
+def _classify_result(summary: dict[str, Any], *, require_decode: bool = False) -> str:
+    """Classify completed outputs separately from successful verification."""
+    require_decode = require_decode or bool(summary.get('verification_requested'))
+    if require_decode:
+        summary['verification_requested'] = True
+    if summary.get('status') == 'cancelled':
+        return 'cancelled'
+    children = [item for item in summary.get('succeeded', ()) if isinstance(item, dict)]
+    child_states = [_classify_result(item, require_decode=require_decode) for item in children]
+    verification = summary.get('verification') or {}
+    repair = summary.get('alac_repair') or {}
+    repair = repair if isinstance(repair, dict) else {}
+    decode = summary.get('ffmpeg_verified', repair.get('ffmpeg_verified'))
+    damaged = int(repair.get('damaged', 0) or 0)
+    repaired = int(repair.get('repaired', 0) or 0)
+    if (isinstance(verification, dict) and verification.get('ok') is False) or decode is False or damaged > repaired or 'verification_failed' in child_states:
+        status = 'verification_failed'
+    elif int(summary.get('failed_count', 0) or 0) or summary.get('status') == 'partial_success' or 'partial_success' in child_states:
+        status = 'partial_success' if children or summary.get('output') else 'failed'
+    elif 'not_verified' in child_states or (require_decode and not children and decode is not True):
+        status = 'not_verified'
+    elif summary.get('warnings') or (isinstance(verification, dict) and verification.get('warnings')):
+        status = 'completed_with_warnings'
+    else:
+        status = 'succeeded'
+    summary['status'] = status
+    return status
+
+
+def _result_exit_code(summary: dict[str, Any]) -> int:
+    status = summary.get('status') or _classify_result(summary)
+    return 130 if status == 'cancelled' else 3 if status in ('verification_failed', 'not_verified') else 1 if status in ('failed', 'partial_success') else 0
+
+
 def _format_run_summary(summary: dict[str, Any]) -> str:
+    status = _classify_result(summary)
+    text = _format_run_summary_body(summary)
+    notes: list[str] = []
+    if status not in ('succeeded', 'completed_with_warnings'):
+        notes.append('Result: ' + status)
+    verification = summary.get('verification') or {}
+    if isinstance(verification, dict):
+        notes.extend(str(note) for note in verification.get('warnings', ()) if note)
+    notes.extend(str(note) for note in summary.get('warnings', ()) if note)
+    repair = summary.get('alac_repair') or {}
+    if isinstance(repair, dict) and int(repair.get('damaged', 0) or 0) > int(repair.get('repaired', 0) or 0):
+        notes.append('Output retained, but some damaged frames remain unrepaired.')
+    if status == 'not_verified':
+        notes.append('Requested decode verification did not complete. Install/check ffmpeg and verify the retained output before using it.')
+    for child in summary.get('succeeded', ()):
+        if isinstance(child, dict) and child.get('status') in ('verification_failed', 'not_verified'):
+            notes.append(f"{child.get('title') or child.get('adam_id') or child.get('output') or 'item'}: {child['status']}")
+    return text + ''.join('\n  ' + redact_text(note) for note in notes)
+
+
+def _format_run_summary_body(summary: dict[str, Any]) -> str:
     if summary.get("mode") == "batch":
         total = int(summary.get("total", 0) or 0)
         succ = int(summary.get("succeeded_count", 0) or 0)
@@ -1444,14 +1499,10 @@ def _run(args) -> int:
             _log.info('FPS certificate loaded from cache: {}', cert_loc)
         elif cert_source == 'explicit':
             _log.info('FPS certificate loaded from --cert: {}', cert_loc)
-    emit_action_output(
-        args,
-        summary,
-        _format_run_summary(summary) if isinstance(summary, dict) else "run: ok",
-    )
-    if isinstance(summary, dict) and summary.get('mode') in ('batch', 'radio') and int(summary.get('failed_count', 0)) > 0:
-        return 1
-    return 0
+    if isinstance(summary, dict):
+        _classify_result(summary, require_decode=bool(getattr(args, 'ffmpeg_verify', False)))
+    emit_action_output(args, summary, _format_run_summary(summary) if isinstance(summary, dict) else "run: ok")
+    return _result_exit_code(summary) if isinstance(summary, dict) else 0
 
 
 def _radio(args) -> int:
@@ -1559,14 +1610,10 @@ def _radio(args) -> int:
     if kwargs['list_variants'] or kwargs['dry_run']:
         print_json(summary)
         return 0
-    emit_action_output(
-        args,
-        summary,
-        _format_run_summary(summary) if isinstance(summary, dict) else 'radio: ok',
-    )
-    if isinstance(summary, dict) and summary.get('station_type') == 'tracks' and int(summary.get('failed_count', 0)) > 0:
-        return 1
-    return 0
+    if isinstance(summary, dict):
+        _classify_result(summary, require_decode=bool(getattr(args, 'ffmpeg_verify', False)))
+    emit_action_output(args, summary, _format_run_summary(summary) if isinstance(summary, dict) else 'radio: ok')
+    return _result_exit_code(summary) if isinstance(summary, dict) else 0
 
 def _doctor(args) -> int:
     from .doctor import build_doctor_report, doctor_report_ok, probe_endpoints
@@ -2221,11 +2268,15 @@ def _repair_alac(args) -> int:
             summary['output'] = str(out)
         finally:
             staged.unlink(missing_ok=True)
+    summary['remaining'] = max(0, summary['damaged'] - summary['repaired'])
+    summary['status'] = 'scanned' if args.dry_run else ('partial_success' if summary['remaining'] else 'succeeded')
     text = _format_repair_alac(summary)
+    if summary['remaining'] and not args.dry_run:
+        text += f"\nPartial repair: {summary['remaining']} damaged frame(s) remain. Output retained; verify before use."
     if summary.get('backup'):
         text += f"\nOriginal preserved: {summary['backup']}\nRestore by copying that backup over {path}."
     emit_action_output(args, summary, text)
-    return 0
+    return 1 if summary['status'] == 'partial_success' else 0
 
 
 def _classic_media_d80(args) -> int:

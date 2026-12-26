@@ -186,6 +186,33 @@ class OutputPolicyTests(unittest.TestCase):
                     self.assertIn("failed 8/8: Item 8", out.getvalue())
                     self.assertIn("Reason: Failure 8", out.getvalue())
 
+    def test_failed_or_unavailable_verification_is_not_success(self) -> None:
+        for sample, strict, expected in (({'verification': {'ok': False, 'warnings': ['decode failed']}}, False, 'verification_failed'), ({'ffmpeg_verified': False}, True, 'verification_failed'), ({'ffmpeg_verified': None}, True, 'not_verified'), ({'alac_repair': {'damaged': 2, 'repaired': 1}}, False, 'verification_failed')):
+            with self.subTest(sample=sample, strict=strict), patch.object(Runtime, 'create') as create:
+                sample['output'] = 'synthetic.m4a'
+                create.return_value.run.return_value = sample
+                out = io.StringIO()
+                args = ['--no-config', 'run', 'https://example.invalid/item/1', '-q']
+                if strict:
+                    args.append('--ffmpeg-verify')
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(args)
+                self.assertEqual(rc, 3)
+                self.assertIn(expected, out.getvalue())
+                self.assertIn('synthetic.m4a', out.getvalue())
+        batch = {'mode': 'batch', 'total': 1, 'succeeded_count': 1, 'failed_count': 0, 'succeeded': [{'title': 'Example', 'verification': {'ok': False}}]}
+        self.assertIn('Example: verification_failed', cli._format_run_summary(batch))
+        self.assertEqual(cli._result_exit_code(batch), 3)
+
+    def test_decode_check_is_bounded_and_noninteractive(self) -> None:
+        import subprocess
+        import hiro.runtime as runtime_module
+        with patch.object(runtime_module.shutil, 'which', return_value='ffmpeg'), patch.object(runtime_module.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ffmpeg', 300)) as process:
+            self.assertIs(runtime_module._ffmpeg_decode_verify(Path('synthetic.bin')), False)
+            self.assertEqual(process.call_args.kwargs['timeout'], 300.0)
+            self.assertEqual(process.call_args.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertIn('-nostdin', process.call_args.args[0])
+
     def test_login_summary_omits_credentials_and_includes_guid_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
