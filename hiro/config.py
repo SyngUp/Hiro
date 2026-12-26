@@ -122,6 +122,7 @@ class HiroConfig:
     path: Path | None = None
     global_values: dict[str, Any] = field(default_factory=dict)
     command_values: dict[tuple[str, ...], dict[str, Any]] = field(default_factory=dict)
+    global_sources: dict[str, str] = field(default_factory=dict)
 
     @property
     def is_empty(self) -> bool:
@@ -535,13 +536,114 @@ def load_config(
         raise ConfigError(f"unknown config section [{raw_key}]", section=raw_key, path=str(target))
 
     global_values: dict[str, Any] = {}
+    global_sources: dict[str, str] = {}
     for sec_name in ("defaults", "global", "network"):
         if sec_name in section_globals:
             global_values.update(section_globals[sec_name])
+            global_sources.update({key: sec_name for key in section_globals[sec_name]})
     if top_scalars:
-        global_values.update(_validate_section_entries(top_scalars, path=target, section="root"))
+        root_values = _validate_section_entries(top_scalars, path=target, section="root")
+        global_values.update(root_values)
+        global_sources.update({key: "root" for key in root_values})
 
-    return HiroConfig(path=target, global_values=global_values, command_values=command_values)
+    return HiroConfig(path=target, global_values=global_values, command_values=command_values, global_sources=global_sources)
+
+
+def _parser_schemas(parser: argparse.ArgumentParser, command_path=()):
+    schemas = {command_path: {action.dest for action in parser._actions
+                              if action.option_strings and action.dest not in
+                              {"help", "version", "config_file", "no_config", "explain_config"}}}
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for name, child in action.choices.items():
+                schemas.update(_parser_schemas(child, command_path + (name,)))
+    return schemas
+
+
+def _validate_command_scopes(parser: argparse.ArgumentParser, config: HiroConfig) -> None:
+    schemas = _parser_schemas(parser)
+    for command_path, values in config.command_values.items():
+        applicable = set().union(*(keys for path, keys in schemas.items()
+                                   if path[:len(command_path)] == command_path))
+        for key in values:
+            if key not in applicable:
+                locations = [".".join(path) for path, keys in schemas.items() if path and key in keys]
+                raise ConfigError(
+                    f"config key {key!r} is not supported in [{'.'.join(command_path)}]",
+                    key=key, section=".".join(command_path),
+                    valid_sections=locations,
+                    hint="Move the key to a supported command section or to [defaults] for shared defaults.",
+                )
+
+
+def prepare_config_explanation(parser: argparse.ArgumentParser) -> None:
+    """Allow inspecting a command before supplying its execution-only inputs."""
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                prepare_config_explanation(child)
+        else:
+            action.required = False
+            if not action.option_strings:
+                if action.nargs is None:
+                    action.nargs = "?"
+                elif action.nargs == "+":
+                    action.nargs = "*"
+
+
+def explain_config(parser: argparse.ArgumentParser, args: argparse.Namespace,
+                   config: HiroConfig, argv: Sequence[str]) -> dict[str, Any]:
+    """Describe effective options and sources without running a command or showing secrets."""
+    from .log import redact_text, sanitize_url
+    selected = [parser]
+    path: tuple[str, ...] = ()
+    current = parser
+    while True:
+        sub = next((a for a in current._actions if isinstance(a, argparse._SubParsersAction)), None)
+        if sub is None:
+            break
+        name = getattr(args, sub.dest, None)
+        if name not in sub.choices:
+            break
+        path += (name,)
+        current = sub.choices[name]
+        selected.append(current)
+    options = {}
+    for current in selected:
+        for action in current._actions:
+            if action.option_strings and hasattr(args, action.dest) and action.dest not in {
+                "help", "version", "config_file", "no_config", "explain_config",
+            }:
+                options.setdefault(action.dest, set()).update(action.option_strings)
+    tokens = list(argv)
+    tokens = tokens[:tokens.index("--")] if "--" in tokens else tokens
+    explicit = {token.split("=", 1)[0] for token in tokens if token.startswith("-")}
+    origins = {key: config.global_sources.get(key, "defaults") for key in config.global_values}
+    for size in range(1, len(path) + 1):
+        origins.update({key: ".".join(path[:size]) for key in config.command_values.get(path[:size], {})})
+    settings = {}
+    for key, flags in sorted(options.items()):
+        value = getattr(args, key)
+        if key == "timeout" and value is None:
+            from .doctor import DEFAULT_DOCTOR_TIMEOUT
+            value = DEFAULT_DOCTOR_TIMEOUT if path == ("doctor",) else 15.0 if path == ("session", "check") else 30.0
+        sensitive = (key in {"two_factor", "email", "username", "keys_json"}
+                     or key.endswith(("_key", "_iv"))
+                     or any(part in key for part in ("password", "token", "secret", "credential")))
+        if sensitive and value is not None:
+            value = "<redacted>"
+        elif isinstance(value, str):
+            value = redact_text(sanitize_url(value) if "://" in value else value)
+        supplied = bool(flags.intersection(explicit)) or any(
+            len(flag) == 2 and flag.startswith("-") and any(token.startswith(flag) for token in explicit)
+            for flag in flags
+        )
+        source = "cli" if supplied else ("config:[" + origins[key] + "]" if key in origins else "default")
+        settings[key] = {"value": value, "source": source}
+        if path == ("doctor",) and key == "retries" and value > 2:
+            settings[key].update(value=2, note="doctor caps retries at 2")
+    ignored = sorted(set(config.values_for(path)) - set(options))
+    return {"command": list(path), "settings": settings, "not_applicable_defaults": ignored}
 
 
 def apply_config_to_parser(
@@ -555,6 +657,8 @@ def apply_config_to_parser(
     """
     if config.is_empty:
         return
+    if not command_path:
+        _validate_command_scopes(parser, config)
 
     values = config.values_for(command_path)
     is_root = len(command_path) == 0

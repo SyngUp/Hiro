@@ -325,6 +325,83 @@ class ConfigLoaderTests(unittest.TestCase):
                     self.assertEqual(cli.main(["--config", str(target), "doctor"]), 2)
                 self.assertNotIn("867530", stderr.getvalue())
 
+    def test_command_config_rejects_known_key_in_wrong_section(self) -> None:
+        for section in ("doctor", "session.show", "device.list"):
+            with self.subTest(section=section), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "scope.toml"
+                target.write_text("[" + section + "]\nconcurrency = 2\n", encoding="utf-8")
+                config = load_config(target)
+                with self.assertRaises(ConfigError) as caught:
+                    cli.build_parser(config=config)
+                self.assertEqual(caught.exception.detail["section"], section)
+                self.assertIn("run", caught.exception.detail["valid_sections"])
+                stderr = io.StringIO()
+                with patch("hiro.doctor.build_doctor_report") as report, contextlib.redirect_stderr(stderr):
+                    self.assertEqual(cli.main(["--config", str(target), "doctor"]), 2)
+                    report.assert_not_called()
+                self.assertIn("not supported", stderr.getvalue())
+
+    def test_command_parent_and_global_defaults_remain_reusable(self) -> None:
+        config = HiroConfig(global_values={"concurrency": 2}, command_values={
+            ("device",): {"state": "local-state"}, ("run",): {"no_metadata": True},
+        })
+        parser = cli.build_parser(config=config)
+        self.assertEqual(parser.parse_args(["device", "list"]).state, "local-state")
+        self.assertEqual(parser.parse_args(["run", "one"]).concurrency, 2)
+        self.assertTrue(parser.parse_args(["run", "one"]).no_metadata)
+        self.assertFalse(hasattr(parser.parse_args(["doctor"]), "concurrency"))
+
+    def test_explain_config_shows_effective_sources_without_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.toml"
+            target.write_text("quality = \"aac\"\n[network]\ntimeout = 9\n[doctor]\nretries = 2\n", encoding="utf-8")
+            out = io.StringIO()
+            with patch("hiro.doctor.build_doctor_report") as report, contextlib.redirect_stdout(out):
+                result = cli.main(["--config", str(target), "doctor", "--explain-config", "--timeout", "4"])
+                report.assert_not_called()
+            self.assertEqual(result, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["settings"]["timeout"], {"value": 4.0, "source": "cli"})
+            self.assertEqual(payload["settings"]["retries"], {"value": 2, "source": "config:[doctor]"})
+            self.assertEqual(payload["settings"]["deadline"]["source"], "default")
+            self.assertIn("quality", payload["not_applicable_defaults"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["--config", str(target), "doctor", "--explain-config", "--retries", "100"]), 0)
+            settings = json.loads(out.getvalue())["settings"]
+            self.assertEqual(settings["timeout"], {"value": 9.0, "source": "config:[network]"})
+            self.assertEqual(settings["retries"]["value"], 2)
+            self.assertIn("caps", settings["retries"]["note"])
+
+    def test_explain_config_supports_missing_inputs_and_redacts_sensitive_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "config.toml"
+            target.write_text('[login]\ntwo_factor = "867530"\nproxy = "socks5://tester:dummy-pass@proxy.invalid"\n', encoding="utf-8")
+            out = io.StringIO()
+            with patch.object(Runtime, "create") as create, contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["--explain-config", "--config", str(target), "login"]), 0)
+                create.assert_not_called()
+            payload = json.loads(out.getvalue())
+            self.assertNotIn("867530", out.getvalue())
+            self.assertNotIn("dummy-pass", out.getvalue())
+            self.assertNotIn("tester", out.getvalue())
+            self.assertEqual(payload["settings"]["two_factor"]["value"], "<redacted>")
+            self.assertEqual(payload["settings"]["timeout"]["value"], 30.0)
+
+    def test_explain_config_preserves_boolean_values_and_attached_short_sources(self) -> None:
+        out = io.StringIO()
+        with patch.object(Runtime, "create") as create, contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["--no-config", "run", "--explain-config", "-oresult"]), 0)
+            create.assert_not_called()
+        settings = json.loads(out.getvalue())["settings"]
+        self.assertEqual(settings["out"], {"value": "result", "source": "cli"})
+        self.assertIs(settings["progressive"]["value"], True)
+
+    def test_explain_config_reverse_flag_preserves_required_execution_inputs(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            cli.main(["--no-config", "--explain-config", "--no-explain-config", "login"])
+        self.assertEqual(caught.exception.code, 2)
+
     def test_extract_config_flag_stops_after_double_dash(self) -> None:
         self.assertIsNone(extract_config_flag(["run", "--", "--config", "ignored.toml"]))
         self.assertEqual(extract_config_flag(["--config", "my.toml", "run", "--", "--config", "other.toml"]), "my.toml")

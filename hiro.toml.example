@@ -1,6 +1,12 @@
 # Hiro configuration reference.
 # Copy this file to `hiro.toml` in your working directory, or pass `--config <path>`.
 # Explicit CLI arguments always override values from this file.
+# Per-command sections reject keys that the command does not support.
+# Shared defaults may contain keys for different commands.
+# Inspect effective values and sources without executing a command:
+#   hiro doctor --explain-config
+#   hiro --config custom.toml --explain-config login
+# Sensitive fields are redacted; not_applicable_defaults lists unused shared keys.
 #
 # Supported sections:
 #   Top-level keys or [defaults] / [global] / [network] apply to all commands.

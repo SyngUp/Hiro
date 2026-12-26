@@ -22,7 +22,7 @@ from typing import Any
 from . import __version__
 from .query_output import emit_query_output
 from . import m3u8 as m3u8_mod
-from .config import HiroConfig, apply_config_to_parser, extract_config_flag, load_config
+from .config import HiroConfig, apply_config_to_parser, explain_config, extract_config_flag, load_config, prepare_config_explanation
 from .doctor import DEFAULT_DOCTOR_TIMEOUT, DEFAULT_DOCTOR_RETRIES, DEFAULT_DOCTOR_BUDGET
 from .alac_repair import (
     format_alac_broken_tag,
@@ -1834,6 +1834,11 @@ def _add_config_argument(parser: argparse.ArgumentParser, *, suppress_default: b
         default=default,
         help="Path to TOML configuration file (default: ./hiro.toml if present).",
     )
+    parser.add_argument(
+        "--explain-config", action="store_true",
+        default=argparse.SUPPRESS if suppress_default else False,
+        help="Show effective command options and their sources as redacted JSON, then exit without running.",
+    )
 
 
 def _add_json_argument(parser: argparse.ArgumentParser, *, suppress_default: bool = False) -> None:
@@ -2713,16 +2718,15 @@ def main(argv: list[str] | None = None) -> int:
         if '--no-config' in option_tokens and config_path is not None:
             raise ConfigError('--no-config cannot be combined with --config')
         config = HiroConfig() if '--no-config' in option_tokens else load_config(config_path)
-    except HiroError as error:
-        setup_logging(verbose=False, quiet=False)
-        _emit_cli_error(error, json_mode=_json_requested(raw_tokens))
-        return 2
-    try:
         parser = build_parser(config=config)
     except HiroError as error:
         setup_logging(verbose=False, quiet=False)
         _emit_cli_error(error, json_mode=_json_requested(raw_tokens))
         return 2
+    explain_requested = next((token == "--explain-config" for token in reversed(option_tokens)
+                              if token in ("--explain-config", "--no-explain-config")), False)
+    if explain_requested:
+        prepare_config_explanation(parser)
     if _json_requested(raw_tokens):
         import contextlib
         import io
@@ -2775,6 +2779,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     if config.path is not None:
         _log.debug("loaded config: {}", config.path)
+    if getattr(args, "explain_config", False):
+        print_json(explain_config(parser, args, config, raw_tokens))
+        return 0
     try:
         return args.func(args)
     except SystemExit as exc:
