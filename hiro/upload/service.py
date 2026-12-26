@@ -32,8 +32,37 @@ from .constants import DESKTOP_PLATFORM, DESKTOP_USER_AGENT, DESKTOP_VERSION
 from .core import CapabilityError, TrackMedia, WorkLoop, audio_hash
 from .media import prepare_audio
 from .protocol import LibraryError, field, find_item, integer, metadata_item, number, parse_dmap, tlv
+from .verify import MediaVerificationError
 
 _log = get_logger(__name__)
+
+_VERIFICATION_CODES = frozenset({
+    'invalid_asset_url', 'https_required_without_userinfo', 'verified_tls_context_required',
+    'tls13_unavailable', 'verification_deadline_exceeded', 'redirect_rejected',
+    'tls13_required', 'content_encoding_rejected', 'invalid_content_length',
+    'size_limit_exceeded', 'incomplete_response', 'invalid_json_response',
+    'invalid_json_document', 'playback_dialog', 'single_song_required',
+    'single_asset_required', 'protected_asset_rejected', 'm4a_asset_required',
+    'source_file_required', 'source_size_limit_exceeded', 'empty_source',
+    'distinct_destination_required', 'invalid_universal_id', 'token_acquisition_failed',
+    'tokens_required', 'library_song_required', 'library_song_mismatch',
+    'sha256_mismatch', 'source_changed', 'media_verification_failed',
+    'temporary_cleanup_failed',
+})
+
+
+def _upload_error(error: Exception, stage: str) -> dict:
+    if isinstance(error, MediaVerificationError):
+        raw = str(error)
+        code = raw if raw in _VERIFICATION_CODES or raw in {f'http_status_{n}' for n in range(100, 600)} else 'media_verification_failed'
+        retryable = code in {'verification_deadline_exceeded', 'incomplete_response', 'media_verification_failed', 'library_song_required'} or code.startswith(('http_status_5', 'http_status_429'))
+        message = 'Media verification failed: ' + code
+    else:
+        code = 'invalid_input' if isinstance(error, ConfigError) else ('unsupported_capability' if isinstance(error, CapabilityError) else 'upload_failed')
+        retryable = isinstance(error, (NetError, LibraryError))
+        message = redact_text(str(error)) if isinstance(error, (HiroError, CapabilityError)) else 'Upload failed: ' + type(error).__name__
+    return {'code': code, 'stage': stage, 'retryable': retryable, 'error': message,
+            'next_step': 'Retry the same input to check existing library progress.' if retryable else 'Check the input or library item before retrying.'}
 
 
 @dataclass(frozen=True)
@@ -397,21 +426,26 @@ class CloudLibrary:
         """Add or reuse one track and return transfer and verification results."""
         self.deadline = time.monotonic() + self.options.deadline
         self.item_start_bytes, self.item_start_puts = self.uploaded_bytes, self.blob_requests
+        self.item_result = {"stage": "lookup", "work_completed": False, "library_verified": False, "media_verified": False}
         key = hashlib.sha256((identity_hash + json.dumps(metadata, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
         saved = self.cache["tracks"].setdefault(key, {"persistent-id": uuid.uuid4().hex[:16].upper()})
         self._save()
         track = self.track(metadata, saved["persistent-id"])
         before, before_puts = self.uploaded_bytes, self.blob_requests
         cloud_id = saved.get("cloud-id")
+        self.item_result.update({"persistent_id": saved["persistent-id"], "cloud_id": cloud_id})
         readback = self.readback(cloud_id) if type(cloud_id) is int and cloud_id > 0 else {}
         reused = bool(readback.get("found") and readback.get("available") == 1)
         if reused:
             result = SimpleNamespace(all_work_completed=True, actions=0)
             self.emit("library-item-reused")
         else:
+            self.item_result["stage"] = "declare"
             cloud_id, info = self.declare(track)
+            self.item_result.update({"cloud_id": cloud_id, "stage": "transfer"})
             loop = _UploadWork(self.common, info, {cloud_id: TrackMedia(path, int(track["duration"]))}, lambda kind, body: self.post(kind, info["download-requests-url" if kind == "downloadRequests" else "upload-responses-url"], body), self.blob, fingerprint_provider=provider, mode=self.options.mode, fingerprint_document=document)
             result = loop.run(max_requests=250, deadline=self.deadline)
+            self.item_result.update({"work_completed": bool(result.all_work_completed), "stage": "library-verification"})
             readback = self.readback(cloud_id)
         if not result.all_work_completed:
             raise LibraryError("Upload work session did not complete")
@@ -421,12 +455,14 @@ class CloudLibrary:
         output = {"cloud_id": cloud_id, "universal_id": readback["universal_id"], "work_completed": True, "library_verified": True, "media_verified": False, "match_status": readback["match_status"], "uploaded_bytes": self.uploaded_bytes - before, "blob_requests": self.blob_requests - before_puts, "actions": result.actions, "mode": self.options.mode}
         output["matched"] = readback["match_status"] == 2
         output["reused"] = reused
+        self.item_result.update(output)
         if self.options.mode != "fingerprint" and _digest(path).lower() != identity_hash.lower():
             raise LibraryError("Source changed during upload; verify it before retrying")
         if self.options.verify and self.options.mode != "fingerprint" and not output["matched"]:
             from .verify import verify_uploaded_media
             if not readback["universal_id"]:
                 raise LibraryError("Library item has no media resource identifier")
+            self.item_result["stage"] = "media-verification"
             with tempfile.TemporaryDirectory(prefix="hiro-upload-verify-") as temporary:
                 media = verify_uploaded_media(self.http, self.client, self.session, readback["universal_id"], path, Path(temporary) / "verified.m4a", deadline=self.deadline)
             self.guard()
@@ -460,7 +496,9 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
     try:
         for value in paths:
             source = Path(value).expanduser()
-            item = {"source": str(source), "ok": False, "mode": options.mode}
+            item = {"source": str(source), "ok": False, "mode": options.mode, "stage": "prepare"}
+            if client is not None:
+                client.item_result = {}
             items.append(item)
             try:
                 if options.mode == "fingerprint":
@@ -476,6 +514,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                         if client is None:
                             client = CloudLibrary(options, event=event)
                             initializing = True
+                            item["stage"] = "initialize"
                             client.initialize()
                             initializing = False
                         item.update(client.upload_one(Path(document["source"]), metadata, identity_hash=document["source_sha256"], provider=provider, document=document))
@@ -494,14 +533,21 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                             if client is None:
                                 client = CloudLibrary(options, event=event)
                                 initializing = True
+                                item["stage"] = "initialize"
                                 client.initialize()
                                 initializing = False
                             item.update(client.upload_one(frozen, prepared.metadata, identity_hash=_digest(frozen), provider=provider))
                 item["ok"] = True
+                item["stage"] = "prepared" if dry_run else "completed"
             except Exception as error:
                 if isinstance(error, (KeyboardInterrupt, SystemExit)):
                     raise
-                item["error"] = redact_text(str(error)) if isinstance(error, (HiroError, CapabilityError)) else "Upload failed: " + type(error).__name__
+                progress = getattr(client, "item_result", None) if client is not None else None
+                if isinstance(progress, dict):
+                    item.update(progress)
+                    item["uploaded_bytes"] = client.uploaded_bytes - client.item_start_bytes
+                    item["blob_requests"] = client.blob_requests - client.item_start_puts
+                item.update(_upload_error(error, item.get("stage", "initialize" if initializing else "prepare")))
                 if options.mode == "fingerprint" and isinstance(error, CapabilityError) and "requires audio" in str(error):
                     bytes_sent = client.uploaded_bytes - client.item_start_bytes if client is not None else 0
                     puts = client.blob_requests - client.item_start_puts if client is not None else 0
