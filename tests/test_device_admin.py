@@ -375,20 +375,20 @@ class DeviceCliTests(unittest.TestCase):
             self.assertEqual(json.loads(out)["profile"], hex(PROFILE_STORE))
 
             # list / show / verify / export / remove
-            rc, out = self._run_cli(["device", "list", str(state_root)])
+            rc, out = self._run_cli(["device", "list", str(state_root), "--json"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["count"], 1)
 
-            rc, out = self._run_cli(["device", "show", "--state", str(dev_a)])
+            rc, out = self._run_cli(["device", "show", "--state", str(dev_a), "--json"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["guids"]["store_guid_shape"], "store-12hex")
 
-            rc, out = self._run_cli(["device", "verify", "--state", str(dev_a)])
+            rc, out = self._run_cli(["device", "verify", "--state", str(dev_a), "--json"])
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(out)["ok"])
 
             exp_dir = root / "exp"
-            rc, out = self._run_cli(["device", "export", str(exp_dir), "--state", str(dev_a)])
+            rc, out = self._run_cli(["device", "export", str(exp_dir), "--state", str(dev_a), "--json"])
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(out)["verified"])
 
@@ -397,7 +397,7 @@ class DeviceCliTests(unittest.TestCase):
             bad = bytearray(adi.read_bytes())
             bad[-1] ^= 0xFF
             adi.write_bytes(bytes(bad))
-            rc, out = self._run_cli(["device", "verify", str(src_ref)])
+            rc, out = self._run_cli(["device", "verify", str(src_ref), "--json"])
             self.assertEqual(rc, 1)
             self.assertFalse(json.loads(out)["ok"])
 

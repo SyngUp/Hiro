@@ -61,7 +61,7 @@ class FakeWorld:
                                  '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://amp-api.example/p1/c1"',
                                  'seg1.m4s'])
         self.master = '\n'.join(['#EXTM3U',
-                                 '#EXT-X-STREAM-INF:BANDWIDTH=100,CODECS="alac",AUDIO="audio-alac-stereo-48000-24"',
+                                 '#EXT-X-STREAM-INF:BANDWIDTH=100,CODECS="alac",AUDIO="audio-alac-stereo-44100-24"',
                                  'v.m3u8'])
         self.materials = spc_mod._parse_with_materials(
             spc_mod.build_spc(cert_der, 'skd://amp-api.example/p1/c1', 1234, spck=SPCK, seed=SEED).data,

@@ -1189,7 +1189,7 @@ class RadioProtocolTests(unittest.TestCase):
                         "run",
                         "https://music.apple.com/jp/station/apple-music-1/ra.978194965",
                         flag,
-                        "--state", tmp,
+                        "--state", tmp, "--json",
                     ])
                 self.assertEqual(rc, 0)
                 payload = json.loads(out_buf.getvalue())
@@ -1817,7 +1817,7 @@ class RadioProtocolTests(unittest.TestCase):
                  contextlib.redirect_stdout(out_buf):
                 rc = cli.main([
                     "run", *urls_batch,
-                    "--dry-run", "--relogin", "--out", str(dry_out_dir), "--state", tmp,
+                    "--dry-run", "--relogin", "--out", str(dry_out_dir), "--state", tmp, "--json",
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(relogin_flags, [True, False, False])

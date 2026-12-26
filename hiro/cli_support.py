@@ -24,9 +24,11 @@ TWO_FACTOR_COMMAND_TIMEOUT = 30.0
 
 def _start_two_factor_command(command: str):
     """Start an isolated command tree and return its process plus tree cleanup."""
-    options = dict(shell=True, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if os.name != "nt":
-        process = subprocess.Popen(command, start_new_session=True, **options)
+        process = subprocess.Popen(
+            command, shell=True, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True,
+        )
 
         def close_tree():
             try:
@@ -50,7 +52,8 @@ def _start_two_factor_command(command: str):
                     ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
                     ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t)]
 
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    win_dll = getattr(ctypes, "WinDLL")
+    kernel = win_dll("kernel32", use_last_error=True)
     kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     kernel.CreateJobObjectW.restype = wintypes.HANDLE
     kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
@@ -59,30 +62,35 @@ def _start_two_factor_command(command: str):
     job = kernel.CreateJobObjectW(None, None)
     if not job:
         raise OSError("could not isolate helper command")
-    process = None
+    child: subprocess.Popen[str] | None = None
     try:
         limits = ExtendedLimits()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             raise OSError("could not set helper process limits")
         # Suspend until assigned so descendants cannot escape tree cleanup.
-        process = subprocess.Popen(command, creationflags=0x00000004, **options)
-        if not kernel.AssignProcessToJobObject(job, int(process._handle)):
+        child = subprocess.Popen(
+            command, shell=True, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, creationflags=0x00000004,
+        )
+        if not kernel.AssignProcessToJobObject(job, int(getattr(child, "_handle"))):
             raise OSError("could not isolate helper process tree")
-        resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        resume = win_dll("ntdll").NtResumeProcess
         resume.argtypes = [wintypes.HANDLE]
         resume.restype = wintypes.LONG
-        if resume(int(process._handle)) < 0:
+        if resume(int(getattr(child, "_handle"))) < 0:
             raise OSError("could not start helper process tree")
     except BaseException:
         kernel.CloseHandle(job)
-        if process is not None:
-            process.kill()
-            process.wait()
-            process.stdout.close()
-            process.stderr.close()
+        if child is not None:
+            child.kill()
+            child.wait()
+            if child.stdout is not None:
+                child.stdout.close()
+            if child.stderr is not None:
+                child.stderr.close()
         raise
-    return process, lambda: kernel.CloseHandle(job)
+    return child, lambda: kernel.CloseHandle(job)
 
 
 def _read_two_factor_command(command: str) -> str:

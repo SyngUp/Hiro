@@ -332,11 +332,13 @@ def _configure_tls_versions(context, minimum, maximum) -> None:
     """Apply optional protocol bounds to native and truststore contexts."""
     if minimum is not None and maximum is not None and maximum > 0 and minimum > maximum:
         raise ValueError("TLS minimum version exceeds maximum version")
+    native_context_type = _raw_ssl_context_cls()
     for name, value in (("minimum_version", minimum), ("maximum_version", maximum)):
         if value is None:
             continue
-        if isinstance(context, _raw_ssl_context_cls()):
-            # Native descriptors remain valid after optional truststore injection.
+        if (isinstance(context, native_context_type)
+                and getattr(type(context), name, None) is getattr(native_context_type, name, None)):
+            # Bypass only the stdlib property; wrappers must apply their delegated setter.
             getattr(_ssl._SSLContext, name).__set__(context, value)
         else:
             setattr(context, name, value)

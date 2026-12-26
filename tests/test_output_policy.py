@@ -229,7 +229,21 @@ class OutputPolicyTests(unittest.TestCase):
                 self.assertEqual(set(payload['error']), {'code', 'stage', 'message', 'retryable', 'next_step'})
                 self.assertNotIn('synthetic-error-token', out.getvalue())
                 self.assertTrue(payload['error']['next_step'])
-        self.assertFalse(cli._json_requested(['--json', '--no-json']))
+        self.assertTrue(cli._json_requested(['--json']))
+        self.assertFalse(cli._json_requested(['--no-json']))
+        for flag in ('--human', '--no-json'):
+            with self.subTest(removed_flag=flag), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    cli.main(['--no-config', 'session', 'show', flag])
+            self.assertEqual(raised.exception.code, 2)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(['--no-config', '--json', 'session', 'show', flag])
+            self.assertEqual(rc, 2)
+            payload = json.loads(out.getvalue())
+            self.assertFalse(payload['ok'])
+            self.assertEqual(payload['status'], 'failed')
+            self.assertEqual(set(payload['error']), {'code', 'stage', 'message', 'retryable', 'next_step'})
 
     def test_batch_report_persists_full_failures_and_exact_retry_items(self) -> None:
         from hiro.batch_report import save_batch_report
@@ -362,9 +376,15 @@ class OutputPolicyTests(unittest.TestCase):
             self.assertIn("device import:", out_imp.getvalue())
             self.assertNotIn("{", out_imp.getvalue())
 
+            out_list_human = io.StringIO()
+            with contextlib.redirect_stdout(out_list_human), contextlib.redirect_stderr(io.StringIO()):
+                rc_list_human = cli.main(["device", "list", str(root)])
+            self.assertEqual(rc_list_human, 0)
+            self.assertFalse(out_list_human.getvalue().lstrip().startswith("{"))
+            self.assertIn("device list:", out_list_human.getvalue())
             out_list = io.StringIO()
-            with contextlib.redirect_stdout(out_list):
-                rc_list = cli.main(["device", "list", str(root)])
+            with contextlib.redirect_stdout(out_list), contextlib.redirect_stderr(io.StringIO()):
+                rc_list = cli.main(["device", "list", str(root), "--json"])
             self.assertEqual(rc_list, 0)
             self.assertGreaterEqual(json.loads(out_list.getvalue())["count"], 1)
 
@@ -418,28 +438,49 @@ class OutputPolicyTests(unittest.TestCase):
             self.assertIn("device new:", out_new.getvalue())
             self.assertNotIn("{", out_new.getvalue())
 
-    def test_queries_offer_readable_output_and_no_json_is_respected(self) -> None:
+    def test_queries_default_to_readable_output_and_reject_removed_switches(self) -> None:
         sample = {'ready': False, 'session_path': 'chosen.json', 'guidance': 'Sign in again to refresh this session.'}
-        for flag in ('--human', '--no-json'):
-            with self.subTest(flag=flag), patch.object(cli, 'summarize_session_file', return_value=dict(sample)):
-                out = io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                    rc = cli.main(['--no-config', 'session', 'show', flag])
-                self.assertEqual(rc, 0)
-                self.assertFalse(out.getvalue().lstrip().startswith('{'))
-                self.assertIn('needs attention', out.getvalue())
-                self.assertIn('chosen.json', out.getvalue())
-                self.assertIn(sample['guidance'], out.getvalue())
         with patch.object(cli, 'summarize_session_file', return_value=dict(sample)):
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.assertEqual(cli.main(['--no-config', '--human', 'session', 'show', '--json']), 0)
-            self.assertEqual(json.loads(out.getvalue()), sample)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(['--no-config', 'session', 'show'])
+            self.assertEqual(rc, 0)
+            self.assertFalse(out.getvalue().lstrip().startswith('{'))
+            self.assertIn('needs attention', out.getvalue())
+            self.assertIn('chosen.json', out.getvalue())
+            self.assertIn(sample['guidance'], out.getvalue())
+            out_json = io.StringIO()
+            with contextlib.redirect_stdout(out_json), contextlib.redirect_stderr(io.StringIO()):
+                rc_json = cli.main(['--no-config', 'session', 'show', '--json'])
+            self.assertEqual(rc_json, 0)
+            self.assertEqual(json.loads(out_json.getvalue()), sample)
+        for flag in ('--human', '--no-json'):
+            with self.subTest(flag=flag), patch.object(cli, 'summarize_session_file', return_value=dict(sample)) as summarize:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        cli.main(['--no-config', 'session', 'show', flag])
+                self.assertEqual(raised.exception.code, 2)
+                out_rejected = io.StringIO()
+                with contextlib.redirect_stdout(out_rejected), contextlib.redirect_stderr(io.StringIO()):
+                    rc_rejected = cli.main(['--no-config', '--json', 'session', 'show', flag])
+                self.assertEqual(rc_rejected, 2)
+                summarize.assert_not_called()
+            payload = json.loads(out_rejected.getvalue())
+            self.assertFalse(payload['ok'])
+            self.assertEqual(payload['status'], 'failed')
+            self.assertEqual(set(payload['error']), {'code', 'stage', 'message', 'retryable', 'next_step'})
 
-    def test_query_commands_keep_default_json(self) -> None:
+    def test_query_commands_require_explicit_json(self) -> None:
+        out_human = io.StringIO()
+        with contextlib.redirect_stdout(out_human), contextlib.redirect_stderr(io.StringIO()):
+            rc_human = cli.main(["doctor"])
+        self.assertEqual(rc_human, 0)
+        self.assertFalse(out_human.getvalue().lstrip().startswith("{"))
+        self.assertIn("doctor:", out_human.getvalue())
+        self.assertIn("Backends", out_human.getvalue())
         out_doc = io.StringIO()
-        with contextlib.redirect_stdout(out_doc):
-            rc_doc = cli.main(["doctor"])
+        with contextlib.redirect_stdout(out_doc), contextlib.redirect_stderr(io.StringIO()):
+            rc_doc = cli.main(["doctor", "--json"])
         self.assertEqual(rc_doc, 0)
         self.assertIn("backends", json.loads(out_doc.getvalue()))
 

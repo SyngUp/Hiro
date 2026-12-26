@@ -62,9 +62,15 @@ def _sample_profile(profile_id: int) -> DeviceProfile:
 class DoctorTruthTests(unittest.TestCase):
     def test_login_capabilities_reflect_direct_only_and_deprecated_gsa_pet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            buf_human = io.StringIO()
+            with contextlib.redirect_stdout(buf_human), contextlib.redirect_stderr(io.StringIO()):
+                rc_human = cli.main(['doctor', '--state', tmp])
+            self.assertEqual(rc_human, 0)
+            self.assertFalse(buf_human.getvalue().lstrip().startswith('{'))
+            self.assertIn('doctor:', buf_human.getvalue())
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = cli.main(['doctor', '--state', tmp])
+                rc = cli.main(['doctor', '--state', tmp, '--json'])
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload['login']['flows'], ['store-password'])
@@ -87,7 +93,7 @@ class DoctorTruthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = cli.main(['doctor', '--state', tmp])
+                rc = cli.main(['doctor', '--state', tmp, '--json'])
         self.assertEqual(rc, 0)
         sources = json.loads(buf.getvalue())['playback_sources']
         self.assertTrue(sources['subplayback']['available'])
@@ -145,7 +151,7 @@ class DoctorTruthTests(unittest.TestCase):
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = cli.main(['doctor', '--state', str(state_dir)])
+                rc = cli.main(['doctor', '--state', str(state_dir), '--json'])
             self.assertEqual(rc, 0)
             raw_out = buf.getvalue()
             ready_report = json.loads(raw_out)
@@ -278,7 +284,7 @@ class DoctorTruthTests(unittest.TestCase):
             mock.patch.object(doctor, 'tls_report', side_effect=lambda host, _t=15.0: {'host': host, 'verified': True, 'version': 'TLSv1.3'}),
             contextlib.redirect_stdout(buf),
         ):
-            rc = cli.main(['doctor', '--net'])
+            rc = cli.main(['doctor', '--net', '--json'])
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertIn('state', payload)

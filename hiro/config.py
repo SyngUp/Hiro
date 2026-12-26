@@ -612,12 +612,12 @@ def explain_config(parser: argparse.ArgumentParser, args: argparse.Namespace,
         choices = sub.choices if sub is not None else getattr(current, "command_parsers", {})
         destination = sub.dest if sub is not None else ((path[-1] + "_command") if path else "command")
         name = getattr(args, destination, None)
-        if name not in choices:
+        if not isinstance(name, str) or name not in choices:
             break
         path += (name,)
         current = choices[name]
         selected.append(current)
-    options = {}
+    options: dict[str, set[str]] = {}
     for current in selected:
         for action in current._actions:
             if action.option_strings and hasattr(args, action.dest) and action.dest not in {

@@ -27,9 +27,10 @@ class RunCancelled(KeyboardInterrupt):
 
 
 def notify_cancel(error: KeyboardInterrupt) -> None:
+    """Mark a cancellation as reported and print the notice once."""
     if not getattr(error, 'cancel_notified', False):
         print('Cancellation requested: stopping new work; finishing active items and saving partial results.', file=sys.stderr, flush=True)
-        error.cancel_notified = True
+        setattr(error, 'cancel_notified', True)
 
 
 class ProgressJournal:
@@ -40,6 +41,7 @@ class ProgressJournal:
         self.path = None
 
     def record(self, state: str, item: dict) -> None:
+        """Append one sanitized item outcome to the progress journal."""
         try:
             if self.path is None:
                 self.directory.mkdir(parents=True, exist_ok=True)

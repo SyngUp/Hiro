@@ -594,6 +594,8 @@ class ArtifactMetadataAndVerificationTests(unittest.TestCase):
                 encoding="utf-8",
             )
             world = FakeWorld(cert_der)
+            # Keep this warning fixture intentionally different from the 44100 Hz artifact.
+            world.master = world.master.replace("audio-alac-stereo-44100-24", "audio-alac-stereo-48000-24")
             # Override dispatch to include declared duration=180000ms & sampleRate=48000
             orig_call = world.__call__
             def custom_world(url, body, headers, method):

@@ -17,7 +17,6 @@ from hiro.net import HttpClient
 from hiro.session import (
     PROBE_ERROR_GUIDANCE,
     PROBE_REJECTED_GUIDANCE,
-    RELOGIN_GUIDANCE,
     _evaluate_probe_response,
     build_relogin_command,
     check_session_online,
@@ -56,16 +55,29 @@ class SessionDiagnosticAuditTests(unittest.TestCase):
             (503, b'overloaded', 'error', PROBE_ERROR_GUIDANCE),
             (429, b'throttled', 'rejected', PROBE_REJECTED_GUIDANCE),
             (200, b'{"errorCode":"3058"}', 'rejected', PROBE_REJECTED_GUIDANCE),
-            (401, b'', 'expired', RELOGIN_GUIDANCE),
+            (401, b'', 'expired', None),
         )
         with tempfile.TemporaryDirectory() as tmp:
             path = _write_sample_session(Path(tmp) / 'session.json')
+            relogin_guidance = (
+                'Session expired or invalid. Next: run `'
+                + build_relogin_command(state='state', store_state=path.parent, session_path=path)
+                + f'` to regenerate {path}; this replaces that session file. '
+                'Replace YOUR_EMAIL with your account email.'
+            )
             for http_status, body, expected_status, guidance in cases:
                 with self.subTest(http_status=http_status, body=body):
                     fake_http, _ = test_session_cli.SessionCheckTests()._make_fake_http(http_status, body)
                     result = check_session_online(path, http=fake_http)
                     self.assertEqual(result['status'], expected_status)
-                    self.assertEqual(result['guidance'], guidance)
+                    expected_guidance = relogin_guidance if expected_status == 'expired' else guidance
+                    self.assertEqual(result['guidance'], expected_guidance)
+                    if expected_status == 'expired':
+                        self.assertIn('hiro login --email YOUR_EMAIL', result['guidance'])
+                    self.assertNotIn('STATE_DIR', result['guidance'])
+                    self.assertNotIn('STORE_STATE_DIR', result['guidance'])
+                    for secret in ('PT-SECRET-VALUE-9999', 'MID-SECRET-BASE64', 'COOKIE-SECRET-ALPHA', 'COOKIE-SECRET-BETA', 'COOKIE-SECRET-GAMMA'):
+                        self.assertNotIn(secret, result['guidance'])
 
     def test_network_failure_is_inconclusive_and_does_not_suggest_relogin(self):
         def unavailable(*args, **kwargs):

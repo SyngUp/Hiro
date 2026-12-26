@@ -2801,7 +2801,7 @@ _MEDIA_CONTEXT_BOOLEANS = frozenset({
 
 def _media_error_context(detail: dict[str, Any]) -> dict[str, Any]:
     """Expose only container coordinates and size provenance in machine-readable errors."""
-    context = {}
+    context: dict[str, Any] = {}
     for name in _MEDIA_CONTEXT_NUMBERS:
         value = detail.get(name)
         if name in detail and (value is None or isinstance(value, int) and not isinstance(value, bool)):
@@ -2830,7 +2830,7 @@ def _emit_cli_error(error: Exception, *, json_mode: bool) -> None:
     detail = error.detail if isinstance(error, HiroError) else {}
     stage = str(getattr(error, 'stage', 'unknown'))
     steps = {'config': 'Check the named option or file, then retry. Use --help for valid options.', 'link': 'Check the source link and any batch-file line reported.', 'net': 'Check the network or proxy, then retry.', 'identity': 'Check the selected device and session with hiro session show.'}
-    payload = {'ok': False, 'status': 'failed', 'error': {
+    payload: dict[str, Any] = {'ok': False, 'status': 'failed', 'error': {
         'code': redact_text(str(detail.get('code') or type(error).__name__)),
         'stage': stage, 'message': redact_text(str(error)),
         'retryable': bool(detail.get('retryable', stage == 'net')),
