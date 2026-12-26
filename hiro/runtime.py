@@ -5158,23 +5158,41 @@ def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict, *, ov
     if not replace_existing and playlist.is_file():
         return _sidecar_outcome(ctx, 'playlist', 'kept_existing', playlist, reason='overwrite_disabled', outcome=outcome)
     entries: list[tuple[str, str]] = []
-    for item in succeeded:
-        output = item.get('output') if isinstance(item, dict) else None
-        if not output:
-            continue
-        output_path = Path(str(output))
-        try:
-            rel_path = output_path.resolve().relative_to(Path(out_dir).resolve())
-        except ValueError:
-            rel_path = Path(output_path.name)
-        title = str(item.get('title') or Path(str(output)).stem)
-        entries.append((title, str(rel_path).replace(os.sep, '/')))
+    try:
+        base = Path(out_dir).resolve()
+        for item in succeeded:
+            output = item.get('output') if isinstance(item, dict) else None
+            if not output:
+                continue
+            output_path = Path(str(output)).resolve(strict=True)
+            if not output_path.is_file():
+                raise ValueError('playlist entry must name an existing file')
+            if any(ord(char) < 32 or 127 <= ord(char) < 160 or char in '\u2028\u2029' for char in str(output_path)):
+                raise ValueError('playlist entry path contains control characters')
+            try:
+                rel = Path(os.path.relpath(output_path, base)).as_posix()
+                # A leading marker or scheme-like filename must remain a path line.
+                if not rel.startswith(('.', '/')):
+                    rel = './' + rel
+                if (base / rel).resolve() != output_path:
+                    raise ValueError('playlist relative path does not identify its output')
+            except ValueError:
+                # Different Windows volumes have no relative representation.
+                rel = output_path.as_uri()
+            title = str(item.get('title') or output_path.stem)
+            title = ''.join(' ' if ord(char) < 32 or 127 <= ord(char) < 160 or char in '\u2028\u2029' else char for char in title)
+            entries.append((' '.join(title.split()), rel))
+    except (OSError, ValueError, RuntimeError) as exc:
+        _log.warning('playlist entries are invalid; keeping existing file ({}): {}', playlist, exc)
+        return _sidecar_outcome(ctx, 'playlist', 'failed', playlist, reason='invalid_entries', outcome=outcome)
     if not entries:
         return _sidecar_outcome(ctx, 'playlist', 'unavailable', reason='no_entries', outcome=outcome)
     lines = ['#EXTM3U']
     for title, rel in entries:
         lines.append(f'#EXTINF:-1,{title}')
         lines.append(rel)
+    if len(lines) != 1 + 2 * len(entries) or any('\r' in line or '\n' in line for line in lines):
+        return _sidecar_outcome(ctx, 'playlist', 'failed', playlist, reason='invalid_serialization', outcome=outcome)
     try:
         _atomic_write_user_file(
             playlist, ('\n'.join(lines) + '\n').encode('utf-8'),

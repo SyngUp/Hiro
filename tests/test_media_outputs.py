@@ -326,3 +326,91 @@ class AtomicAuxiliaryWriteTests(unittest.TestCase):
         with patch('hiro.runtime.fetch_artwork_cached', side_effect=AssertionError('fetch should be skipped')):
             self.assertIsNone(_write_collection_cover(self.root, self.collection, self.ctx, outcome=outcome))
         self.assertEqual(outcome, {'kind': 'collection_artwork', 'status': 'kept_existing', 'path': str(target), 'reason': 'overwrite_disabled'})
+
+
+class PlaylistBoundaryTests(unittest.TestCase):
+    def test_playlist_paths_relocate_outside_directory_and_keep_unicode_spaces(self):
+        from hiro.runtime import _write_batch_playlist
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / 'lists'
+            out.mkdir()
+            sources = [root / 'elsewhere' / '中文 空格.bin', out / 'nested' / 'inside.bin', out / '#marker.bin']
+            for source in sources:
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(b'synthetic text')
+            ctx = {'save_playlist': True, 'fsync': False}
+            path = _write_batch_playlist(out, [{'output': str(source), 'title': 'Item'} for source in sources], ctx)
+            self.assertEqual(path, str(out / 'playlist.m3u8'))
+            lines = Path(path).read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(lines), 7)
+            self.assertEqual([(out / line).resolve() for line in lines[2::2]], [source.resolve() for source in sources])
+            self.assertTrue(lines[6].startswith('./#'))
+            self.assertIn('中文 空格.bin', lines[2])
+
+    def test_playlist_title_controls_cannot_inject_path_lines(self):
+        from hiro.runtime import _write_batch_playlist
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'item.bin'
+            source.write_bytes(b'text')
+            title = 'line one' + chr(13) + chr(10) + '#EXTINF:-1,injected' + chr(0) + ' title' + chr(0x2028) + 'last'
+            path = _write_batch_playlist(root, [{'output': str(source), 'title': title}], {'save_playlist': True, 'fsync': False})
+            lines = Path(path).read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(lines[1], '#EXTINF:-1,line one #EXTINF:-1,injected title last')
+            self.assertEqual((root / lines[2]).resolve(), source.resolve())
+
+    def test_missing_or_directory_entry_preserves_complete_old_playlist(self):
+        from hiro.runtime import _write_batch_playlist
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            playlist = root / 'playlist.m3u8'
+            for invalid in (root / 'missing.bin', root):
+                with self.subTest(invalid=invalid.name):
+                    playlist.write_bytes(b'custom complete list')
+                    outcome = {}
+                    result = _write_batch_playlist(root, [{'output': str(invalid)}], {'save_playlist': True}, overwrite=True, outcome=outcome)
+                    self.assertIsNone(result)
+                    self.assertEqual(outcome['status'], 'failed')
+                    self.assertEqual(outcome['reason'], 'invalid_entries')
+                    self.assertEqual(outcome['path'], str(playlist))
+                    self.assertEqual(playlist.read_bytes(), b'custom complete list')
+                    self.assertEqual(list(root.glob('.hiro-*.part')), [])
+
+    def test_cross_volume_relative_failure_uses_exact_file_uri(self):
+        from hiro.runtime import _write_batch_playlist
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / '中文 空格.bin'
+            source.write_bytes(b'text')
+            with patch('hiro.runtime.os.path.relpath', side_effect=ValueError('different volume')):
+                path = _write_batch_playlist(root, [{'output': str(source)}], {'save_playlist': True, 'fsync': False})
+            self.assertEqual(Path(path).read_text(encoding='utf-8').splitlines()[2], source.resolve().as_uri())
+
+    def test_control_character_path_is_rejected_without_writing(self):
+        from hiro.runtime import _write_batch_playlist
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / 'item.bin'
+            source.write_bytes(b'text')
+            class InvalidPath:
+                def is_file(self):
+                    return True
+                def __str__(self):
+                    return 'bad' + chr(10) + 'path'
+            with patch.object(Path, 'resolve', return_value=InvalidPath()):
+                outcome = {}
+                self.assertIsNone(_write_batch_playlist(root, [{'output': 'synthetic'}], {'save_playlist': True}, overwrite=True, outcome=outcome))
+            self.assertEqual(outcome['status'], 'failed')
+            self.assertFalse((root / 'playlist.m3u8').exists())
+
+    def test_empty_success_set_is_unavailable_without_creating_playlist(self):
+        from hiro.runtime import _write_batch_playlist
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            outcome = {}
+            self.assertIsNone(_write_batch_playlist(root, [], {'save_playlist': True}, outcome=outcome))
+            self.assertEqual(outcome['status'], 'unavailable')
+            self.assertEqual(outcome['reason'], 'no_entries')
+            self.assertEqual(list(root.iterdir()), [])

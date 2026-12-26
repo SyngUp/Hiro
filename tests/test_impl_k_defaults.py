@@ -181,6 +181,7 @@ class CollectionConcurrencyTests(unittest.TestCase):
                 second_started.set()
             elif kwargs["adam_id"] == "104":
                 raise ValueError("unavailable")
+            kwargs["target"].write_bytes(b"synthetic output")
             return self.execute(ctx, **kwargs)
 
         self.runtime._execute_track_with_fallback = execute
@@ -199,7 +200,7 @@ class CollectionConcurrencyTests(unittest.TestCase):
         self.assertEqual([t["index"] for t in summary["succeeded"]], [1, 2, 4])
         self.assertEqual([t["index"] for t in summary["failed"]], [3])
         playlist = Path(summary["playlist"]).read_text(encoding="utf-8").splitlines()
-        self.assertEqual(playlist[2::2], ["Same.m4a", "Same (103).m4a", "Same (105).m4a"])
+        self.assertEqual(playlist[2::2], ["./Same.m4a", "./Same (103).m4a", "./Same (105).m4a"])
 
     def test_one_worker_or_lease_keeps_collection_serial(self):
         for options in ({"song_concurrency": 1}, {"lease": True, "song_concurrency": 3}):
