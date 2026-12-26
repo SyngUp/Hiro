@@ -519,8 +519,10 @@ class CliAndConfigTests(unittest.TestCase):
             self.assertEqual(len(scan_alac_file(path).damaged_frames), 1)
             self.assertIsNone(read_mp4_freeform_tag(path, MP4_ALAC_BROKEN_KEY))
             self.assertEqual(cli.main(['repair-alac', str(path)]), 0)
-            self.assertEqual(len(scan_alac_file(path).damaged_frames), 0)
-            tag_val = read_mp4_freeform_tag(path, MP4_ALAC_BROKEN_KEY)
+            repaired = path.with_name('track.repaired.m4a')
+            self.assertEqual(len(scan_alac_file(path).damaged_frames), 1)
+            self.assertEqual(len(scan_alac_file(repaired).damaged_frames), 0)
+            tag_val = read_mp4_freeform_tag(repaired, MP4_ALAC_BROKEN_KEY)
             self.assertIsNotNone(tag_val)
             assert tag_val is not None
             self.assertIn('endTagRepair=on; conceal=on;', tag_val)
@@ -531,8 +533,10 @@ class CliAndConfigTests(unittest.TestCase):
             path = Path(td) / "track.m4a"
             path.write_bytes(_damaged_mp4())
             self.assertEqual(cli.main(['repair-alac', str(path), '--no-tag']), 0)
-            self.assertEqual(len(scan_alac_file(path).damaged_frames), 0)
-            self.assertIsNone(read_mp4_freeform_tag(path, MP4_ALAC_BROKEN_KEY))
+            repaired = path.with_name('track.repaired.m4a')
+            self.assertEqual(len(scan_alac_file(path).damaged_frames), 1)
+            self.assertEqual(len(scan_alac_file(repaired).damaged_frames), 0)
+            self.assertIsNone(read_mp4_freeform_tag(repaired, MP4_ALAC_BROKEN_KEY))
 
     def test_repair_alac_json_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
