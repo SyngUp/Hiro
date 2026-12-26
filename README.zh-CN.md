@@ -19,15 +19,32 @@ Hiro 是一款纯 Python 实现的命令行工具，用于通过 Apple Music 订
 - **完整元数据与歌词**：自动写入标题、艺人、专辑、曲目编号等标准标签，嵌入封面图像及同步歌词（适用于提供歌词的曲目）。
 - **标准流式封装**：默认对 M4A 输出执行流式优化（faststart），兼容主流本地媒体播放器。
 
+## 功能索引
+
+- [安装与环境检查](#安装)
+- [创建设备与登录](#快速上手)
+- [下载与预演](#下载)
+- [上传本地音频与生成指纹包](#上传本地音频)
+- [查看会话、备份设备与恢复](#会话管理与设备管理)
+- [配置文件](#配置文件)、[故障排查](#故障排查)与[命令参考](#命令参考)
+
 ## 安装
 
-运行环境要求 Python 3.11 及以上版本。
+先安装 Python 3.11 及以上版本和 Git，安装后重新打开终端。依次执行 `python --version`、`python -m pip --version`、`git --version`。如果找不到命令，请启用安装器的 PATH 选项，或把安装位置加入 PATH。Windows 也可在下列命令中用 `py -3.11`（或已安装的更新版本）代替 `python`。
+
+建议使用独立虚拟环境：
 
 ```bash
-pip install git+https://github.com/SyngUp/Hiro.git
+python -m venv .venv
+# macOS/Linux：source .venv/bin/activate
+# Windows PowerShell：.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install git+https://github.com/SyngUp/Hiro.git
 ```
 
-执行上述命令后，`pip` 将自动解析并安装所需依赖。安装完成后，可通过以下命令验证程序版本与本地运行环境：
+仓库安装和一个 Python 依赖需要 Git。`pip` 会安装 Python 依赖，但不会安装 `ffmpeg`、`ffprobe` 等外部程序。帮助、会话摘要、登录和普通内置媒体处理不需要它们；通用音频解码、上传转码或指纹提取通常需要把这两个程序加入 PATH。`--muxer auto` 可使用 ffmpeg 回退，`--ffmpeg-verify` 会请求外部解码检查。需要时执行 `ffmpeg -version` 和 `ffprobe -version` 确认。
+
+安装完成后，检查版本与本地运行环境：
 
 ```bash
 hiro --version
@@ -52,6 +69,8 @@ hiro doctor
 
 2. **账号登录**
 
+   执行前请知悉：Hiro 默认先保存登录会话，再联网初始化上传所需的云资料库，这可能启用或更新云资料库状态。如果只想保存会话，请加 `--no-library-init`。密码和验证码在你自己的终端输入。
+
    ```bash
    hiro login --email <email>
    ```
@@ -59,6 +78,7 @@ hiro doctor
    - 默认通过终端交互方式输入密码；亦可使用 `--password-file <password-file>` 从文本文件读取密码（文件内仅包含单行密码）。
    - 新设备首次登录通常需要双重认证。所有认证命令均支持 `--two-factor 123456`、`file:<code-file>` 或 `cmd:<command>`。文件在读取时必须已存在，读取一次且不会删除；命令来源应仅向 stdout 输出 6 位验证码。交互提示写入 stderr，不污染 JSON stdout。密码文件为单行，保留首尾空格，仅去掉末尾换行。
    - 登录成功后，会话信息默认保存至 `state/session.json`（可通过 `--session-out <path>` 自定义输出路径）。后续执行下载命令时将自动读取并复用该会话，无需重复登录。
+   - 账号登录与云资料库初始化分别报告：`library=initialized` 表示资料库已初始化；`library=not initialized (session saved)` 表示账号登录成功、会话已保存，但资料库尚未就绪；`library=skipped` 表示按 `--no-library-init` 跳过。资料库失败保留登录成功及退出码 0，不必仅为此重新登录；检查网络和云资料库设置，先做上传预演，再明确执行上传以重试初始化。
 
 3. **下载媒体**
 
@@ -152,7 +172,7 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 `hiro radio` 与传入单个电台 URL 的 `hiro run` 在未显式配置或指定音质时均默认 `--quality auto`，并共用歌词/封面输出、外挂文件、音质回退、播放列表导出、校验、fsync 和并发控制。曲目文件名默认 `{disc}-{track:02d} {title}`。视频清晰度默认 `best`，分段并发数默认 `4`；`radio` 的 `--storefront <code2>` 可选择目录地区，默认沿用会话地区。
 
-`--muxer python`（默认）使用内置合流器，`--muxer auto` 允许回退至 ffmpeg，旧值 `none` 保留为 `python` 的兼容别名。续传仅适用于大型单文件/Classic 下载，progressive 转换适用于下载的歌曲文件；直播录制始终从当前直播位置开始，并保留分片 MP4 结构。
+`--muxer python`（默认）使用内置合流器，`--muxer auto` 允许回退至 ffmpeg。续传仅适用于大型单文件/Classic 下载，progressive 转换适用于下载的歌曲文件；直播录制始终从当前直播位置开始，并保留分片 MP4 结构。
 
 当视频电台单集/直播发布 HLS `SUBTITLES` 字幕轨时，会同时在媒体文件旁保存 `.vtt` 字幕 sidecar（与媒体同名同基名；存在多条字幕轨时追加 `.<语言>` 后缀）。可用 `--subtitles off|embed|sidecar` 控制（默认 `sidecar`；`embed` 目前回退为 sidecar，因为内置纯 Python muxer 暂不支持 `mov_text`）。
 
@@ -239,8 +259,58 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--lyrics-format <fmt>` | 内嵌歌词标签与外挂歌词格式：`lrc`（默认）、`plain`、`karaoke` 或 `ttml` |
 | `--save-sidecars` / `--no-sidecars` | 在音轨旁写出歌词与封面文件（默认开启） |
 | `--relogin` | 会话过期时自动重新登录一次（需配合 `--email` 与 `--password-file`，不缓存密码） |
-| `--json` | 在标准输出打印完整 JSON 结果（默认输出人类可读摘要） |
-| `-v` / `-q` | stderr 详细调试日志 / 仅错误日志；保留 stdout 结果 |
+
+## 上传本地音频
+
+上传使用已保存的登录会话。首次使用请先登录，选择处理模式，并按下文确认外部工具。先用你自己的本地文件预演，检查准备结果后再明确提交：
+
+```bash
+hiro upload audio/song.m4a --mode file --dry-run
+# 确认预演结果后移除 --dry-run，才会联网提交到云资料库
+hiro upload audio/song.m4a --mode file
+```
+
+`--state` 默认是 `state`；设备在另一目录时用 `--store-state`，自定义会话用 `--session`。上传命令不会重新询问账号登录。预演只做本地准备，可能转码并占用临时磁盘空间，不联网、不更改云资料库。
+
+模式约定：
+
+- `--mode auto`（默认）：先提取指纹并尝试匹配，服务需要音频时可回退为文件上传。**本地指纹提取本身失败时会停止该项，不会隐式上传音频**；检查原因后，可明确选择 `--mode file`。
+- `--mode file`：首次处理时直接使用文件，不新做指纹匹配。缓存键不含模式；同一状态目录、准备后字节及元数据相同，且已有条目仍可查询时，可复用先前 auto 匹配的目录条目。因此 file 是首次处理策略，**不保证强制重新传输，也不会撤销先前的目录匹配**。
+- `--mode fingerprint`：只提交指纹，可直接读取已生成的指纹包，不发送音频。未匹配且服务需要音频时结果含 `needs_audio: true`，退出 1；允许上传音频时请明确改用 auto 或 file。提交指纹不代表已匹配，应查看匹配和验证结果。
+
+单文件可用 `--fingerprint-file <bundle>` 提供预计算指纹包；不能与 file 模式或多文件批次组合。上传可用 `--title`、`--artist`、`--album`、`--album-artist`、`--track-number`、`--track-count`、`--year` 覆盖本地标签。标题及曲号覆盖只接受一个文件。
+
+```bash
+hiro upload audio/first.m4a audio/second.flac --artist "示例艺人" --album "示例专辑"
+hiro upload audio/song.flac --title "示例歌曲" --track-number 1 --track-count 8 --year 2026
+hiro upload audio/song.fingerprint.json --mode fingerprint
+```
+
+兼容的 AAC/M4A 或 MP4 可直接处理；FLAC、MP3、WAV 等格式可能需要转码，实际取决于探测到的容器和编码。`--transcode auto` 默认按需转码，`always` 强制转码，`never` 拒绝需要转码的文件。转码需要 PATH 中的 `ffmpeg` 和 `ffprobe`；`--bitrate` 范围 8–512 kbps，默认 256。准备后的音频文件上限为 512 MiB，源文件不会原地改写。
+
+本地生成指纹包不需要登录，也不联网：
+
+```bash
+hiro upload fingerprint audio/song.flac -o audio/song.fingerprint.json --duration 120
+```
+
+默认输出为源路径追加 `.fingerprint.json`，已有输出需显式 `--overwrite`。`--duration` 范围 1–120 秒，默认 120；`--output`、`--duration`、`--overwrite` 是本地 fingerprint 子命令选项。NumPy 是自动安装的 Python 依赖；普通音频的指纹解码需要 `ffmpeg`，探测需要 `ffprobe`。只有 16 kHz 单声道 PCM WAV 可完全由 Python 解码。`fingerprint` 是首个位置参数的保留字；同名文件可写为 `./fingerprint`。本地计算选项见 `hiro upload fingerprint --help`，上传选项见 `hiro upload --help`。
+
+结果分开报告工单完成、资料库条目验证和媒体回读验证。默认等待完成并验证；`--no-verify` 只跳过媒体回读，仍检查条目可用性。目录匹配不传音频，验证范围是 `library-only`。上传始终验证 TLS 证书；自定义 CA 用 `--cacert`，代理用 `--proxy`。默认请求超时 30 秒、重试 0 次、完成期限 300 秒，分别用 `--timeout`、`--retries`、`--deadline` 调整。指纹提交功能不保证官方目录一定匹配；不支持部分指纹和 Cantametrix 指纹。
+
+单项失败后继续其余文件；全部成功退出 0，任一失败退出 1，选项或全局会话错误退出 2。`--json` 提供每项结果和计数；预演的 mode 为 `upload-dry-run`。中断与阶段恢复请以实际结果中的已完成事实为准。
+
+```toml
+[upload]
+state = "state"
+mode = "auto"
+transcode = "auto"
+bitrate = 256
+verify = true
+timeout = 30.0
+retries = 0
+deadline = 300.0
+```
 
 ## 配置文件
 
@@ -275,7 +345,14 @@ song_concurrency = 4
 
 支持的模板占位符：`{title}`、`{artist}`、`{album}`、`{album_artist}`、`{track}`、`{track_total}`、`{disc}`、`{disc_total}`、`{year}`、`{release_date}`、`{genre}`、`{label}`（别名 `{record_label}`、`{publisher}`）、`{copyright}`、`{upc}`、`{isrc}`、`{id}` / `{adam_id}`、`{album_id}`、`{artist_id}`、`{playlist}`、`{playlist_artist}` 以及 `{playlist_index}`（仅文件名模板）。数字字段支持 Python 格式说明符（如 `{track:02d}`、`{disc:02d}`）。完整带注释配置项详见 [`hiro.toml.example`](hiro.toml.example)。
 
-命令行显式参数优先于配置，包括互斥的检查模式。布尔设置提供反向开关，例如 `--metadata`、`--alac-repair`、`--faststart`、`--fsync` 和 `--no-insecure`。`--no-config` 跳过默认配置文件，配置损坏也不影响帮助和版本查询。长选项不接受缩写，请使用 `--config` 而非 `--conf`；`run` 的多个 URL 之间可以穿插选项。
+命令行显式参数优先于配置，包括互斥的检查模式。可配置的布尔设置提供反向开关，例如 `--no-dry-run` 和 `--no-overwrite` 可覆盖配置中启用的预演和覆盖设置。`--no-config` 跳过默认配置文件，配置损坏也不影响帮助和版本查询。长选项不接受缩写，请使用 `--config` 而非 `--conf`；`run` 的多个 URL 之间可以穿插选项。
+
+使用 `--explain-config` 查看生效配置及来源，不执行命令；默认输出可读文本，附加 `--json` 才输出结构化结果，敏感值会隐藏。JSON 输出只能通过命令行显式启用，不支持在 TOML 中设置。
+
+```bash
+hiro doctor --explain-config
+hiro doctor --explain-config --json
+```
 
 ## 会话管理与设备管理
 
@@ -374,7 +451,9 @@ hiro classic media-d80 --state state --show
 |---|---|
 | `hiro device new \| import \| list \| show \| verify \| export \| remove \| restore-backup \| migrate-wrapper` | 本地设备身份管理 |
 | `hiro device slots \| unbind` | 账号远端设备槽位查询与解绑 |
-| `hiro login` | 账号登录并保存会话文件 |
+| `hiro login` | 登录并保存会话，默认初始化云资料库；可用 `--no-library-init` 跳过 |
+| `hiro upload FILE` | 上传本地音频、匹配指纹，或用 `--dry-run` 本地预演 |
+| `hiro upload fingerprint FILE` | 本地生成指纹包，不登录、不联网 |
 | `hiro run <URL>...` | 下载单曲、专辑、歌单、音乐视频或电台链接 |
 | `hiro radio <station>` | 按电台 ID 或链接录制直播电台 |
 | `hiro session show \| check` | 本地会话摘要查看与在线有效性校验 |
@@ -382,9 +461,16 @@ hiro classic media-d80 --state state --show
 | `hiro repair-alac <input> [-o <output>]` | 检查或修复本地 ALAC 曲目 |
 | `hiro classic media-d80 \| derive \| decrypt` | Seed 查询、密钥推导与 Classic 离线解密（进阶） |
 
-全局选项：`--config <config-file>`（默认加载当前目录 `hiro.toml`）、`--no-config`、`-v` / `--verbose`、`-q` / `--quiet`、`--json`、`--version`、`-h` / `--help`。各子命令的 `--help` 提供分组选项、模板字段、示例与默认值。
+通用选项：`--config <config-file>`（默认加载当前目录 `hiro.toml`）、`--no-config`、`--explain-config`、`-v` / `--verbose`、`-q` / `--quiet`、`--json`、`--version`、`-h` / `--help`。直接运行 `hiro` 显示英文欢迎、默认设备/会话文件存在情况及下一步，不读取文件内容或配置，也不联网。使用 `hiro --help` 或 `hiro COMMAND --help` 查看完整帮助，包括分组选项、示例与默认值；命令专属选项排在 Common options 之前。会话报告示例默认只报告；执行 `python examples/session_check.py --strict` 时，本地准备未完成、会话缺失或所选在线检查失败会返回 1，在线客户端会在检查后关闭。脚本也可使用 `hiro session check` 的退出码，或 `hiro doctor --strict` 检查准备情况。
 
-stdout 输出结果，stderr 输出进度、错误和交互提示。查询命令（`doctor`、`session show/check`、`device list/show/verify/export/slots`）与预演默认输出 JSON；动作命令默认输出可读摘要，可用 `--json` 获取完整结果。`-q` 保留结果输出。退出码 0 表示动作成功；1 表示检查失败、批量任务部分失败或运行异常；2 表示输入无效或已知领域错误。Doctor 仅在指定 `--strict` 时因检查失败返回 1。
+CLI 帮助、状态、错误和交互提示始终使用英语。音乐标题、艺人名、歌词及其他用户或目录元数据保留其语言；`--language` 只选择目录元数据语言，不改变 CLI 界面语言。stdout 输出结果，stderr 输出进度、错误和交互提示。所有命令（包括查询和预演）默认输出可读文本；只有显式传入 `--json` 才输出 JSON，选项可放在命令前或后。解析结果的脚本必须显式请求 JSON：
+
+```bash
+hiro doctor --json | python -m json.tool
+hiro --json session show
+```
+
+`-q` 保留结果输出。退出码 0 表示动作成功；1 表示检查失败、批量任务部分失败或运行异常；2 表示输入无效或已知领域错误。Doctor 仅在指定 `--strict` 时因检查失败返回 1。
 
 ## 致谢
 

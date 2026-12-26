@@ -15,7 +15,10 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 - Python package metadata now requires Python 3.11, matching runtime imports and documentation.
-- Grouped media command help with examples and template fields; synchronized English/Chinese references and retry defaults. `--muxer python` is the documented default, with `none` retained as an alias. Quiet controls stderr logs while retaining result stdout; inspection help discloses state/cache updates.
+- Grouped media command help with examples and template fields; synchronized English/Chinese references and retry defaults. `--muxer python` is the documented default. Quiet controls stderr logs while retaining result stdout; inspection help discloses state/cache updates.
+- CLI text is consistently English while track metadata retains its language. All commands default to readable text and emit JSON only with an explicit `--json`, before or after the command. Configuration inspection follows the same output rules; TOML cannot enable JSON output.
+- Full command help is available through `--help`, with command-specific options before Common options. Removed redundant output/help switches and the obsolete muxer alias; uploads always verify TLS certificates.
+- Inspection summaries group each track compactly, retain specific output-check failures, and keep detailed transport data behind `--json`.
 
 ### Added
 - Added `--no-config`, boolean reverse flags, `doctor --strict`, and device backup listing/selection plus expected-GUID checks for indexed remote unbinding.

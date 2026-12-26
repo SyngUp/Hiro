@@ -247,7 +247,7 @@ class DeviceRestoreAndNewAuditTests(unittest.TestCase):
             removed = remove_device(target, yes=True)
             backup = Path(removed["backup"])
             before = _snapshot(backup)
-            rc, output = _run("device", "restore-backup", str(target), "--list")
+            rc, output = _run("device", "restore-backup", str(target), "--list", "--json")
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(output)["backup_details"][0]["type"], "directory")
             restored = restore_device_backup(target)
@@ -319,7 +319,7 @@ class DeviceRestoreAndNewAuditTests(unittest.TestCase):
                 candidate = {**profile, "storefront": "143462-1,31" if suffix == "-10" else "143441-1,29"}
                 (target / ("device.json.bak-20260101-000000" + suffix)).write_text(json.dumps(candidate), encoding="utf-8")
             self.assertTrue(list_device_backups(target)[-1].name.endswith("-10"))
-            rc, output = _run("device", "restore-backup", "--state", str(target), "--list")
+            rc, output = _run("device", "restore-backup", "--state", str(target), "--list", "--json")
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(output)["backups"][0].endswith("-10"))
             (target / "session.json").write_text("old session", encoding="utf-8")

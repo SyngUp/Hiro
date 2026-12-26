@@ -125,7 +125,7 @@ class SessionShowTests(unittest.TestCase):
             out = io.StringIO()
             err = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = cli.main(["session", "show", "--session", str(session_file)])
+                rc = cli.main(["session", "show", "--session", str(session_file), "--json"])
 
         self.assertEqual(rc, 0)
         self.assertEqual(err.getvalue(), "")
@@ -179,7 +179,7 @@ class SessionShowTests(unittest.TestCase):
             )
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = cli.main(["session", "show", str(state_dir)])
+                rc = cli.main(["session", "show", str(state_dir), "--json"])
         self.assertEqual(rc, 0)
         raw_out = out.getvalue()
         self.assertNotIn("555666777", raw_out)
@@ -403,7 +403,7 @@ class SessionCheckTests(unittest.TestCase):
                 },
             ) as mock_check, contextlib.redirect_stdout(out_ok), contextlib.redirect_stderr(err_ok):
                 rc_ok = cli.main([
-                    "session", "check",
+                    "session", "check", "--json",
                     "--session", str(session_file),
                     "--insecure",
                     "--timeout", "9",
@@ -430,7 +430,7 @@ class SessionCheckTests(unittest.TestCase):
                     "guidance": RELOGIN_GUIDANCE,
                 },
             ), contextlib.redirect_stdout(out_bad), contextlib.redirect_stderr(err_bad):
-                rc_bad = cli.main(["session", "check", "--session", str(session_file)])
+                rc_bad = cli.main(["session", "check", "--session", str(session_file), "--json"])
             self.assertEqual(rc_bad, 1)
             self.assertFalse(json.loads(out_bad.getvalue())["valid"])
             self.assertIn("hiro login", err_bad.getvalue())

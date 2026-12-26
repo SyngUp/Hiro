@@ -138,7 +138,7 @@ class FingerprintPackageTests(unittest.TestCase):
         value[-1] ^= 1
         document['value'] = base64.b64encode(value).decode('ascii')
         document['sha256'] = hashlib.sha256(value).hexdigest().upper()
-        with self.assertRaisesRegex(fp.FingerprintError, 'CRC'):
+        with self.assertRaisesRegex(fp.FingerprintError, '^Signature CRC verification failed[.]$'):
             fp.FingerprintProvider(document)
 
     def test_duplicate_json_fields_and_invalid_bundle_do_not_generate(self):

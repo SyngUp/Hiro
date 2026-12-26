@@ -23,7 +23,8 @@ from . import __version__
 from .query_output import emit_query_output
 from .preflight import inspect_output_target, inspect_planned_outputs
 from . import m3u8 as m3u8_mod
-from .config import HiroConfig, apply_config_to_parser, explain_config, extract_config_flag, load_config, prepare_config_explanation
+from .config import (HiroConfig, apply_config_to_parser, configurable_boolean_destinations,
+                     explain_config, extract_config_flag, load_config, prepare_config_explanation)
 from .doctor import DEFAULT_DOCTOR_TIMEOUT, DEFAULT_DOCTOR_RETRIES, DEFAULT_DOCTOR_BUDGET
 from .alac_repair import (
     format_alac_broken_tag,
@@ -179,7 +180,16 @@ def _format_login_summary(result: dict[str, Any]) -> str:
             parts.append('library=skipped')
         else:
             parts.append('library=not initialized (session saved)')
-    return f"login: {' | '.join(parts)}" if parts else "login: ok"
+    text = f"login: {' | '.join(parts)}" if parts else "login: ok"
+    text += '\n  Account sign-in: successful; session saved.'
+    if isinstance(library, dict):
+        if library.get('initialized'):
+            text += '\n  Cloud library: initialized. Next: hiro upload FILE --dry-run, or hiro run URL.'
+        elif library.get('skipped'):
+            text += '\n  Cloud library: skipped with --no-library-init. Next: hiro session show; upload initializes the library when needed.'
+        else:
+            text += '\n  Cloud library: not initialized; account sign-in succeeded and the session is saved. Check the network and library settings, then run hiro upload FILE --dry-run. Remove --dry-run when ready to retry library initialization. You do not need to sign in again for this.'
+    return text
 
 
 def _format_failed_items(items: list[Any]) -> list[str]:
@@ -461,6 +471,8 @@ def _login(args) -> int:
         raise ConfigError("account email must not be empty; use --email with your account address")
     args.email = args.email.strip()
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
+    if getattr(args, 'library_init', True):
+        _log.info('After sign-in, the cloud library will be initialized and may change. Use --no-library-init to save only the session.')
     runtime = Runtime.create(args.state, proxy=args.proxy, cafile=args.cacert,
                              insecure=args.insecure,
                              timeout=timeout, retries=retries)
@@ -1872,7 +1884,7 @@ def _add_config_argument(parser: argparse.ArgumentParser, *, suppress_default: b
     parser.add_argument(
         "--explain-config", action="store_true",
         default=argparse.SUPPRESS if suppress_default else False,
-        help="Show effective command options and their sources as redacted JSON, then exit without running.",
+        help="Show effective command options and their sources, then exit without running. Add --json for machine-readable output.",
     )
 
 
@@ -1881,33 +1893,38 @@ def _add_json_argument(parser: argparse.ArgumentParser, *, suppress_default: boo
         return
     default = argparse.SUPPRESS if suppress_default else False
     parser.add_argument(
-        "--json",
-        action="store_true",
-        default=default,
-        help="Output the full result as JSON on stdout; queries retain JSON by default for compatibility.",
+        "--json", action="store_true", default=default,
+        help="Write the complete result as JSON instead of readable text (explicit CLI option only).",
     )
-    parser.add_argument("--human", action="store_const", const=True, default=argparse.SUPPRESS, help="Readable query status and next steps; equivalent to --no-json for queries.")
+
+
+def _child_parsers(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    children = dict(getattr(parser, "command_parsers", {}))
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            children.update(action.choices)
+    return children
 
 
 def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            for subparser in action.choices.values():
-                _add_logging_arguments(subparser, suppress_default=True)
-                _add_config_argument(subparser, suppress_default=True)
-                _add_json_argument(subparser, suppress_default=True)
-                subparser.add_argument("--version", action="version", version=f"hiro {__version__}")
-                _attach_logging_to_subparsers(subparser)
+    for subparser in _child_parsers(parser).values():
+        _add_logging_arguments(subparser, suppress_default=True)
+        _add_config_argument(subparser, suppress_default=True)
+        _add_json_argument(subparser, suppress_default=True)
+        subparser.add_argument("--version", action="version", version=f"hiro {__version__}")
+        _attach_logging_to_subparsers(subparser)
 
 
 def _add_reverse_flags(parser: argparse.ArgumentParser) -> None:
     """Give boolean configuration defaults an explicit CLI override in both directions."""
+    for child in _child_parsers(parser).values():
+        _add_reverse_flags(child)
     for action in list(parser._actions):
         if isinstance(action, argparse._SubParsersAction):
-            for child in action.choices.values():
-                _add_reverse_flags(child)
             continue
         if not isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+            continue
+        if action.dest not in configurable_boolean_destinations():
             continue
         if any(other is not action and other.dest == action.dest for other in parser._actions):
             continue
@@ -1951,24 +1968,42 @@ def _share_radio_options(run: argparse.ArgumentParser, radio: argparse.ArgumentP
     radio.add_argument('--report-dir', default=None, help='Directory for complete batch reports and retry lists.')
 
 
+_COMMON_OPTION_DESTINATIONS = frozenset({
+    "help", "version", "verbose", "quiet", "config_file", "no_config",
+    "explain_config", "json", "state", "store_state", "session",
+    "proxy", "cacert", "insecure", "timeout", "retries",
+})
+
+
+def _group_command_help(parser: argparse.ArgumentParser) -> None:
+    """Keep task-specific controls before shared output, state, and network options."""
+    for child in getattr(parser, "command_parsers", {}).values():
+        _group_command_help(child)
+    positional = parser._positionals
+    positional.title = "Arguments"
+    command_options = parser.add_argument_group("Command options")
+    common_options = parser.add_argument_group("Common options")
+    commands = parser.add_argument_group("Commands")
+    positional._group_actions = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            commands._group_actions.append(action)
+            for child in action.choices.values():
+                _group_command_help(child)
+        elif not action.option_strings:
+            positional._group_actions.append(action)
+        elif action.dest in _COMMON_OPTION_DESTINATIONS:
+            common_options._group_actions.append(action)
+        else:
+            command_options._group_actions.append(action)
+    parser._action_groups = [group for group in
+                             (positional, commands, command_options, common_options)
+                             if group._group_actions]
+
+
 def _group_media_help(parser: argparse.ArgumentParser) -> None:
     import textwrap
 
-    categories = {
-        'Input and selection': {'batch_file', 'tracks', 'duration', 'limit', 'storefront'},
-        'Quality and processing': {'quality', 'quality_priority', 'video_quality', 'source', 'no_alac_repair', 'ffmpeg_verify', 'no_faststart', 'muxer', 'progressive', 'resume', 'fsync', 'concurrency', 'song_concurrency'},
-        'Output paths and naming': {'out', 'overwrite', 'save_playlist', 'name_template', 'playlist_name_template', 'dir_template', 'playlist_dir_template', 'disc_dir_template', 'explicit_tag', 'clean_tag', 'apple_master_tag'},
-        'Lyrics and artwork': {'lyrics_format', 'subtitles', 'save_sidecars', 'embed_lyrics', 'lyrics_sidecar', 'embed_artwork', 'artwork_sidecar', 'artwork_size', 'artwork_format', 'no_metadata', 'no_artwork', 'fetch_lyrics'},
-        'Account and session': {'state', 'store_state', 'session', 'cert', 'relogin', 'email', 'password_file', 'two_factor', 'skip_precheck', 'lease'},
-        'Network': {'proxy', 'cacert', 'insecure', 'timeout', 'retries'},
-        'Inspection': {'dry_run', 'list_variants'},
-    }
-    for title, destinations in categories.items():
-        group = parser.add_argument_group(title)
-        for action in list(parser._optionals._group_actions):
-            if action.dest in destinations:
-                parser._optionals._group_actions.remove(action)
-                group._group_actions.append(action)
     parser.formatter_class = argparse.RawDescriptionHelpFormatter
     parser.usage = '%(prog)s [OPTIONS] ' + ('[URL ...]' if parser.prog.endswith(' run') else 'STATION')
     parser.epilog = (
@@ -1983,13 +2018,37 @@ def _group_media_help(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _welcome_message() -> str:
+    # Presence checks do not read account files or make network requests.
+    device = (DEFAULT_STATE / "device.json").is_file()
+    session = (DEFAULT_STATE / "session.json").is_file()
+    next_step = ("hiro session show" if session else "hiro login --email YOUR_EMAIL"
+                 if device else "hiro device new --username YOUR_EMAIL")
+    return (f"Welcome to Hiro {__version__}\n"
+            f"Local files: device={'found' if device else 'not found'}; "
+            f"session={'found' if session else 'not found'}.\n"
+            "These files have not been validated. No network requests were made.\n"
+            f"Next: {next_step}\n\n"
+            "Commands:\n"
+            "  doctor                  Check the local environment\n"
+            "  device                  Manage device identities and backups\n"
+            "  login                   Sign in and save a reusable session\n"
+            "  session show            Review the saved session\n"
+            "  run URL --dry-run       Preview a media task\n"
+            "  radio STATION --dry-run Preview a station\n"
+            "  upload FILE --dry-run   Prepare a local upload\n"
+            "  repair-alac FILE        Repair a local ALAC copy\n\n"
+            "Use hiro --help or hiro COMMAND --help for all options.\n"
+            "Results are readable text. Add --json for machine-readable output.\n")
+
+
 def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser:
     """Build the top-level ``hiro`` CLI argument parser, optionally seeded with ``config``."""
     parser = HiroArgumentParser(
         prog="hiro",
-        description="Download media, upload local audio, and manage account and device state.",
+        description="Manage media tasks, upload local audio, and maintain accounts, sessions, and devices.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Examples:\n  hiro run URL --quality alac\n  hiro radio ra.978194965 --duration 60\n  hiro doctor --net --selftest --strict\n\nUse COMMAND --help for options. Query commands output JSON; other commands\noutput a summary unless --json is given. -q only suppresses stderr logs.",
+        epilog="Examples:\n  hiro run URL --quality alac\n  hiro radio ra.978194965 --duration 60\n  hiro doctor --net --selftest --strict\n\nUse COMMAND --help for all command options. Results are readable text unless --json is explicitly supplied. -q only suppresses stderr logs.",
     )
     parser.add_argument("--version", action="version", version=f"hiro {__version__}")
     _add_config_argument(parser, suppress_default=False)
@@ -2003,7 +2062,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     login = sub.add_parser(
         "login",
         help="Sign in with email and password using the store's Android authentication protocol.",
-        description="Sign in to the store and save a reusable session file. Runs on supported desktop systems.",
+        description="Sign in to the store and save a reusable session file. Runs on supported desktop systems. Login also initializes the cloud library by default and may change its state; use --no-library-init to save only the session.",
     )
     login.add_argument("--email", required=True, help="Account email address.")
     login.add_argument("--password-file", help="Path to a file containing the account password.")
@@ -2023,7 +2082,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     login.add_argument("--cacert", help="Custom CA certificate bundle path.")
     login.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     login.add_argument('--no-library-init', dest='library_init', action='store_false', default=True,
-                       help='Skip cloud library initialization after saving the login session.')
+                       help='Save the session without initializing or changing the cloud library.')
     login.set_defaults(func=_login)
 
     run = sub.add_parser("run", help="Download songs, albums, playlists, artists, videos, or station URLs.")
@@ -2138,7 +2197,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     run.add_argument("--subtitles", choices=("off", "embed", "sidecar"), default="sidecar", help="Subtitle handling for video radio streams that expose a SUBTITLES track: off, embed (falls back to sidecar), or sidecar (default).")
     run.add_argument("--duration", type=float, default=None, help="Recording duration cap in seconds for radio station URLs (default: full episode for VOD, 30s for live streams).")
     run.add_argument("--limit", type=int, default=None, help=f"Number of tracks to fetch from a tracks-based radio station URL (default: {DEFAULT_RADIO_TRACK_LIMIT}).")
-    run.add_argument("--muxer", choices=("python", "auto", "none"), default="python", help="Audio/video muxer: python (default, no ffmpeg needed), auto (Python with ffmpeg fallback); none is a legacy alias for python.")
+    run.add_argument("--muxer", choices=("python", "auto"), default="python", help="Audio/video muxer: python (default, no ffmpeg needed), auto (Python with ffmpeg fallback).")
     progressive_group = run.add_mutually_exclusive_group()
     progressive_group.add_argument("--progressive", dest="progressive", action="store_true", help="Defragment downloaded fragmented song MP4 output into seekable progressive M4A/MP4 (default; radio stream recordings remain fragmented).")
     progressive_group.add_argument("--no-progressive", dest="progressive", action="store_false", help="Keep raw fragmented MP4 (moof/mdat) output without defragmentation.")
@@ -2356,6 +2415,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     _add_reverse_flags(parser)
     _group_media_help(run)
     _group_media_help(radio)
+    _group_command_help(parser)
     if config is not None:
         apply_config_to_parser(parser, config)
     return parser
@@ -2714,14 +2774,13 @@ def _cli_has_out_flag(argv: list[str]) -> bool:
     return False
 
 
-def _json_requested(tokens: list[str], default: bool = False) -> bool:
-    enabled = default
+def _json_requested(tokens: list[str]) -> bool:
     for token in tokens:
         if token == '--':
             break
-        if token in ('--json', '--no-json', '--human'):
-            enabled = token == '--json'
-    return enabled
+        if token == '--json':
+            return True
+    return False
 
 
 def _emit_cli_error(error: Exception, *, json_mode: bool) -> None:
@@ -2754,6 +2813,8 @@ def _emit_cancelled(args, error: KeyboardInterrupt) -> int:
         sources = list(getattr(args, '_cancel_inputs', []) or [])
         if not sources and getattr(args, 'command', None) == 'upload':
             sources = list(getattr(args, 'files', []) or [])
+            if getattr(args, 'upload_command', None) == 'fingerprint':
+                sources = [getattr(args, 'file', 'local audio')]
         key = 'source' if getattr(args, 'command', None) == 'upload' else 'url'
         if sources:
             summary['failed'] = [{key: str(sources[0]), 'status': 'interrupted', 'error_type': 'KeyboardInterrupt',
@@ -2783,6 +2844,9 @@ def _emit_cancelled(args, error: KeyboardInterrupt) -> int:
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments, dispatch the selected subcommand, and return a process exit code."""
     raw_tokens = list(sys.argv[1:] if argv is None else argv)
+    if not raw_tokens:
+        print(_welcome_message())
+        return 0
     option_tokens = raw_tokens[:raw_tokens.index('--')] if '--' in raw_tokens else raw_tokens
     # Help/version are available even if a configured file cannot be loaded.
     if any(token in ('-h', '--help', '--version') for token in option_tokens):
@@ -2797,8 +2861,7 @@ def main(argv: list[str] | None = None) -> int:
         setup_logging(verbose=False, quiet=False)
         _emit_cli_error(error, json_mode=_json_requested(raw_tokens))
         return 2
-    explain_requested = next((token == "--explain-config" for token in reversed(option_tokens)
-                              if token in ("--explain-config", "--no-explain-config")), False)
+    explain_requested = "--explain-config" in option_tokens
     if explain_requested:
         prepare_config_explanation(parser)
     if _json_requested(raw_tokens):
@@ -2828,8 +2891,6 @@ def main(argv: list[str] | None = None) -> int:
             args.verbose = bool(cmd_values["verbose"])
         if not any(t in raw_tokens for t in ('-q', '--quiet', '--no-quiet')) and "quiet" in cmd_values:
             args.quiet = bool(cmd_values["quiet"])
-        if not any(t in raw_tokens for t in ('--json', '--no-json')) and 'json' in cmd_values:
-            args.json = bool(cmd_values['json'])
         if "out" in cmd_values and not _cli_has_out_flag(raw_tokens):
             out_from_config = True
     args._out_from_config = out_from_config
@@ -2842,11 +2903,7 @@ def main(argv: list[str] | None = None) -> int:
         or any(t == '--quality' or t.startswith('--quality=') for t in option_tokens)
     )
     args._state_explicit = (getattr(args, "directory", None) is not None or any(token == "--state" or token.startswith("--state=") for token in option_tokens) or "state" in config.values_for(command_path))
-    formats = [token for token in option_tokens if token in ('--json', '--no-json', '--human')]
-    args._query_human = (formats[-1] != '--json') if formats else ('json' in config.values_for(command_path) and not args.json)
-    if args._query_human:
-        args.json = False
-    args.human = args._query_human
+    args.json = _json_requested(option_tokens)
     setup_logging(
         verbose=bool(getattr(args, 'verbose', False)),
         quiet=bool(getattr(args, 'quiet', False)),
@@ -2854,7 +2911,7 @@ def main(argv: list[str] | None = None) -> int:
     if config.path is not None:
         _log.debug("loaded config: {}", config.path)
     if getattr(args, "explain_config", False):
-        print_json(explain_config(parser, args, config, raw_tokens))
+        emit_query_output(args, explain_config(parser, args, config, raw_tokens))
         return 0
     import signal
     import threading

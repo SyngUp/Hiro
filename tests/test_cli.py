@@ -154,6 +154,107 @@ class CliStoreStateTests(unittest.TestCase):
             {'url': f'https://{STORE_HOST}/us/song/2', 'quality': 'aac', 'out': 'out.m4a', 'store_state': str(store_dir), 'source': 'enhanced-hls'},
         ])
 
+class CliOnboardingTests(unittest.TestCase):
+    def test_empty_invocation_only_checks_presence_and_gives_next_step(self):
+        import os
+        previous = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                os.chdir(tmp)
+                for device, session, expected in ((False, False, 'device new'), (True, False, 'login --email'), (True, True, 'session show')):
+                    with self.subTest(device=device, session=session):
+                        Path('state').mkdir(exist_ok=True)
+                        if device:
+                            Path('state/device.json').write_text('synthetic private device', encoding='utf-8')
+                        if session:
+                            Path('state/session.json').write_text('synthetic private session', encoding='utf-8')
+                        out = io.StringIO()
+                        with patch.object(cli, 'load_config') as config, patch.object(Runtime, 'create') as create, patch.object(Path, 'read_text', side_effect=AssertionError('must not read contents')), patch.object(Path, 'read_bytes', side_effect=AssertionError('must not read contents')), contextlib.redirect_stdout(out):
+                            self.assertEqual(cli.main([]), 0)
+                        config.assert_not_called()
+                        create.assert_not_called()
+                        self.assertIn('Welcome to Hiro', out.getvalue())
+                        self.assertIn('Next: hiro ' + expected, out.getvalue())
+                        self.assertNotIn('synthetic private', out.getvalue())
+            finally:
+                os.chdir(previous)
+
+    def test_full_english_help_covers_every_entry_without_loading_config(self):
+        import argparse
+        def entries(parser, prefix=()):
+            yield prefix, parser
+            children = dict(getattr(parser, "command_parsers", {}))
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    children.update(action.choices)
+            for name, child in children.items():
+                yield from entries(child, (*prefix, name))
+        with patch.object(cli, "load_config", side_effect=AssertionError("help must not load config")):
+            for command, parser in entries(cli.build_parser()):
+                with self.subTest(command=command):
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+                        cli.main([*command, "--help"])
+                    self.assertEqual(caught.exception.code, 0)
+                    text = output.getvalue()
+                    self.assertNotRegex(text, "[\u3400-\u9fff]")
+                    self.assertIn("Common options:", text)
+                    titles = [title + ":" for title in ("Arguments", "Commands", "Command options", "Common options") if title + ":" in text]
+                    self.assertEqual([text.index(title) for title in titles], sorted(text.index(title) for title in titles))
+                    for removed in ("--help-all", "--human", "--no-json"):
+                        self.assertNotIn(removed, text)
+                        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as rejected:
+                            parser.parse_args([removed])
+                        self.assertEqual(rejected.exception.code, 2)
+        for command, flag in ((["run", "one"], "--no-explain-config"),
+                              (["repair-alac", "one"], "--no-in-place"),
+                              (["device", "new"], "--no-remote"),
+                              (["device", "remove"], "--no-yes")):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                cli.build_parser().parse_args([*command, flag])
+            self.assertEqual(caught.exception.code, 2)
+        for command in ("run", "radio"):
+            with self.subTest(command=command), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                cli.build_parser().parse_args([command, "one", "--muxer", "none"])
+            self.assertEqual(caught.exception.code, 2)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
+            cli.main(["run", "--help"])
+        self.assertIn("--quality-priority", output.getvalue())
+
+    def test_login_reports_account_and_library_stages_without_changing_json(self):
+        from hiro.errors import NetError
+        for status in ('initialized', 'failed', 'skipped'):
+            with self.subTest(status=status):
+                library_result = {'initialized': True, 'daap_ready': True}
+                response = {'session': 'custom/saved.json', 'guid_shape': 'store-12hex'}
+                runtime = SimpleNamespace(login=lambda *args, **kwargs: dict(response))
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(Runtime, 'create', return_value=runtime), patch.object(cli, '_read_secret', return_value='synthetic password'), patch('hiro.upload.initialize_library', return_value=library_result, side_effect=NetError('offline') if status == 'failed' else None) as initialize, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    flags = ['--no-library-init'] if status == 'skipped' else []
+                    self.assertEqual(cli.main(['--no-config', 'login', '--email', 'user@example.invalid', *flags]), 0)
+                self.assertIn('Account sign-in: successful', out.getvalue())
+                self.assertIn('custom/saved.json', out.getvalue())
+                self.assertIn('hiro session show' if status == 'skipped' else 'hiro upload FILE --dry-run', out.getvalue())
+                self.assertNotIn('synthetic password', out.getvalue() + err.getvalue())
+                if status == 'failed':
+                    self.assertIn('Cloud library: not initialized', out.getvalue())
+                    self.assertIn('session is saved', out.getvalue())
+                elif status == 'skipped':
+                    initialize.assert_not_called()
+                    self.assertIn('Cloud library: skipped with --no-library-init', out.getvalue())
+                else:
+                    self.assertIn('Cloud library: initialized', out.getvalue())
+                if status != 'skipped':
+                    self.assertIn('library', err.getvalue())
+                structured = io.StringIO()
+                with patch.object(Runtime, 'create', return_value=runtime), patch.object(cli, '_read_secret', return_value='synthetic password'), patch('hiro.upload.initialize_library', return_value=library_result, side_effect=NetError('offline') if status == 'failed' else None), contextlib.redirect_stdout(structured), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main(['--no-config', 'login', '--email', 'user@example.invalid', '--json', *flags]), 0)
+                payload = json.loads(structured.getvalue())
+                expected_library = library_result if status == 'initialized' else {'initialized': False, 'skipped': True} if status == 'skipped' else {'initialized': False, 'error': str(NetError('offline'))}
+                self.assertEqual(payload, {**response, 'library': expected_library})
+
+
 class CliPackagingTests(unittest.TestCase):
     def test_version_flag_prints_version_and_exits_zero(self) -> None:
         from hiro import __version__

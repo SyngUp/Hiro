@@ -220,6 +220,25 @@ class HiroArgumentParser(argparse.ArgumentParser):
     def parse_known_args(self, args=None, namespace=None):
         """Parse URL intermixing and let explicit modes replace config defaults."""
         tokens = list(sys.argv[1:] if args is None else args)
+        commands = getattr(self, "command_parsers", {})
+        if commands:
+            index = 0
+            while index < len(tokens):
+                token = tokens[index]
+                if token == "--":
+                    break
+                if token.startswith("-"):
+                    option = self._option_string_actions.get(token.split("=", 1)[0])
+                    if option is None:
+                        break
+                    index += 1
+                    if "=" not in token and option.nargs != 0:
+                        index += 1
+                    continue
+                child = commands.get(token)
+                if child is not None:
+                    return child.parse_known_args(tokens[:index] + tokens[index + 1:], namespace)
+                break
         if getattr(self, "intermixed_urls", False) and not getattr(self, "_parsing_intermixed", False):
             self._parsing_intermixed = True
             try:

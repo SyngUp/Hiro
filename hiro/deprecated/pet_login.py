@@ -264,7 +264,7 @@ def _load_store_profile(state_dir: Path, store_state: Path | None = None) -> Dev
     data = _read_json(Path(base) / 'device.json')
     if data is None:
         raise ConfigError(
-            'store 状态目录缺少 device.json，请先置备 store 档案: ' + str(Path(base) / 'device.json')
+            'The store state directory is missing device.json; provision a store profile first: ' + str(Path(base) / 'device.json')
         )
     profile = DeviceProfile.from_dict(data)
     validate_store_profile(profile)
@@ -334,7 +334,7 @@ def pet_store_login(http, *, state_dir: Path | str, out: Path | str,
     credentials = account.store_credentials if account else None
     if credentials is None:
         raise ConfigError(
-            'PET 登录缺少 GSA 凭据（PET）；请先完成 GSA 登录并确认主设备与商店档案有效'
+            'PET login is missing GSA credentials (PET); complete GSA login first and verify the primary device and store profiles'
         )
     resolved_platform = resolve_store_platform(profile, use_pet=True, platform=platform)
     use_macos_pet = resolved_platform == 'macos'

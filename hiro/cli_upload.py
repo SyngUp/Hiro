@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from .cli_support import positive_int, validate_net_options
+from .cli_support import HiroArgumentParser, positive_int, validate_net_options
 from .errors import ConfigError
 from .log import emit_action_output, format_bytes, redact_text
 
@@ -56,10 +56,6 @@ def _format_upload_summary(result: dict[str, Any], *, verify: bool, mode: str = 
 
 
 def _upload(args) -> int:
-    if args.files[0] == 'fingerprint':
-        return _compute_fingerprint(args)
-    if args.output is not None or args.duration is not None or args.overwrite:
-        raise ConfigError('--output, --duration, and --overwrite are only available for upload fingerprint')
     timeout, retries = validate_net_options(args, default_timeout=30.0)
     if args.insecure:
         raise ConfigError('upload requires TLS certificate verification; use --cacert for a custom CA')
@@ -106,16 +102,12 @@ def _upload(args) -> int:
 
 
 def _compute_fingerprint(args) -> int:
-    if len(args.files) != 2:
-        raise ConfigError('upload fingerprint requires exactly one source file')
-    if args.dry_run or args.fingerprint_file is not None:
-        raise ConfigError('--dry-run and --fingerprint-file are upload options; local fingerprint calculation writes a bundle')
     duration = 120.0 if args.duration is None else args.duration
     if not math.isfinite(duration) or duration <= 0:
         raise ConfigError('--duration must be a finite number > 0')
     from .upload import compute_fingerprint
 
-    source = Path(args.files[1]).expanduser()
+    source = Path(args.file).expanduser()
     output = Path(args.output).expanduser() if args.output else None
     result = compute_fingerprint(source, output, duration=duration, overwrite=args.overwrite)
     destination = result.get('output') or output or source.with_suffix(source.suffix + '.fingerprint.json')
@@ -139,7 +131,7 @@ def register_upload_command(subparsers, *, default_state: Path) -> None:
     parser.add_argument('--session', help='Saved session file (defaults to the account session).')
     parser.add_argument('--proxy', help='HTTP/HTTPS proxy URL.')
     parser.add_argument('--cacert', help='Custom CA certificate bundle path.')
-    parser.add_argument('--insecure', action='store_true', help='Disable TLS certificate verification (refused for uploads).')
+    parser.set_defaults(insecure=False)
     parser.add_argument('--timeout', type=float, default=30.0, help='HTTP request timeout in seconds (default: 30).')
     parser.add_argument('--retries', type=int, default=0, help='Automatic retry count (default: 0).')
     parser.add_argument('--deadline', type=float, default=300.0, help='Upload completion deadline in seconds (default: 300).')
@@ -151,8 +143,14 @@ def register_upload_command(subparsers, *, default_state: Path) -> None:
     for flag in ('track-number', 'track-count', 'year'):
         parser.add_argument(f'--{flag}', type=positive_int, help=f"Override {flag.replace('-', ' ')} metadata.")
     parser.add_argument('--dry-run', action='store_true', help='Prepare and inspect local media without network requests or uploading.')
-    fingerprint = parser.add_argument_group('Local fingerprint calculation: upload fingerprint FILE')
-    fingerprint.add_argument('-o', '--output', help='Fingerprint bundle output path (default: FILE.fingerprint.json).')
-    fingerprint.add_argument('--duration', type=float, help='Audio duration to fingerprint in seconds (default: 120).')
-    fingerprint.add_argument('--overwrite', action='store_true', help='Replace an existing fingerprint bundle.')
+    fingerprint = HiroArgumentParser(
+        prog=parser.prog + " fingerprint",
+        description="Compute an acoustic fingerprint bundle from one local audio file. No network requests are made.",
+    )
+    fingerprint.add_argument("file", metavar="FILE", help="Local audio file to fingerprint.")
+    fingerprint.add_argument("-o", "--output", help="Bundle output path (default: FILE.fingerprint.json).")
+    fingerprint.add_argument("--duration", type=float, default=120.0, help="Audio duration to fingerprint in seconds (1-120; default: 120).")
+    fingerprint.add_argument("--overwrite", action="store_true", help="Replace an existing fingerprint bundle.")
+    fingerprint.set_defaults(func=_compute_fingerprint, upload_command="fingerprint")
+    parser.command_parsers = {"fingerprint": fingerprint}
     parser.set_defaults(func=_upload)

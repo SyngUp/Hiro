@@ -169,7 +169,7 @@ class UploadCoreTests(unittest.TestCase):
 
     def test_missing_signature_is_explicit_capability_error(self):
         transport = OfflineTransport([work(action("prepare-fingerprint", **{"fingerprint-type": "signature"}))])
-        with self.assertRaises(CapabilityError):
+        with self.assertRaisesRegex(CapabilityError, "^No acoustic fingerprint file or provider is configured for this type$"):
             self.loop(transport, media=TrackMedia(self.audio, 15000)).run()
         self.assertEqual(len(transport.requests), 1)
         self.assertFalse(transport.blobs)

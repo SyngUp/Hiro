@@ -3,6 +3,14 @@
 from __future__ import annotations
 
 
+def _context_text(value: object) -> str:
+    if isinstance(value, dict):
+        return "; ".join(str(key) + "=" + _context_text(item) for key, item in value.items()) or "(none)"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(_context_text(item) for item in value) or "(none)"
+    return str(value)
+
+
 class HiroError(Exception):
     """Base exception raised across Hiro pipeline stages with optional structured context."""
 
@@ -16,7 +24,7 @@ class HiroError(Exception):
         base = super().__str__()
         if not self.detail:
             return '[' + self.stage + '] ' + base
-        extra = ' '.join(str(k) + '=' + str(v) for k, v in self.detail.items())
+        extra = ' '.join(str(k) + '=' + _context_text(v) for k, v in self.detail.items())
         return '[' + self.stage + '] ' + base + ' (' + extra + ')'
 
 

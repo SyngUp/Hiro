@@ -88,6 +88,31 @@ class UploadCliTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 0)
         self.api.upload_files.assert_not_called()
 
+    def test_upload_and_local_fingerprint_have_independent_help_and_parser_options(self):
+        for command in (["upload"], ["upload", "fingerprint"]):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+                cli.main([*command, "--help"])
+            self.assertEqual(caught.exception.code, 0)
+            text = output.getvalue()
+            self.assertNotRegex(text, "[\u3400-\u9fff]")
+            self.assertLess(text.index("Command options:"), text.index("Common options:"))
+            if len(command) == 2:
+                for option in ("--output", "--duration", "--overwrite", "--json"):
+                    self.assertIn(option, text)
+                for option in ("--dry-run", "--mode", "--title", "--insecure"):
+                    self.assertNotIn(option, text)
+            else:
+                self.assertIn("--dry-run", text)
+                for option in ("--output", "--duration", "--overwrite", "--insecure"):
+                    self.assertNotIn(option, text)
+        for extra in (["--output", "out.json"], ["--duration", "40"], ["--overwrite"], ["--insecure"], ["--no-insecure"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                cli.build_parser().parse_args(["upload", "song.m4a", *extra])
+            self.assertEqual(caught.exception.code, 2)
+        self.api.upload_files.assert_not_called()
+        self.api.compute_fingerprint.assert_not_called()
+
     def test_defaults_and_json(self):
         rc, text = self.run_cli(['upload', 'audio/song.m4a', '--json'])
         self.assertEqual(rc, 0)
@@ -138,6 +163,20 @@ class UploadCliTests(unittest.TestCase):
         self.api.upload_files.assert_not_called()
         self.api.initialize_library.assert_not_called()
 
+    def test_local_fingerprint_json_before_parent_between_commands_and_after_file(self):
+        for argv in (["--json", "upload", "fingerprint", "audio/song.flac"],
+                     ["upload", "--json", "fingerprint", "audio/song.flac"],
+                     ["upload", "fingerprint", "audio/song.flac", "--json"]):
+            with self.subTest(argv=argv):
+                self.api.compute_fingerprint.reset_mock()
+                rc, text = self.run_cli(argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(text), {"output": "audio/song.fingerprint.json", "kind": "signature"})
+                self.api.compute_fingerprint.assert_called_once_with(
+                    Path("audio/song.flac"), None, duration=120.0, overwrite=False)
+        self.api.upload_files.assert_not_called()
+        self.api.initialize_library.assert_not_called()
+
     def test_local_fingerprint_defaults(self):
         rc, text = self.run_cli(['upload', 'fingerprint', 'audio/song.flac'])
         self.assertEqual(rc, 0)
@@ -147,15 +186,16 @@ class UploadCliTests(unittest.TestCase):
 
     def test_local_fingerprint_invalid_arguments(self):
         for args in (['fingerprint'], ['fingerprint', 'a', 'b'], ['fingerprint', 'a', '--duration', 'nan'],
-                     ['fingerprint', 'a', '--duration', '0'], ['fingerprint', 'a', '--dry-run']):
+                     ['fingerprint', 'a', '--duration', '0'], ['fingerprint', 'a', '--dry-run'],
+                     ['fingerprint', 'a', '--mode', 'auto'], ['fingerprint', 'a', '--title', 'Title']):
             with self.subTest(args=args):
-                self.assertEqual(self.run_cli(['upload', *args])[0], 2)
+                self.assertEqual(self.run_cli(['upload', *args, '--json'])[0], 2)
         self.api.compute_fingerprint.assert_not_called()
         self.api.upload_files.assert_not_called()
 
     def test_local_fingerprint_flags_rejected_for_upload(self):
         for args in (['a.m4a', '--output', 'out.json'], ['a.m4a', '--duration', '40'], ['a.m4a', '--overwrite']):
-            self.assertEqual(self.run_cli(['upload', *args])[0], 2)
+            self.assertEqual(self.run_cli(['upload', *args, '--json'])[0], 2)
         self.api.upload_files.assert_not_called()
 
     def test_reserved_filename_can_be_uploaded_with_explicit_relative_path(self):
@@ -198,7 +238,7 @@ class UploadCliTests(unittest.TestCase):
 
     def test_tls_insecure_rejected_even_for_dry_run(self):
         for extra in ([], ['--dry-run']):
-            rc, _ = self.run_cli(['upload', 'a.m4a', '--insecure', *extra])
+            rc, _ = self.run_cli(['upload', 'a.m4a', '--insecure', *extra, '--json'])
             self.assertEqual(rc, 2)
         self.api.upload_files.assert_not_called()
 
@@ -301,12 +341,12 @@ class UploadCliTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ConfigError):
                 self.config('[upload]\n' + text)
 
-    def test_config_insecure_can_be_overridden_safely(self):
+    def test_config_insecure_is_unsupported_for_upload(self):
         config = self.config('[upload]\ninsecure=true\n')
-        args = cli.build_parser(config=config).parse_args(['upload', 'a.m4a', '--no-insecure'])
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(args.func(args), 0)
-        self.assertFalse(self.api.upload_files.call_args.args[1].insecure)
+        with self.assertRaises(ConfigError) as caught:
+            cli.build_parser(config=config)
+        self.assertIn("not supported", str(caught.exception))
+        self.api.upload_files.assert_not_called()
 
     def login(self, extra=(), *, fail=False):
         runtime = Mock()

@@ -65,7 +65,7 @@ class TrackMedia:
 
     def __post_init__(self):
         if type(self.duration_ms) is not int or self.duration_ms < 0:
-            raise ValueError("duration_ms 必须为非负整数")
+            raise ValueError("duration_ms must be a non-negative integer")
         for name in ("audio", "signature", "partial", "artwork"):
             value = getattr(self, name)
             if value is not None:
@@ -81,7 +81,7 @@ class NoFingerprintProvider:
 
     def prepare_fingerprint(self, media: TrackMedia, fingerprint_type: str):
         """Raise CapabilityError because fingerprint preparation is unavailable."""
-        raise CapabilityError("未配置该类型声学指纹文件或 provider")
+        raise CapabilityError("No acoustic fingerprint file or provider is configured for this type")
 
 
 class FileFingerprintProvider(NoFingerprintProvider):
@@ -105,20 +105,20 @@ class FileFingerprintProvider(NoFingerprintProvider):
 def _read_nonempty(path: Path) -> bytes:
     data = path.read_bytes()
     if not data:
-        raise CapabilityError("媒体或指纹文件为空")
+        raise CapabilityError("The media or fingerprint file is empty")
     return data
 
 
 def _hash(data: bytes, algorithm: str) -> str:
     if algorithm not in ("md5", "sha256"):
-        raise ProtocolError("不支持的 hash-type")
+        raise ProtocolError("Unsupported hash-type; use md5 or sha256")
     return hashlib.new(algorithm, data).hexdigest().upper()
 
 
 def mdat_hash(path: Path, algorithm: str = "sha256") -> str:
     """流式拼接 MP4 顶层 mdat 净载荷后计算校验和，支持 8/16B 头及 size=0。"""
     if algorithm not in ("md5", "sha256"):
-        raise ProtocolError("不支持的 hash-type")
+        raise ProtocolError("Unsupported hash-type; use md5 or sha256")
     digest = hashlib.new(algorithm)
     size = path.stat().st_size
     count = 0
@@ -127,32 +127,32 @@ def mdat_hash(path: Path, algorithm: str = "sha256") -> str:
         while offset < size:
             header = stream.read(8)
             if len(header) != 8:
-                raise ProtocolError("MP4 box 头不完整")
+                raise ProtocolError("Incomplete MP4 box header")
             box_size, box_type = struct.unpack(">I4s", header)
             header_size = 8
             if box_size == 1:
                 extended = stream.read(8)
                 if len(extended) != 8:
-                    raise ProtocolError("MP4 扩展 box 头不完整")
+                    raise ProtocolError("Incomplete extended MP4 box header")
                 box_size = struct.unpack(">Q", extended)[0]
                 header_size = 16
             elif box_size == 0:
                 box_size = size - offset
             if box_size < header_size or offset + box_size > size:
-                raise ProtocolError("MP4 box 长度越界")
+                raise ProtocolError("MP4 box length is out of bounds")
             if box_type == b"mdat":
                 count += 1
                 remaining = box_size - header_size
                 while remaining:
                     block = stream.read(min(remaining, 1024 * 1024))
                     if not block:
-                        raise ProtocolError("MP4 mdat 内容不完整")
+                        raise ProtocolError("Incomplete MP4 mdat payload")
                     digest.update(block)
                     remaining -= len(block)
             offset += box_size
             stream.seek(offset)
     if not count:
-        raise ProtocolError("MP4 没有 mdat box")
+        raise ProtocolError("MP4 contains no mdat box")
     return digest.hexdigest().upper()
 
 
@@ -173,18 +173,18 @@ def _check_result(value: Mapping[str, Any]):
         if key in value:
             code = value[key]
             if type(code) not in (str, int) or code not in (0, "0"):
-                raise ProtocolError("服务端返回非零或无效 " + key)
+                raise ProtocolError("Server returned a nonzero or invalid " + key)
 
 
 def _dict(value, label):
     if not isinstance(value, dict):
-        raise ProtocolError(label + " 必须为字典")
+        raise ProtocolError(label + " must be a dictionary")
     return value
 
 
 def _integer(value, label, minimum=0):
     if type(value) is not int or value < minimum:
-        raise ProtocolError(label + " 必须为范围内整数")
+        raise ProtocolError(label + " must be an integer within the allowed range")
     return value
 
 
@@ -219,7 +219,7 @@ class WorkLoop:
         self.common = copy.deepcopy(dict(common))
         self.session_info = copy.deepcopy(dict(session_info))
         if "session-id" not in self.session_info:
-            raise ProtocolError("session_info 缺少 session-id")
+            raise ProtocolError("session_info is missing session-id")
         self.media = dict(media)
         self.work_request = work_request
         self.blob_request = blob_request
@@ -241,12 +241,12 @@ class WorkLoop:
 
     def _guard(self):
         if self._deadline is not None and self.clock() >= self._deadline:
-            raise WorkLimitError("上传工单超过 deadline")
+            raise WorkLimitError("Upload work exceeded deadline")
 
     def _request(self, kind, payload=None):
         self._guard()
         if self.result.requests >= self._max_requests:
-            raise WorkLimitError("上传工单超过 max_requests，尚未 all-work-completed")
+            raise WorkLimitError("Upload work exceeded max_requests before all-work-completed")
         if kind == "downloadRequests":
             self._wait_for_poll()
         body = copy.deepcopy(self.common)
@@ -275,7 +275,7 @@ class WorkLoop:
             if self._deadline is not None:
                 delay = min(delay, self._deadline - now)
             if delay <= 0:
-                raise WorkLimitError("轮询退避达到 deadline")
+                raise WorkLimitError("Polling backoff reached deadline")
             self.sleeper(delay)
             self._guard()
 
@@ -292,34 +292,34 @@ class WorkLoop:
             self.sequence_id = copy.deepcopy(response["sequence-id"])
         if "all-work-completed" in response:
             if type(response["all-work-completed"]) is not bool:
-                raise ProtocolError("all-work-completed 必须为布尔值")
+                raise ProtocolError("all-work-completed must be a boolean")
             self._server_done = response["all-work-completed"]
         payload = response.get("payload", [])
         if not isinstance(payload, list):
-            raise ProtocolError("payload 必须为数组")
+            raise ProtocolError("payload must be an array")
         for item in payload:
             _dict(item, "work item")
             _check_result(item)
             actions = item.get("actions")
             if not isinstance(actions, list) or not actions:
-                raise ProtocolError("work item 缺少 actions")
+                raise ProtocolError("Work item is missing actions")
             for action in actions:
                 _dict(action, "action")
                 _check_result(action)
                 if not isinstance(action.get("action"), str):
-                    raise ProtocolError("action 缺少名称")
+                    raise ProtocolError("Action is missing its name")
             self.pending.append(copy.deepcopy(item))
         if self._server_done and any(a["action"] != "complete" for i in self.pending for a in i["actions"]):
-            raise ProtocolError("all-work-completed 与未处理工单冲突")
+            raise ProtocolError("all-work-completed conflicts with pending work items")
 
     def run(self, max_requests: int = 250, deadline: float | None = None) -> WorkResult:
         """Run once to completion within a request limit and optional monotonic deadline."""
         if self._started:
-            raise ProtocolError("WorkLoop 实例只可运行一次")
+            raise ProtocolError("A WorkLoop instance may only run once")
         self._started = True
         self._max_requests = _integer(max_requests, "max_requests", 1)
         if deadline is not None and (isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline)):
-            raise ValueError("deadline 必须为有限 monotonic 绝对时间")
+            raise ValueError("deadline must be a finite absolute monotonic time")
         self._deadline = deadline
         while True:
             self._guard()
@@ -348,21 +348,21 @@ class WorkLoop:
     def _lookup(self, item):
         cloud_id = item.get("cloud-id")
         if type(cloud_id) not in (int, str):
-            raise ProtocolError("work item 缺少有效 cloud-id")
+            raise ProtocolError("Work item is missing a valid cloud-id")
         if cloud_id in self.media:
             return cloud_id, self.media[cloud_id]
         candidates = [key for key in self.media if str(key) == str(cloud_id)]
         if len(candidates) != 1:
-            raise ProtocolError("cloud-id 未唯一映射到本地媒体")
+            raise ProtocolError("cloud-id does not uniquely map to local media")
         key = candidates[0]
         return key, self.media[key]
 
     def _asset_path(self, media, name):
         if name not in ("audio", "artwork"):
-            raise ProtocolError("不支持的媒体 asset")
+            raise ProtocolError("Unsupported media asset; use audio or artwork")
         path = getattr(media, name)
         if path is None:
-            raise CapabilityError("工单请求的媒体 asset 没有提供")
+            raise CapabilityError("The media asset requested by the work item was not supplied")
         return path
 
     def _action(self, item, action):
@@ -385,7 +385,7 @@ class WorkLoop:
         elif name in ("get-fingerprint", "prepare-fingerprint", "upload-fingerprint"):
             fingerprint_type = action.get("fingerprint-type")
             if fingerprint_type not in ("genius", "partial", "full-lowres", "full-highres", "signature"):
-                raise ProtocolError("不支持的 fingerprint-type")
+                raise ProtocolError("Unsupported fingerprint-type")
             out["fingerprint-type"] = fingerprint_type
             cache_key = (cloud_id, "fingerprint:" + fingerprint_type)
             if name == "get-fingerprint":
@@ -402,7 +402,7 @@ class WorkLoop:
                             "upload-type": "clean", "status": 0})
             else:
                 if cache_key not in self.prepared:
-                    raise ProtocolError("upload-fingerprint 缺少 prepare-fingerprint")
+                    raise ProtocolError("upload-fingerprint requires prepare-fingerprint first")
                 out.update(self._upload(action.get("upload-info"), self.prepared[cache_key]))
         elif name == "prepare-track":
             out["assets"] = {}
@@ -411,15 +411,15 @@ class WorkLoop:
                 upload_type = request.get("upload-type", "clean")
                 if upload_type == "transcode":
                     if self.transcode is None:
-                        raise CapabilityError("transcode 必须配置实际转码 provider")
+                        raise CapabilityError("transcode requires a configured transcoding provider")
                     value = self.transcode(media, asset, copy.deepcopy(request))
                     data = value if isinstance(value, bytes) else _read_nonempty(Path(value))
                     if not data:
-                        raise CapabilityError("转码 provider 返回空文件")
+                        raise CapabilityError("The transcoding provider returned an empty file")
                 elif upload_type == "clean":
                     data = _read_nonempty(path)
                 else:
-                    raise ProtocolError("不支持的 upload-type")
+                    raise ProtocolError("Unsupported upload-type; use clean or transcode")
                 self.prepared[(cloud_id, asset)] = data
                 algorithm = request.get("hash-type", "md5")
                 out["assets"][asset] = {"file-size": len(data), "hash-type": algorithm,
@@ -430,36 +430,36 @@ class WorkLoop:
             for asset, request in self._assets(action).items():
                 self._asset_path(media, asset)
                 if (cloud_id, asset) not in self.prepared:
-                    raise ProtocolError("upload-track 缺少 prepare-track")
+                    raise ProtocolError("upload-track requires prepare-track first")
                 out["assets"][asset] = self._upload(request.get("upload-info"), self.prepared[(cloud_id, asset)])
         else:
-            raise ProtocolError("不支持的工单 action")
+            raise ProtocolError("Unsupported work item action")
         return out
 
     @staticmethod
     def _fingerprint_bytes(value):
         if not isinstance(value, bytes) or not value:
-            raise CapabilityError("指纹 provider 必须返回非空 bytes")
+            raise CapabilityError("The fingerprint provider must return non-empty bytes")
         return value
 
     @staticmethod
     def _assets(action):
         assets = _dict(action.get("assets"), "assets")
         if not assets:
-            raise ProtocolError("assets 为空")
+            raise ProtocolError("assets must not be empty")
         for asset, request in assets.items():
             if asset not in ("audio", "artwork"):
-                raise ProtocolError("不支持的媒体 asset")
+                raise ProtocolError("Unsupported media asset; use audio or artwork")
             _dict(request, "asset request")
         return assets
 
     def _upload(self, descriptor, data):
         descriptor = _dict(descriptor, "upload-info")
         if type(descriptor.get("version")) is not int or descriptor["version"] != 1:
-            raise ProtocolError("不支持的 upload-info version")
+            raise ProtocolError("Unsupported upload-info version; expected 1")
         operations = descriptor.get("operations")
         if not isinstance(operations, list) or not operations:
-            raise ProtocolError("upload-info 缺少 operations")
+            raise ProtocolError("upload-info is missing operations")
         planned = [self._operation(op, data) for op in operations]
         start = self.clock()
         code = None
@@ -469,17 +469,17 @@ class WorkLoop:
             code = self.blob_request("PUT", url, headers, chunk)
             self._guard()
             if type(code) is not int or not 200 <= code < 300:
-                raise ProtocolError("blob PUT 未返回成功状态，禁止自动重定向或重试")
+                raise ProtocolError("Blob PUT did not return a successful status; automatic redirects and retries are prohibited")
         return {"response-code": code, "upload-seconds": max(1, math.ceil(self.clock() - start))}
 
     @staticmethod
     def _operation(operation, data):
         operation = _dict(operation, "operation")
         if operation.get("method") != "PUT":
-            raise ProtocolError("不支持的 descriptor method")
+            raise ProtocolError("Unsupported descriptor method; expected PUT")
         endpoint = operation.get("endpoint")
         if not isinstance(endpoint, str) or any(ord(c) <= 32 for c in endpoint):
-            raise ProtocolError("descriptor endpoint 无效")
+            raise ProtocolError("Invalid descriptor endpoint")
         try:
             url = urlsplit(endpoint)
             valid = url.scheme == "https" and url.hostname and not url.username and not url.password and not url.fragment
@@ -487,48 +487,48 @@ class WorkLoop:
         except ValueError:
             valid = False
         if not valid:
-            raise ProtocolError("descriptor endpoint 必须为无用户信息的 HTTPS URL")
+            raise ProtocolError("descriptor endpoint must be an HTTPS URL without user information")
         content = _dict(operation.get("content"), "operation content")
         if content.get("type") != "byterange":
-            raise ProtocolError("不支持的 descriptor content type")
+            raise ProtocolError("Unsupported descriptor content type; expected byterange")
         offset = _integer(content.get("offset"), "byterange offset")
         length = _integer(content.get("length"), "byterange length", 1)
         if offset > len(data) or length > len(data) - offset:
-            raise ProtocolError("byterange 超出媒体长度")
+            raise ProtocolError("byterange exceeds the media length")
         chunk = data[offset:offset + length]
         expected_md5 = base64.b64encode(hashlib.md5(chunk).digest()).decode("ascii")
         specs = operation.get("requiredHeaders")
         if not isinstance(specs, list):
-            raise ProtocolError("requiredHeaders 必须为数组")
+            raise ProtocolError("requiredHeaders must be an array")
         headers = {}
         lowered = {}
         for spec in specs:
             _dict(spec, "header")
             key = spec.get("key")
             if not isinstance(key, str) or not key or any(c not in "!#$%&''*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" for c in key):
-                raise ProtocolError("descriptor header 名称无效")
+                raise ProtocolError("Invalid descriptor header name")
             lower = key.lower()
             if lower in ("cookie", "cookie2", "authorization", "proxy-authorization", "x-token", "host", "connection", "transfer-encoding") or lower.startswith("x-apple-"):
-                raise ProtocolError("descriptor 包含禁止的认证或连接 header")
+                raise ProtocolError("descriptor contains a prohibited authentication or connection header")
             if lower in lowered:
-                raise ProtocolError("descriptor header 重复")
+                raise ProtocolError("Duplicate descriptor header")
             if spec.get("clientGenerated") is True:
                 generated = {"date": lambda: formatdate(usegmt=True),
                              "content-length": lambda: str(length), "content-md5": lambda: expected_md5,
                              "user-agent": lambda: "cloud-upload-core/1"}
                 if lower not in generated:
-                    raise ProtocolError("不支持的 clientGenerated header")
+                    raise ProtocolError("Unsupported clientGenerated header")
                 value = generated[lower]()
                 if "value" in spec and spec["value"] != value:
-                    raise ProtocolError("固定 header 与 clientGenerated 冲突")
+                    raise ProtocolError("Fixed header value conflicts with clientGenerated")
             else:
                 value = spec.get("value")
             if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
-                raise ProtocolError("descriptor header 值无效")
+                raise ProtocolError("Invalid descriptor header value")
             headers[key] = value
             lowered[lower] = value
         if lowered.get("content-length") != str(length):
-            raise ProtocolError("Content-Length 与 byterange 长度不符或缺失")
+            raise ProtocolError("Content-Length is missing or does not match the byterange length")
         if lowered.get("content-md5") != expected_md5:
-            raise ProtocolError("Content-MD5 与 byterange 内容不符或缺失")
+            raise ProtocolError("Content-MD5 is missing or does not match the byterange content")
         return endpoint, headers, chunk

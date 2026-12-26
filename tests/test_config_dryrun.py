@@ -351,13 +351,25 @@ class ConfigLoaderTests(unittest.TestCase):
         self.assertTrue(parser.parse_args(["run", "one"]).no_metadata)
         self.assertFalse(hasattr(parser.parse_args(["doctor"]), "concurrency"))
 
+    def test_explain_config_defaults_to_readable_text_without_execution(self) -> None:
+        output = io.StringIO()
+        with patch.object(Runtime, "create") as create, contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(["--no-config", "run", "--explain-config"]), 0)
+        create.assert_not_called()
+        text = output.getvalue()
+        self.assertIn("quality", text)
+        self.assertIn("alac", text)
+        self.assertNotRegex(text, "[\u3400-\u9fff]")
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(text)
+
     def test_explain_config_shows_effective_sources_without_execution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "config.toml"
             target.write_text("quality = \"aac\"\n[network]\ntimeout = 9\n[doctor]\nretries = 2\n", encoding="utf-8")
             out = io.StringIO()
             with patch("hiro.doctor.build_doctor_report") as report, contextlib.redirect_stdout(out):
-                result = cli.main(["--config", str(target), "doctor", "--explain-config", "--timeout", "4"])
+                result = cli.main(["--config", str(target), "doctor", "--explain-config", "--timeout", "4", "--json"])
                 report.assert_not_called()
             self.assertEqual(result, 0)
             payload = json.loads(out.getvalue())
@@ -367,7 +379,7 @@ class ConfigLoaderTests(unittest.TestCase):
             self.assertIn("quality", payload["not_applicable_defaults"])
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertEqual(cli.main(["--config", str(target), "doctor", "--explain-config", "--retries", "100"]), 0)
+                self.assertEqual(cli.main(["--config", str(target), "doctor", "--explain-config", "--retries", "100", "--json"]), 0)
             settings = json.loads(out.getvalue())["settings"]
             self.assertEqual(settings["timeout"], {"value": 9.0, "source": "config:[network]"})
             self.assertEqual(settings["retries"]["value"], 2)
@@ -379,7 +391,7 @@ class ConfigLoaderTests(unittest.TestCase):
             target.write_text('[login]\ntwo_factor = "867530"\nproxy = "socks5://tester:dummy-pass@proxy.invalid"\n', encoding="utf-8")
             out = io.StringIO()
             with patch.object(Runtime, "create") as create, contextlib.redirect_stdout(out):
-                self.assertEqual(cli.main(["--explain-config", "--config", str(target), "login"]), 0)
+                self.assertEqual(cli.main(["--json", "--explain-config", "--config", str(target), "login"]), 0)
                 create.assert_not_called()
             payload = json.loads(out.getvalue())
             self.assertNotIn("867530", out.getvalue())
@@ -391,7 +403,7 @@ class ConfigLoaderTests(unittest.TestCase):
     def test_explain_config_preserves_boolean_values_and_attached_short_sources(self) -> None:
         out = io.StringIO()
         with patch.object(Runtime, "create") as create, contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(["--no-config", "run", "--explain-config", "-oresult"]), 0)
+            self.assertEqual(cli.main(["--no-config", "run", "--explain-config", "-oresult", "--json"]), 0)
             create.assert_not_called()
         settings = json.loads(out.getvalue())["settings"]
         self.assertEqual(settings["out"], {"value": "result", "source": "cli"})
@@ -547,7 +559,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             for mode in ('--list-variants', '--dry-run'):
                 output = io.StringIO()
                 with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-                    rc = cli.main(['--no-config', 'run', 'https://music.apple.com/us/song/1234', '--quality', 'alac', '--quality-priority', 'aac', '--state', str(state), '-o', str(root / 'planned.m4a'), mode])
+                    rc = cli.main(['--json', '--no-config', 'run', 'https://music.apple.com/us/song/1234', '--quality', 'alac', '--quality-priority', 'aac', '--state', str(state), '-o', str(root / 'planned.m4a'), mode])
                 self.assertEqual(rc, 0)
                 results.append(json.loads(output.getvalue())['tracks'][0])
             for item in results:
@@ -573,7 +585,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
                 if overwrite:
                     argv.append('--overwrite')
                 with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-                    rc = cli.main(argv)
+                    rc = cli.main([*argv, "--json"])
                 payload = json.loads(output.getvalue())
                 self.assertEqual(rc, exit_code)
                 self.assertEqual(payload['total'], 1)
@@ -600,7 +612,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             for target, denied, reason in ((blocked / 'song.m4a', False, 'parent_is_not_directory'), (root / 'missing' / 'song.m4a', True, 'parent_not_writable')):
                 output = io.StringIO()
                 with patch.object(Runtime, 'create', return_value=runtime), patch('hiro.preflight.os.access', return_value=not denied), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-                    rc = cli.main(['--no-config', 'run', 'https://music.apple.com/us/song/1234', '--state', str(state), '-o', str(target), '--dry-run'])
+                    rc = cli.main(['--json', '--no-config', 'run', 'https://music.apple.com/us/song/1234', '--state', str(state), '-o', str(target), '--dry-run'])
                 payload = json.loads(output.getvalue())
                 self.assertEqual(rc, 1)
                 self.assertEqual(payload['failed_count'], 1)
@@ -645,7 +657,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
                     runtime = _make_fake_runtime(state, world)
                     buf = io.StringIO()
                     with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
-                        rc = cli.main(['run', '--config', str(config), 'https://music.apple.com/us/song/1234', '--state', str(state), option, str(out), '--dry-run'])
+                        rc = cli.main(['--json', 'run', '--config', str(config), 'https://music.apple.com/us/song/1234', '--state', str(state), option, str(out), '--dry-run'])
                     self.assertEqual(rc, 0)
                     payload = json.loads(buf.getvalue())
                     interpretation = payload['output_interpretation']
@@ -676,6 +688,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             err_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "https://music.apple.com/us/song/1234",
                     "--state", str(state_dir),
@@ -712,6 +725,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             out_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "--config", str(cfg),
                     "https://music.apple.com/us/album/demo/999",
@@ -744,6 +758,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             out_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "https://music.apple.com/us/song/1234",
                     "--source", "enhanced-hls",
@@ -769,6 +784,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             err_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "https://music.apple.com/us/song/1234",
                     "--state", str(state_dir),
@@ -811,6 +827,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             out_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "--batch-file", str(batch),
                     "-o", str(out_dir),
@@ -841,6 +858,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             out_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "https://music.apple.com/us/song/1234",
                     "--state", str(state_dir),
@@ -888,7 +906,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
                 if priority is not None:
                     argv.extend(["--quality-priority", priority])
                 with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
-                    rc = cli.main(argv)
+                    rc = cli.main([*argv, "--json"])
                 self.assertEqual(rc, 0)
                 payload = json.loads(out_buf.getvalue())
                 self.assertEqual(Path(payload["tracks"][0]["output"]), out_dir / Path(expected_rel))
@@ -955,6 +973,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             out_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "https://music.apple.com/us/album/demo/999",
                     "-o", str(out_dir),
@@ -1032,6 +1051,7 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             out_buf = io.StringIO()
             with patch.object(Runtime, "create", return_value=stub_rt), contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(io.StringIO()):
                 rc = cli.main([
+                    '--json',
                     "run",
                     "https://music.apple.com/us/album/demo/999",
                     "-o", str(out_dir),

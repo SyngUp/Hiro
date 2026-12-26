@@ -20,15 +20,32 @@ The project is named after [Hiro Shinosawa (篠澤広)](https://bangumi.tv/chara
 - **Streaming-friendly output**: M4A files are faststart-optimized by default and play in mainstream local media players.
 - **Batch ergonomics**: configurable codec fallback chains (`--quality-priority`), catalog metadata pre-warming with in-flight de-duplication, and `.m3u8` playlist export (`--save-playlist`).
 
+## Task Index
+
+- [Install and check the environment](#installation)
+- [Create a device and sign in](#quick-start)
+- [Download and preview media](#downloading)
+- [Upload local audio or create a fingerprint bundle](#uploading-local-audio)
+- [Inspect sessions, back up devices, or recover a backup](#session-and-device-management)
+- [Configuration](#configuration-file), [troubleshooting](#troubleshooting), and [command reference](#command-reference)
+
 ## Installation
 
-Python 3.11 or later is required.
+Install Python 3.11 or later and Git first. Open a new terminal after installation and check `python --version`, `python -m pip --version`, and `git --version`. If a command is missing, add the installed program to PATH or enable the installer's PATH option. On Windows, `py -3.11` (or a newer installed version) may replace `python` in the commands below.
+
+Use a separate virtual environment:
 
 ```bash
-pip install git+https://github.com/SyngUp/Hiro.git
+python -m venv .venv
+# macOS/Linux: source .venv/bin/activate
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install git+https://github.com/SyngUp/Hiro.git
 ```
 
-`pip` resolves and installs all required dependencies automatically. Verify the installation and local environment with:
+Git is required by the repository install and a Python dependency. `pip` installs Python dependencies, but it does not install external programs such as `ffmpeg` or `ffprobe`. These are unnecessary for help, session summaries, login, and ordinary built-in media processing. Install both on PATH for general audio decoding, upload conversion, or fingerprint extraction; `--muxer auto` can use ffmpeg fallback, and `--ffmpeg-verify` requests an external decode check. Check them with `ffmpeg -version` and `ffprobe -version` when those tasks need them.
+
+Verify the installation and local environment with:
 
 ```bash
 hiro --version
@@ -52,6 +69,8 @@ First-time use consists of three steps: initialize a device identity, sign in, a
    > **Note:** Each account can associate only a limited number of devices. If you later encounter a device-slot-limit error, see [Device Slot Management](#device-slot-management).
 
 2. **Sign in**
+
+   Before signing in: Hiro saves the session and then contacts the cloud service to initialize the upload library by default. This can enable or update cloud-library state. To save only the login session, append `--no-library-init`. Enter the password and verification code in your terminal.
 
    ```bash
    hiro login --email <email>
@@ -154,7 +173,7 @@ hiro radio ra.985484943 --limit 5 -o <out-dir>/
 
 `hiro radio` and `hiro run` with a single station URL default to `--quality auto` unless quality was explicitly configured or supplied. Both accept the same output controls, including lyrics/artwork destinations, sidecars, codec fallback, playlist export, verification, fsync, and concurrency. The default track filename is `{disc}-{track:02d} {title}`. Video quality defaults to `best`, segment concurrency to `4`, and `--storefront <code2>` on `radio` selects a catalog region (default: session region).
 
-Use `--muxer python` (default) for the built-in muxer or `--muxer auto` for ffmpeg fallback; `none` remains a compatibility alias for `python`. Resume applies to large single-file/Classic downloads; progressive conversion applies to downloaded song files. Live radio recordings always start at the current stream position and remain fragmented MP4.
+Use `--muxer python` (default) for the built-in muxer or `--muxer auto` for ffmpeg fallback. Resume applies to large single-file/Classic downloads; progressive conversion applies to downloaded song files. Live radio recordings always start at the current stream position and remain fragmented MP4.
 
 Video radio episodes/streams that publish an HLS `SUBTITLES` rendition also save a `.vtt` sidecar next to the media file, using the same base name (a `.<language>` suffix is appended when several subtitle tracks exist). Control this with `--subtitles off|embed|sidecar` (default: `sidecar`; `embed` currently falls back to a sidecar because the built-in pure-Python muxer has no `mov_text` support).
 
@@ -220,7 +239,7 @@ hiro run "<URL>" --list-variants
 hiro run "<URL>" -o <out-dir>/ --dry-run
 ```
 
-### Common Run Options
+### Run Options
 
 | Option | Description |
 |---|---|
@@ -241,12 +260,18 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 | `--lyrics-format <fmt>` | Lyrics tag and sidecar format: `lrc` (default), `plain`, `karaoke`, or `ttml` |
 | `--save-sidecars` / `--no-sidecars` | Write lyrics and cover sidecar files next to each downloaded track (default: enabled) |
 | `--relogin` | Re-authenticate once automatically when the session expires (requires `--email` and `--password-file`; the password is not cached) |
-| `--json` | Print the full JSON result to stdout (a human-readable summary is printed by default) |
-| `-v` / `-q` | Verbose stderr logging / errors-only stderr logging; result stdout is retained |
 
 ## Uploading Local Audio
 
-Use an existing login session to upload local audio to your cloud library:
+Use an existing login session to upload local audio to your cloud library. Start with a file you own: sign in, choose `--mode file` for direct file handling or `--mode auto` for matching first, check the external tools required below, then preview locally:
+
+```bash
+hiro upload audio/song.m4a --mode file --dry-run
+# Review preparation results, then explicitly submit:
+hiro upload audio/song.m4a --mode file
+```
+
+A dry run may convert audio locally and use temporary disk space, but does not contact the service. Other examples:
 
 ```bash
 hiro upload audio/song.m4a
@@ -261,7 +286,7 @@ Uploads reuse `--state` (default: `state`) and the saved session. Use `--store-s
 
 Within the same state directory, Hiro can reuse a completed upload with exactly the same source bytes and metadata when its library entry is still available, avoiding another upload. Changed content or metadata requires a new upload. The maximum supported audio file size is 512 MiB.
 
-Choose `--mode auto` (default) to try fingerprint matching with file-upload fallback, `--mode file` to upload the user-provided audio directly, or `--mode fingerprint` to send only a fingerprint for matching. Fingerprint-only mode also accepts a saved fingerprint bundle as its input. `--fingerprint-file <bundle>` supplies a precomputed bundle for a single source; it cannot be combined with `--mode file` or a multi-file batch. A direct file upload does not perform acoustic matching against the catalog. Computing or sending a fingerprint does not itself prove a match; use the returned match and verification status to determine the outcome.
+Choose `--mode auto` (default) to try fingerprint matching with file-upload fallback, `--mode file` to upload the user-provided audio directly, or `--mode fingerprint` to send only a fingerprint for matching. Fingerprint-only mode also accepts a saved fingerprint bundle as its input. `--fingerprint-file <bundle>` supplies a precomputed bundle for a single source; it cannot be combined with `--mode file` or a multi-file batch. For a source without a usable cached entry, file mode does not perform acoustic matching against the catalog. The cache is shared across modes: the same state, prepared bytes, and metadata can reuse a still-available entry created by an earlier auto match. Thus `--mode file` selects the initial processing strategy; it does not force retransmission or undo an earlier catalog match. If local fingerprint extraction fails in auto mode, that item stops without implicitly uploading audio; inspect the error and explicitly choose `--mode file` if you want to upload the file instead. Computing or sending a fingerprint does not itself prove a match; use the returned match and verification status to determine the outcome.
 
 Fingerprint-only mode never sends the audio file. If the service needs audio because no match was found, the result reports `needs_audio: true` and exits 1; use `--mode auto` or `--mode file` to allow audio upload. Direct uploads and automatic file fallback have been verified against the service. Fingerprint submission is available, but a positive match against the official catalog has not yet been verified. Partial fingerprints and Cantametrix fingerprints are not supported.
 
@@ -272,17 +297,17 @@ hiro upload fingerprint audio/song.flac
 hiro upload fingerprint audio/song.flac -o audio/song.fingerprint.json --duration 120 --overwrite --json
 ```
 
-The default output is the source path with `.fingerprint.json` appended. Existing output files require `--overwrite`. `--duration` limits the analyzed audio duration in seconds (default: 120). `fingerprint` is reserved as the first positional word; use `./fingerprint` to upload a file with that literal name. The calculation options `--output`, `--duration`, and `--overwrite` apply only to the local `upload fingerprint` command.
+The default output is the source path with `.fingerprint.json` appended. Existing output files require `--overwrite`. `--duration` limits the analyzed audio duration to 1–120 seconds (default: 120). `fingerprint` is reserved as the first positional word; use `./fingerprint` to upload a file with that literal name. The calculation options `--output`, `--duration`, and `--overwrite` apply only to the local `upload fingerprint` command. Use `hiro upload fingerprint --help` for local calculation options and `hiro upload --help` for upload options.
 
 Acoustic fingerprint extraction uses NumPy, which is installed as a required Python dependency. Ordinary audio requires `ffmpeg` for decoding and `ffprobe` for media probing, both on PATH. Only 16 kHz mono PCM WAV input can be decoded entirely in Python. These requirements also apply when `--mode auto` or `--mode fingerprint` computes a fingerprint from an audio file.
 
-Compatible AAC audio uploads directly with the default `--transcode auto`; other formats require `ffmpeg` and `ffprobe` on PATH for AAC conversion and media probing. `--transcode always` forces conversion, while `--transcode never` refuses media that needs conversion. Set the conversion bitrate with `--bitrate <kbps>` (default: 256). `--dry-run` prepares and inspects media locally, including conversion when needed, without making network requests or uploading. Dry runs and local preparation of precomputed fingerprint bundles do not change the cloud library; submitting a bundle with `upload` can add a library entry.
+Compatible AAC audio uploads directly with the default `--transcode auto`; other formats require `ffmpeg` and `ffprobe` on PATH for AAC conversion and media probing. `--transcode always` forces conversion, while `--transcode never` refuses media that needs conversion. Set the conversion bitrate with `--bitrate <kbps>` (8–512, default: 256). Compatible AAC in M4A/MP4 can be handled directly; formats such as FLAC, MP3, and WAV may need conversion, and actual acceptance depends on the probed container and codec. `--dry-run` prepares and inspects media locally, including conversion when needed, without making network requests or uploading. Dry runs and local preparation of precomputed fingerprint bundles do not change the cloud library; submitting a bundle with `upload` can add a library entry.
 
 Metadata defaults to the local media tags. Overrides include `--title`, `--artist`, `--album`, `--album-artist`, `--track-number`, `--track-count`, and `--year`. Artist and album overrides can be shared across a batch; title and track-number overrides require exactly one file.
 
-By default, Hiro waits for upload completion and verifies both the library entry and uploaded media. The summary and `--json` result distinguish work completion, library verification, and media verification. `--no-verify` skips media verification and leaves `media_verified` false, while Hiro still checks that the library entry is available after completion. A fingerprint match that adds an existing catalog item uses `verification: "library-only"`; no audio is uploaded and media verification is skipped. TLS certificate verification remains enabled. Uploads require verified TLS: `--insecure` is refused. Use `--cacert <ca-bundle>` for a custom CA and `--proxy <url>` for a proxy. Upload defaults are a 30-second request timeout, 0 retries, and a 300-second completion deadline; change them with `--timeout`, `--retries`, and `--deadline`.
+By default, Hiro waits for upload completion and verifies both the library entry and uploaded media. The summary and `--json` result distinguish work completion, library verification, and media verification. `--no-verify` skips media verification and leaves `media_verified` false, while Hiro still checks that the library entry is available after completion. A fingerprint match that adds an existing catalog item uses `verification: "library-only"`; no audio is uploaded and media verification is skipped. Uploads always verify TLS certificates. Use `--cacert <ca-bundle>` for a custom CA and `--proxy <url>` for a proxy. Upload defaults are a 30-second request timeout, 0 retries, and a 300-second completion deadline; change them with `--timeout`, `--retries`, and `--deadline`.
 
-Individual file failures do not stop the remaining batch. Exit status is 0 when all files succeed, 1 when any file fails, and 2 for invalid options or a known global error such as an unusable login session. The final JSON contains per-file results and success/failure counts; dry runs use `mode: "upload-dry-run"` and include preparation details.
+Individual file failures do not stop the remaining batch. Exit status is 0 when all files succeed, 1 when any file fails, and 2 for invalid options or a known global error such as an unusable login session. With `--json`, the final result contains per-file results and success/failure counts; dry runs use `mode: "upload-dry-run"` and include preparation details.
 
 Upload defaults can also be set in `hiro.toml`; explicit command-line options take precedence:
 
@@ -331,7 +356,14 @@ song_concurrency = 4
 
 Supported template placeholders: `{title}`, `{artist}`, `{album}`, `{album_artist}`, `{track}`, `{track_total}`, `{disc}`, `{disc_total}`, `{year}`, `{release_date}`, `{genre}`, `{label}` (aliases `{record_label}`, `{publisher}`), `{copyright}`, `{upc}`, `{isrc}`, `{id}` / `{adam_id}`, `{album_id}`, `{artist_id}`, `{playlist}`, `{playlist_artist}`, and `{playlist_index}` (filename templates only). Numeric placeholders accept Python format specs such as `{track:02d}` or `{disc:02d}`. See [`hiro.toml.example`](hiro.toml.example) for the complete annotated reference.
 
-Precedence: explicit command-line arguments override configuration values, including mutually exclusive inspection modes. Boolean settings have reverse flags, for example `--metadata`, `--alac-repair`, `--faststart`, `--fsync`, and `--no-insecure`. Use `--no-config` to ignore the default file. Help and version work even when a configuration is invalid. Long option abbreviations are rejected; use `--config`, not `--conf`. Options can be interspersed with multiple `run` URLs.
+Precedence: explicit command-line arguments override configuration values, including mutually exclusive inspection modes. Configurable boolean settings have reverse flags: use `--no-dry-run` or `--no-overwrite` to override enabled settings, for example. Use `--no-config` to ignore the default file. Help and version work even when a configuration is invalid. Long option abbreviations are rejected; use `--config`, not `--conf`. Options can be interspersed with multiple `run` URLs.
+
+Inspect effective configuration and value sources without executing the command. Results are readable text by default; add `--json` for structured output. Sensitive values are redacted. JSON output must be requested on the command line and cannot be enabled in TOML.
+
+```bash
+hiro doctor --explain-config
+hiro doctor --explain-config --json
+```
 
 ## Session and Device Management
 
@@ -430,7 +462,7 @@ A clean input is still copied when `-o` is given. Repair uses a staging file so 
 |---|---|
 | `hiro device new \| import \| list \| show \| verify \| export \| remove \| restore-backup \| migrate-wrapper` | Local device identity management |
 | `hiro device slots \| unbind` | Remote device slot listing and unbinding |
-| `hiro login` | Sign in, save the session, and initialize the cloud library |
+| `hiro login` | Sign in and save the session; initialize the cloud library unless `--no-library-init` is given |
 | `hiro upload <FILE>...` | Upload local audio using an existing login session |
 | `hiro upload fingerprint <FILE>` | Compute a local acoustic fingerprint bundle |
 | `hiro run <URL>...` | Download songs, albums, playlists, music videos, or station links |
@@ -440,9 +472,16 @@ A clean input is still copied when `-o` is given. Repair uses a staging file so 
 | `hiro repair-alac <input> [-o <output>]` | Scan or repair local ALAC tracks |
 | `hiro classic media-d80 \| derive \| decrypt` | Seed inspection, key derivation, and offline Classic decryption (advanced) |
 
-Global options: `--config <config-file>` (loads `hiro.toml` from the current directory by default), `--no-config`, `-v` / `--verbose`, `-q` / `--quiet`, `--json`, `--version`, `-h` / `--help`. Append `--help` to any subcommand for grouped options, template fields, examples, and defaults.
+Common options: `--config <config-file>` (loads `hiro.toml` from the current directory by default), `--no-config`, `--explain-config`, `-v` / `--verbose`, `-q` / `--quiet`, `--json`, `--version`, `-h` / `--help`. Run `hiro` without arguments for an English welcome, default device/session file presence, and a next step; it does not read their contents, load configuration, or contact the network. Use `hiro --help` or `hiro COMMAND --help` for the full help, including grouped options, examples, and defaults. Command-specific options appear before Common options. The session-report example defaults to report-only exit status; add `--strict` to `python examples/session_check.py` to fail on incomplete local readiness, a missing session, or a failed selected online check. Its online HTTP client is closed after the check. Scripts can also use `hiro session check`, or `hiro doctor --strict` for readiness.
 
-Results use stdout; progress, errors, and interactive prompts use stderr. Query commands (`doctor`, `session show/check`, `device list/show/verify/export/slots`) and inspections default to JSON; actions default to a readable summary and accept `--json`. `-q` retains result output. Exit status is 0 for successful actions, 1 for failed checks/partial batches or runtime failures, and 2 for invalid inputs or known domain errors. Doctor only uses failed-check exit status with `--strict`.
+CLI help, status text, errors, and prompts are always in English. Track titles, artist names, lyrics, and other user or catalog metadata retain their language; `--language` selects catalog metadata, not the CLI language. Results use stdout; progress, errors, and interactive prompts use stderr. All commands, including queries and inspections, default to readable text. Only an explicit `--json` emits JSON; it can appear before or after the command. Scripts that parse results must request it:
+
+```bash
+hiro doctor --json | python -m json.tool
+hiro --json session show
+```
+
+`-q` retains result output. Exit status is 0 for successful actions, 1 for failed checks/partial batches or runtime failures, and 2 for invalid inputs or known domain errors. Doctor only uses failed-check exit status with `--strict`.
 
 ## Acknowledgments
 

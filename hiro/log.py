@@ -242,9 +242,17 @@ class RedactingFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         """Scrub secrets from a stdlib log record message in place."""
         try:
-            rendered = record.getMessage()
+            if isinstance(record.args, tuple):
+                rendered = _render_message(record.msg, record.args, {})
+            elif isinstance(record.args, dict):
+                if "%(" in str(record.msg):
+                    rendered = str(record.msg) % {key: _readable_log_value(value) for key, value in record.args.items()}
+                else:
+                    rendered = _render_message(record.msg, (record.args,), {})
+            else:
+                rendered = str(_readable_log_value(record.msg))
         except Exception:
-            rendered = str(record.msg)
+            rendered = str(_readable_log_value(record.msg))
         record.msg = redact_text(rendered)
         record.args = ()
         return True
@@ -319,7 +327,25 @@ def _format_record(record: Any) -> str:
     return "<dim>[hiro] [DEBUG]</dim> {message}\n"
 
 
+def _readable_log_value(value: object, depth: int = 0) -> object:
+    """Keep structured log arguments readable without Python container repr."""
+    if not isinstance(value, (dict, list, tuple, set, frozenset)):
+        return value
+    if depth >= 8:
+        return f"({len(value)} details omitted)"
+    if isinstance(value, dict):
+        fields = []
+        for key, item in value.items():
+            text = REDACTED if _is_sensitive_query_key(str(key)) else str(_readable_log_value(item, depth + 1))
+            fields.append(f"{key}={text}")
+        return "; ".join(fields) if fields else "(none)"
+    return ", ".join(str(_readable_log_value(item, depth + 1)) for item in value) if value else "(none)"
+
+
 def _render_message(message: object, args: tuple[object, ...], kwargs: dict[str, object]) -> str:
+    message = _readable_log_value(message)
+    args = tuple(_readable_log_value(arg) for arg in args)
+    kwargs = {key: _readable_log_value(value) for key, value in kwargs.items()}
     if not args and not kwargs:
         return str(message)
     text = str(message)
@@ -486,4 +512,4 @@ def emit_action_output(args: object, payload: object, summary: str | Sequence[st
         return
     text = summary if isinstance(summary, str) else "\n".join(line for line in summary if line)
     if text:
-        print_stdout(text)
+        print_stdout(redact_text(text))

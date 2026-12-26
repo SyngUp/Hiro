@@ -33,8 +33,8 @@ def _make_profile(profile_id: int) -> DeviceProfile:
 class CliIntegrationTests(unittest.TestCase):
     def test_doctor_reports_login_and_device_capabilities(self) -> None:
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = cli.main(['doctor'])
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(buf):
+            rc = cli.main(['doctor', '--state', tmp, '--json'])
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertIn('playback_sources', payload)
@@ -180,11 +180,11 @@ class CliIntegrationTests(unittest.TestCase):
                 self.assertEqual(cli.main(['device', 'import', str(src), '--state', str(dev_dir)]), 0)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                self.assertEqual(cli.main(['device', 'list', str(state_root)]), 0)
+                self.assertEqual(cli.main(['device', 'list', str(state_root), '--json']), 0)
             self.assertEqual(json.loads(buf.getvalue())['count'], 1)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                self.assertEqual(cli.main(['device', 'verify', '--state', str(dev_dir)]), 0)
+                self.assertEqual(cli.main(['device', 'verify', '--state', str(dev_dir), '--json']), 0)
             self.assertTrue(json.loads(buf.getvalue())['ok'])
 
 

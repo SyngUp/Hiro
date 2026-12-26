@@ -6,7 +6,9 @@
 # Inspect effective values and sources without executing a command:
 #   hiro doctor --explain-config
 #   hiro --config custom.toml --explain-config login
-# Sensitive fields are redacted; not_applicable_defaults lists unused shared keys.
+# Add --json for structured output; sensitive fields are redacted.
+# JSON output is a command-line choice and cannot be enabled in TOML.
+#   hiro doctor --explain-config --json
 #
 # Supported sections:
 #   Top-level keys or [defaults] / [global] / [network] apply to all commands.
@@ -30,6 +32,7 @@ out = "downloads"
 
 # Catalog language for run and radio (e.g. "en-US" or "zh-Hans_CN").
 # Empty follows the storefront. Localized names affect output paths and tags.
+# CLI text is always English; this setting affects metadata only.
 # iTunes Lookup may return different names. Lyrics omit unavailable translations.
 language = ""
 
@@ -130,7 +133,7 @@ overwrite = false        # Refuse to overwrite existing files by default
 resume = true            # Resume large Classic/single-file .part downloads
 fsync = true             # Flush finished media and sidecar files to disk
 source = "subplayback"   # subplayback | enhanced-hls
-muxer = "python"         # python (default) | auto (ffmpeg fallback); legacy alias: none
+muxer = "python"         # python (default) | auto (ffmpeg fallback)
 subtitles = "sidecar"    # off | embed | sidecar (for video radio streams)
 # lease = false          # Enable subscription playback lease lifecycle
 # skip_precheck = false  # Skip pre-download subscription check

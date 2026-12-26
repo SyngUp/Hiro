@@ -287,16 +287,53 @@ class CliAuditTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(run.call_args.args[1], quality)
 
-    def test_json_config_can_be_reversed_before_and_after_subcommand(self):
+    def test_json_requires_explicit_flag_before_or_after_subcommand(self):
+        payload = {"output": "track.m4a", "title": "原始标题"}
+        url = f"https://{STORE_HOST}/us/song/1"
+        for argv in (["--json", "run", url], ["run", url, "--json"]):
+            with self.subTest(argv=argv), patch.object(Runtime, "create", return_value=SimpleNamespace(run=Mock(return_value=payload))):
+                rc, out, _ = self.invoke(["--no-config", *argv])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out), payload)
+        with patch.object(Runtime, "create", return_value=SimpleNamespace(run=Mock(return_value=payload))):
+            rc, out, _ = self.invoke(["--no-config", "run", url])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("run: "), out)
+
+    def test_json_after_double_dash_is_input_and_does_not_change_errors(self):
+        run = Mock(return_value={"mode": "batch", "total": 2, "succeeded": [], "failed": []})
+        with patch.object(Runtime, "create", return_value=SimpleNamespace(run_batch=run)):
+            rc, out, _ = self.invoke(["--no-config", "run", "one", "--", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(run.call_args.args[0], ["one", "--json"])
+        self.assertFalse(out.lstrip().startswith("{"), out)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            cli.main(["--no-config", "doctor", "--bad", "--", "--json"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_toml_json_is_rejected_in_every_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
-            config = Path(tmp) / 'config.toml'
-            config.write_text('json=true\n', encoding='utf-8')
-            url = f'https://{STORE_HOST}/us/song/1'
-            for flags in (['--no-json', 'run', url], ['run', url, '--no-json']):
-                with patch.object(Runtime, 'create', return_value=SimpleNamespace(run=Mock(return_value={'output': 'track.m4a'}))):
-                    rc, out, _ = self.invoke(['--config', str(config), *flags])
+            path = Path(tmp) / "config.toml"
+            for section in ("", "[defaults]\n", "[run]\n", "[doctor]\n", "[upload]\n"):
+                for value in ("true", "false"):
+                    with self.subTest(section=section, value=value):
+                        path.write_text(section + "json=" + value + "\n", encoding="utf-8")
+                        with self.assertRaises(ConfigError):
+                            load_config(path)
+
+    def test_query_output_defaults_to_text_and_explicit_json_at_both_levels(self):
+        payload = {"available": True, "name": "本地名称"}
+        for argv, json_mode in ((["doctor"], False), (["--json", "doctor"], True), (["doctor", "--json"], True)):
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp:
+                with patch("hiro.doctor.build_doctor_report", return_value=payload), patch("hiro.doctor.doctor_report_ok", return_value=True):
+                    rc, output, _ = self.invoke(["--no-config", *argv, "--state", tmp])
                 self.assertEqual(rc, 0)
-                self.assertTrue(out.startswith('run: '), out)
+                if json_mode:
+                    self.assertEqual(json.loads(output), payload)
+                else:
+                    self.assertIn("本地名称", output)
+                    with self.assertRaises(json.JSONDecodeError):
+                        json.loads(output)
 
     def test_quiet_retains_result_and_doctor_combines_checks(self):
         with patch.object(Runtime, 'create', return_value=SimpleNamespace(run=Mock(return_value={'output': 'track.m4a'}))):
@@ -304,7 +341,7 @@ class CliAuditTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn('track.m4a', out)
         with patch('hiro.doctor.build_doctor_report', return_value={'local': True}) as local, patch('hiro.doctor.probe_endpoints', return_value={'endpoint': {'ok': False}}) as net, patch('hiro.doctor.doctor_report_ok', return_value=False), patch('hiro.net.HttpClient'):
-            rc, out, _ = self.invoke(['doctor', '--net', '--selftest', '--strict', '--timeout', '0.1'])
+            rc, out, _ = self.invoke(['doctor', '--net', '--selftest', '--strict', '--timeout', '0.1', '--json'])
             self.assertEqual(rc, 1)
             self.assertTrue(local.call_args.kwargs['selftest'])
             self.assertEqual(net.call_args.kwargs['timeout'], 0.1)

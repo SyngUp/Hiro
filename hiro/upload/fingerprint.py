@@ -66,15 +66,15 @@ def _numpy():
     try:
         import numpy
     except ImportError:
-        raise FingerprintError("声学提取需要 numpy>=1.26；请安装项目依赖。") from None
+        raise FingerprintError("Acoustic extraction requires numpy>=1.26; install the project dependencies.") from None
     return numpy
 
 
 def _duration(value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise FingerprintError("指纹时长必须是秒数。")
+        raise FingerprintError("Fingerprint duration must be a number of seconds.")
     if not math.isfinite(value) or not 1 <= value <= _MAX_DURATION:
-        raise FingerprintError("指纹时长必须介于 1 和 120 秒。")
+        raise FingerprintError("Fingerprint duration must be between 1 and 120 seconds.")
     return float(value)
 
 
@@ -84,9 +84,9 @@ def _source_path(source: Path | str) -> Path:
         if not path.is_file() or path.stat().st_size <= 0:
             raise OSError
     except (OSError, TypeError, ValueError, RuntimeError):
-        raise FingerprintError("源音频必须是存在且非空的本地文件。") from None
+        raise FingerprintError("Source audio must be an existing, non-empty local file.") from None
     if path.suffix.lower() == ".m4p":
-        raise FingerprintError("请提供未受保护的普通本地音频文件。")
+        raise FingerprintError("Provide an unprotected local audio file.")
     return path
 
 
@@ -101,7 +101,7 @@ def _wave_info(path: Path) -> dict[str, Any]:
                     "sample_rate": rate, "bit_rate": round(rate * channels * width * 8 / 1000),
                     "tags": {}}
     except (OSError, EOFError, wave.Error, ValueError):
-        raise FingerprintError("WAV 音频头无效或 PCM 数据为空。") from None
+        raise FingerprintError("The WAV header is invalid or the PCM data is empty.") from None
 
 
 def _probe_audio(path: Path) -> dict[str, Any]:
@@ -113,7 +113,7 @@ def _probe_audio(path: Path) -> dict[str, Any]:
         return {"codec": info.codec, "duration_ms": info.duration_ms,
                 "sample_rate": info.sample_rate, "bit_rate": info.bit_rate, "tags": info.tags}
     except Exception as error:
-        raise FingerprintError("音频元数据探测失败；请检查音频及 ffprobe 安装。") from error
+        raise FingerprintError("Audio metadata probing failed; check the audio file and ffprobe installation.") from error
 
 
 def _decode_audio(path: Path, duration: float):
@@ -126,7 +126,7 @@ def _decode_audio(path: Path, duration: float):
                     count = min(stream.getnframes(), math.floor(duration * rate))
                     raw = stream.readframes(count)
                     if len(raw) != count * channels * width:
-                        raise FingerprintError("WAV PCM 数据被截断。")
+                        raise FingerprintError("WAV PCM data is truncated.")
                     if width == 1:
                         samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128) * 256
                     elif width == 3:
@@ -140,10 +140,10 @@ def _decode_audio(path: Path, duration: float):
                     samples = samples.reshape(-1, channels).mean(axis=1)
                     return np.clip(np.rint(samples), -32768, 32767).astype(np.int16)
         except (OSError, EOFError, wave.Error, ValueError):
-            raise FingerprintError("WAV PCM 解码失败。") from None
+            raise FingerprintError("WAV PCM decoding failed.") from None
     executable = shutil.which("ffmpeg")
     if executable is None:
-        raise FingerprintError("该格式需要 ffmpeg 解码；或提供 16 kHz PCM WAV。")
+        raise FingerprintError("This format requires ffmpeg for decoding; alternatively, provide a 16 kHz PCM WAV file.")
     try:
         result = subprocess.run(
             [executable, "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -154,9 +154,9 @@ def _decode_audio(path: Path, duration: float):
             check=False, timeout=180,
         )
     except (OSError, subprocess.SubprocessError):
-        raise FingerprintError("普通音频解码失败；请检查 ffmpeg 安装。") from None
+        raise FingerprintError("Audio decoding failed; check the ffmpeg installation.") from None
     if result.returncode or len(result.stdout) % 2:
-        raise FingerprintError("普通音频解码失败；请检查音频内容。")
+        raise FingerprintError("Audio decoding failed; check the audio file contents.")
     return np.frombuffer(result.stdout, dtype="<i2")[:math.floor(duration * SAMPLE_RATE)]
 
 
@@ -192,10 +192,10 @@ def _signature(samples) -> tuple[bytes, int, int]:
     generator.feed_input(samples.tolist())
     message = generator.get_next_signature()
     if message is None:
-        raise FingerprintError("音频太短，没有完整的声学帧。")
+        raise FingerprintError("Audio is too short to contain a complete acoustic frame.")
     peak_count = sum(len(peaks) for peaks in message.frequency_band_to_sound_peaks.values())
     if peak_count == 0:
-        raise FingerprintError("音频未提取到有效谱峰；静音或过短信号不能生成匹配指纹。")
+        raise FingerprintError("No valid spectral peaks were extracted; silent or very short audio does not yield a matching fingerprint.")
     chunks = bytearray()
     for band in range(4):
         payload = bytearray()
@@ -223,7 +223,7 @@ def generate_fingerprint(source: Path | str, *, duration: float = 120.0, kind: s
     """在内存中生成完整包；duration 是提取上限（秒），metadata 保留原曲全长。"""
     duration = _duration(duration)
     if kind != "signature":
-        raise FingerprintError("当前仅支持真实 signature 声学指纹；partial 尚未提供。")
+        raise FingerprintError("Only signature acoustic fingerprints are supported; partial is not available.")
     path = _source_path(source)
     before = path.stat()
     info = _probe_audio(path)
@@ -234,7 +234,7 @@ def generate_fingerprint(source: Path | str, *, duration: float = 120.0, kind: s
     audio_sha = audio_hash(path, "sha256")
     after = path.stat()
     if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-        raise FingerprintError("提取期间源音频发生变化，请重试。")
+        raise FingerprintError("Source audio changed during extraction; retry.")
     document = {
         "format": FORMAT, "version": VERSION, "kind": kind, "source": path.name,
         "duration_ms": round(count * 1000 / SAMPLE_RATE), "sample_rate": SAMPLE_RATE,
@@ -255,9 +255,9 @@ def compute_fingerprint(source: Path | str, output: Path | str | None = None, *,
     target = Path(output).expanduser() if output is not None else source.with_suffix(source.suffix + ".fingerprint.json")
     target = target.resolve()
     if target == source:
-        raise FingerprintError("指纹输出不能覆盖源音频。")
+        raise FingerprintError("Fingerprint output must not overwrite the source audio.")
     if target.exists() and not overwrite:
-        raise FileExistsError("指纹输出已存在；如需替换请显式允许 overwrite。")
+        raise FileExistsError("Fingerprint output already exists; explicitly enable overwrite to replace it.")
     document = generate_fingerprint(source, duration=duration, kind=kind)
     encoded = (json.dumps(document, ensure_ascii=False, indent=2) + chr(10)).encode("utf-8")
     temporary: str | None = None
@@ -280,125 +280,125 @@ def compute_fingerprint(source: Path | str, output: Path | str | None = None, *,
 
 def _integer(value: Any, label: str, minimum: int = 1) -> int:
     if type(value) is not int or value < minimum:
-        raise FingerprintError(label + " 必须为有效整数。")
+        raise FingerprintError(label + " must be a valid integer.")
     return value
 
 
 def _checksum(value: Any, label: str) -> str:
     if not isinstance(value, str) or re.fullmatch(r"[a-fA-F0-9]{64}", value) is None:
-        raise FingerprintError(label + " 必须是 SHA-256 十六进制摘要。")
+        raise FingerprintError(label + " must be a SHA-256 hexadecimal digest.")
     return value.upper()
 
 
 def _filename(value: Any, label: str) -> str:
     if not isinstance(value, str) or not value.strip() or any(char in value for char in ("/", chr(92), ":", chr(0))) or value in {".", ".."}:
-        raise FingerprintError(label + " 必须仅含文件名。")
+        raise FingerprintError(label + " must contain a filename only.")
     return value
 
 
 def _validate_signature(value: bytes) -> tuple[int, int]:
     if len(value) < 100 or struct.unpack_from("<III", value) != (0x25802580, 2, 12):
-        raise FingerprintError("signature 上传容器头无效。")
+        raise FingerprintError("Invalid signature upload container header.")
     raw = value[12:]
     magic, checksum, length, variant = struct.unpack_from("<IIII", raw)
     if magic != 0xCAFE2580 or variant != 0x43006010 or length != len(raw) - 48:
-        raise FingerprintError("signature 声学容器类型或长度无效。")
+        raise FingerprintError("Invalid signature acoustic container type or length.")
     if checksum != zlib.crc32(raw[8:]) & 0xFFFFFFFF:
-        raise FingerprintError("signature CRC 校验失败。")
+        raise FingerprintError("Signature CRC verification failed.")
     if struct.unpack_from("<I", raw, 28)[0] != 3 << 27:
-        raise FingerprintError("signature 采样率不是 16 kHz。")
+        raise FingerprintError("Signature sample rate must be 16 kHz.")
     count = struct.unpack_from("<I", raw, 40)[0] - int(SAMPLE_RATE * 0.24)
     if not 128 <= count <= SAMPLE_RATE * _MAX_DURATION or count % 128:
-        raise FingerprintError("signature 音频样本数无效。")
+        raise FingerprintError("Invalid signature audio sample count.")
     if struct.unpack_from("<II", raw, 48) != (0x40000000, length):
-        raise FingerprintError("signature 内容长度无效。")
+        raise FingerprintError("Invalid signature payload length.")
     offset, peak_count, bands = 56, 0, set()
     while offset < len(raw):
         if offset + 8 > len(raw):
-            raise FingerprintError("signature 频段头被截断。")
+            raise FingerprintError("Signature frequency band header is truncated.")
         tag, size = struct.unpack_from("<II", raw, offset)
         band = tag - 0x60030040
         offset += 8
         end = offset + size
         if band not in range(4) or band in bands or end + (-size % 4) > len(raw):
-            raise FingerprintError("signature 频段范围或长度无效。")
+            raise FingerprintError("Invalid signature frequency band range or length.")
         bands.add(band)
         frame, absolute_pending = 0, False
         while offset < end:
             delta = raw[offset]
             if offset + 5 > end:
-                raise FingerprintError("signature 谱峰记录被截断。")
+                raise FingerprintError("Signature spectral peak record is truncated.")
             if delta == 255:
                 absolute = struct.unpack_from("<I", raw, offset + 1)[0]
                 if absolute < frame or absolute_pending:
-                    raise FingerprintError("signature 谱峰帧顺序无效。")
+                    raise FingerprintError("Invalid signature spectral peak frame order.")
                 frame, absolute_pending = absolute, True
             else:
                 frame += delta
                 _, magnitude, frequency = struct.unpack_from("<BHH", raw, offset)
                 if frame > count // 128 or not magnitude or not 1 <= frequency < 65535:
-                    raise FingerprintError("signature 谱峰字段无效。")
+                    raise FingerprintError("Invalid signature spectral peak fields.")
                 peak_count += 1
                 absolute_pending = False
             offset += 5
         if absolute_pending or any(raw[end:end + (-size % 4)]):
-            raise FingerprintError("signature 谱峰尾部或填充无效。")
+            raise FingerprintError("Invalid signature spectral peak ending or padding.")
         offset = end + (-size % 4)
     if bands != set(range(4)) or not peak_count:
-        raise FingerprintError("signature 缺少有效声学频段或谱峰。")
+        raise FingerprintError("Signature is missing valid acoustic frequency bands or spectral peaks.")
     return count, peak_count
 
 
 def _validate_document(document: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(document, Mapping):
-        raise FingerprintError("指纹包必须是 JSON 对象。")
+        raise FingerprintError("Fingerprint bundle must be a JSON object.")
     result = copy.deepcopy(dict(document))
     if result.get("format") != FORMAT or type(result.get("version")) is not int or result["version"] != VERSION:
-        raise FingerprintError("指纹包格式或版本不受支持。")
+        raise FingerprintError("Unsupported fingerprint bundle format or version.")
     if result.get("kind") != "signature":
-        raise FingerprintError("指纹包 kind 必须是 signature。")
+        raise FingerprintError("Fingerprint bundle kind must be signature.")
     source = _filename(result.get("source"), "source")
     duration_ms = _integer(result.get("duration_ms"), "duration_ms")
     if result.get("sample_rate") != SAMPLE_RATE or type(result.get("sample_rate")) is not int:
-        raise FingerprintError("指纹包 sample_rate 必须为 16000。")
+        raise FingerprintError("Fingerprint bundle sample_rate must be 16000.")
     byte_count = _integer(result.get("bytes"), "bytes")
     if not isinstance(result.get("value"), str) or len(result["value"]) > _MAX_DOCUMENT_BYTES:
-        raise FingerprintError("指纹包缺少有效的 base64 value。")
+        raise FingerprintError("Fingerprint bundle is missing a valid base64 value.")
     try:
         value = base64.b64decode(result["value"], validate=True)
     except (ValueError, binascii.Error):
-        raise FingerprintError("指纹包 value 不是有效的 base64。") from None
+        raise FingerprintError("Fingerprint bundle value is not valid base64.") from None
     if len(value) != byte_count or hashlib.sha256(value).hexdigest().upper() != _checksum(result.get("sha256"), "sha256"):
-        raise FingerprintError("指纹包字节长度或 SHA-256 不匹配。")
+        raise FingerprintError("Fingerprint bundle byte length or SHA-256 does not match.")
     count, peak_count = _validate_signature(value)
     if duration_ms != round(count * 1000 / SAMPLE_RATE):
-        raise FingerprintError("指纹包 duration_ms 与声学容器不一致。")
+        raise FingerprintError("Fingerprint bundle duration_ms does not match the acoustic container.")
     if "peak_count" in result and (type(result["peak_count"]) is not int or result["peak_count"] != peak_count):
-        raise FingerprintError("指纹包 peak_count 与声学容器不一致。")
+        raise FingerprintError("Fingerprint bundle peak_count does not match the acoustic container.")
     size = _integer(result.get("file_size"), "file_size")
     _checksum(result.get("source_sha256"), "source_sha256")
     _checksum(result.get("audio_sha256"), "audio_sha256")
     metadata = result.get("metadata")
     if not isinstance(metadata, dict):
-        raise FingerprintError("指纹包缺少 metadata。")
+        raise FingerprintError("Fingerprint bundle is missing metadata.")
     if metadata.get("filename") != source:
-        raise FingerprintError("metadata.filename 与 source 不一致。")
+        raise FingerprintError("metadata.filename does not match source.")
     if type(metadata.get("size")) is not int or metadata["size"] != size:
-        raise FingerprintError("metadata.size 与 file_size 不一致。")
+        raise FingerprintError("metadata.size does not match file_size.")
     full_duration = _integer(metadata.get("duration"), "metadata.duration")
     if duration_ms > full_duration + 1:
-        raise FingerprintError("指纹提取时长超过源音频总时长。")
+        raise FingerprintError("Fingerprint extraction duration exceeds the source audio duration.")
     for key in ("sample-rate", "bit-rate", "audio-codec"):
         _integer(metadata.get(key), "metadata." + key)
     for key in ("audio-codec-sub-type", "track-number", "track-count"):
         _integer(metadata.get(key), "metadata." + key, 0)
     if metadata["track-count"] and metadata["track-number"] > metadata["track-count"]:
-        raise FingerprintError("metadata 曲目序号超过曲目总数。")
+        raise FingerprintError("metadata track number exceeds the track count.")
     for key in ("item-name", "title", "artist-name", "playlist-name", "album-artist", "format"):
         if not isinstance(metadata.get(key), str):
-            raise FingerprintError("metadata." + key + " 必须为文本。")
+            raise FingerprintError("metadata." + key + " must be text.")
     if not metadata["item-name"].strip() or not re.fullmatch(r"[a-z0-9]{1,12}", metadata["format"]):
-        raise FingerprintError("metadata 曲名或音频格式无效。")
+        raise FingerprintError("Invalid metadata track title or audio format.")
     try:
         result["metadata"] = validate_upload_metadata(metadata)
     except ConfigError as error:
@@ -410,7 +410,7 @@ def _unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise FingerprintError("JSON 指纹包包含重复字段。")
+            raise FingerprintError("JSON fingerprint bundle contains duplicate fields.")
         result[key] = value
     return result
 
@@ -422,10 +422,10 @@ def load_fingerprint(path: Path | str) -> dict[str, Any]:
         with source.open("rb") as stream:
             raw = stream.read(_MAX_DOCUMENT_BYTES + 1)
         if len(raw) > _MAX_DOCUMENT_BYTES:
-            raise FingerprintError("JSON 指纹包超过 16 MiB。")
+            raise FingerprintError("JSON fingerprint bundle exceeds 16 MiB.")
         document = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as error:
-        raise FingerprintError("JSON 指纹包不可读或格式无效。") from error
+        raise FingerprintError("JSON fingerprint bundle is unreadable or malformed.") from error
     return _validate_document(document)
 
 
@@ -435,7 +435,7 @@ class FingerprintProvider:
     def __init__(self, source: Path | str | Mapping[str, Any], *, duration: float = 120.0, input_type: str = "auto"):
         self.duration = _duration(duration)
         if input_type not in ("auto", "audio", "bundle"):
-            raise FingerprintError("指纹输入类型必须是 auto、audio 或 bundle。")
+            raise FingerprintError("Fingerprint input type must be auto, audio, or bundle.")
         self.source: Path | None = None
         self._document: dict[str, Any] | None = None
         if isinstance(source, Mapping):
@@ -446,7 +446,7 @@ class FingerprintProvider:
                 with path.open("rb") as stream:
                     prefix = stream.read(4096).lstrip(b"\xef\xbb\xbf \t\r\n")
             except (OSError, ValueError, TypeError, RuntimeError):
-                raise FingerprintError("指纹输入必须是可读取的本地文件。") from None
+                raise FingerprintError("Fingerprint input must be a readable local file.") from None
             if input_type == "bundle" or (input_type == "auto" and (path.suffix.lower() == ".json" or prefix.startswith((b"{", b"[")))):
                 self._document = load_fingerprint(path)
             else:
@@ -457,7 +457,7 @@ class FingerprintProvider:
         """Return a copy of the fingerprint bundle, generating it on first access."""
         if self._document is None:
             if self.source is None:
-                raise FingerprintError("指纹 provider 缺少音频源。")
+                raise FingerprintError("Fingerprint provider is missing an audio source.")
             self._document = generate_fingerprint(self.source, duration=self.duration)
         return copy.deepcopy(self._document)
 
@@ -471,7 +471,7 @@ class FingerprintProvider:
         """Return fingerprint bytes or raise CapabilityError for an unsupported type."""
         value = self.get_fingerprint(media, fingerprint_type)
         if value is None:
-            raise CapabilityError("当前未提供 partial/Cantametrix 声学指纹。")
+            raise CapabilityError("partial/Cantametrix acoustic fingerprints are not available.")
         return value
 
 

@@ -77,7 +77,7 @@ _BOOL_KEYS = frozenset({
     "ffmpeg_verify",
     "save_playlist",
     "lease",
-    "strict", "json", "show", "no_tag", "keep_boxes", "include_sessions", "full_guid",
+    "strict", "show", "no_tag", "keep_boxes", "include_sessions", "full_guid",
 })
 
 _INVERTED_BOOL_PAIRS: dict[str, tuple[str, bool]] = {
@@ -549,14 +549,21 @@ def load_config(
     return HiroConfig(path=target, global_values=global_values, command_values=command_values, global_sources=global_sources)
 
 
+def configurable_boolean_destinations() -> frozenset[str]:
+    """Return only toggles whose saved defaults need an explicit CLI override."""
+    return _BOOL_KEYS | frozenset(destination for destination, _ in _INVERTED_BOOL_PAIRS.values())
+
+
 def _parser_schemas(parser: argparse.ArgumentParser, command_path=()):
     schemas = {command_path: {action.dest for action in parser._actions
                               if action.option_strings and action.dest not in
-                              {"help", "version", "config_file", "no_config", "explain_config"}}}
+                              {"help", "version", "config_file", "no_config", "explain_config", "json"}}}
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for name, child in action.choices.items():
                 schemas.update(_parser_schemas(child, command_path + (name,)))
+    for name, child in getattr(parser, "command_parsers", {}).items():
+        schemas.update(_parser_schemas(child, command_path + (name,)))
     return schemas
 
 
@@ -578,6 +585,8 @@ def _validate_command_scopes(parser: argparse.ArgumentParser, config: HiroConfig
 
 def prepare_config_explanation(parser: argparse.ArgumentParser) -> None:
     """Allow inspecting a command before supplying its execution-only inputs."""
+    for child in getattr(parser, "command_parsers", {}).values():
+        prepare_config_explanation(child)
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for child in action.choices.values():
@@ -600,13 +609,13 @@ def explain_config(parser: argparse.ArgumentParser, args: argparse.Namespace,
     current = parser
     while True:
         sub = next((a for a in current._actions if isinstance(a, argparse._SubParsersAction)), None)
-        if sub is None:
-            break
-        name = getattr(args, sub.dest, None)
-        if name not in sub.choices:
+        choices = sub.choices if sub is not None else getattr(current, "command_parsers", {})
+        destination = sub.dest if sub is not None else ((path[-1] + "_command") if path else "command")
+        name = getattr(args, destination, None)
+        if name not in choices:
             break
         path += (name,)
-        current = sub.choices[name]
+        current = choices[name]
         selected.append(current)
     options = {}
     for current in selected:
@@ -660,6 +669,8 @@ def apply_config_to_parser(
     if not command_path:
         _validate_command_scopes(parser, config)
 
+    for name, child in getattr(parser, "command_parsers", {}).items():
+        apply_config_to_parser(child, config, command_path + (name,))
     values = config.values_for(command_path)
     is_root = len(command_path) == 0
 
@@ -670,7 +681,7 @@ def apply_config_to_parser(
             continue
 
         dest = getattr(action, "dest", None)
-        if not dest or dest not in values:
+        if not dest or dest not in values or dest == "json":
             continue
         if not is_root and dest in ("verbose", "quiet", "json"):
             # Keep suppressed subparser defaults so root-level output flags survive.
@@ -688,7 +699,7 @@ def apply_config_to_parser(
     known_dests.update(parser._defaults.keys())
     updates = {}
     for key, val in values.items():
-        if key not in known_dests:
+        if key not in known_dests or key == "json":
             continue
         if not is_root and key in ("verbose", "quiet", "json"):
             continue
