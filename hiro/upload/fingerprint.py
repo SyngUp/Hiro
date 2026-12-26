@@ -426,18 +426,25 @@ def load_fingerprint(path: Path | str) -> dict[str, Any]:
 class FingerprintProvider:
     """从源音频惰性提取，或直接使用已校验的指纹包。每个实例对应一首曲目。"""
 
-    def __init__(self, source: Path | str | Mapping[str, Any], *, duration: float = 120.0):
+    def __init__(self, source: Path | str | Mapping[str, Any], *, duration: float = 120.0, input_type: str = "auto"):
         self.duration = _duration(duration)
+        if input_type not in ("auto", "audio", "bundle"):
+            raise FingerprintError("指纹输入类型必须是 auto、audio 或 bundle。")
         self.source: Path | None = None
         self._document: dict[str, Any] | None = None
         if isinstance(source, Mapping):
             self._document = _validate_document(source)
         else:
-            path = _source_path(source)
-            if path.suffix.lower() == ".json":
+            try:
+                path = Path(source).expanduser().resolve(strict=True)
+                with path.open("rb") as stream:
+                    prefix = stream.read(4096).lstrip(b"\xef\xbb\xbf \t\r\n")
+            except (OSError, ValueError, TypeError, RuntimeError):
+                raise FingerprintError("指纹输入必须是可读取的本地文件。") from None
+            if input_type == "bundle" or (input_type == "auto" and (path.suffix.lower() == ".json" or prefix.startswith((b"{", b"[")))):
                 self._document = load_fingerprint(path)
             else:
-                self.source = path
+                self.source = _source_path(path)
 
     @property
     def document(self) -> dict[str, Any]:

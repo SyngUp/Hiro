@@ -541,7 +541,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
             try:
                 if options.mode == "fingerprint":
                     from .fingerprint import FingerprintProvider
-                    provider = FingerprintProvider(options.fingerprint_file or source)
+                    provider = FingerprintProvider(options.fingerprint_file or source, input_type="bundle" if options.fingerprint_file else "auto")
                     document = provider.document
                     metadata = dict(document["metadata"])
                     for option, key in (("title", "item-name"), ("artist", "artist-name"), ("album", "playlist-name"), ("album_artist", "album-artist"), ("track_number", "track-number"), ("track_count", "track-count"), ("year", "year")):
@@ -562,7 +562,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                         provider = None
                         if options.mode == "auto":
                             from .fingerprint import FingerprintProvider
-                            provider = FingerprintProvider(options.fingerprint_file or frozen)
+                            provider = FingerprintProvider(options.fingerprint_file or frozen, input_type="bundle" if options.fingerprint_file else "audio")
                             document = provider.document
                             if document["source_sha256"].lower() != _digest(frozen).lower():
                                 raise ConfigError("Fingerprint package does not describe the prepared audio")
