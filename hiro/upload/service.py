@@ -490,6 +490,10 @@ class CloudLibrary:
         output = {"cloud_id": cloud_id, "universal_id": readback["universal_id"], "work_completed": True, "library_verified": True, "media_verified": False, "match_status": readback["match_status"], "uploaded_bytes": self.uploaded_bytes - before, "blob_requests": self.blob_requests - before_puts, "actions": result.actions, "mode": self.options.mode}
         output["matched"] = readback["match_status"] == 2
         output["reused"] = reused
+        output["action"] = "reused" if reused else ("matched" if output["matched"] else "uploaded")
+        output["source_size"] = metadata.get("size", 0)
+        output["transferred_bytes"] = output["uploaded_bytes"]
+        output["skip_reason"] = "existing-library-item" if reused else ("catalog-match" if output["matched"] else None)
         self.item_result.update(output)
         saved.update({"cloud-id": cloud_id, "universal-id": readback["universal_id"], "phase": "pending-verification", "library-verified": True})
         self._save()

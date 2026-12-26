@@ -21,7 +21,17 @@ def _format_upload_summary(result: dict[str, Any], *, verify: bool, mode: str = 
         source = redact_text(str(item.get('source', 'unknown')))
         if not item.get('ok'):
             error = redact_text(str(item.get('error') or 'failed'))
-            lines.append(f'  failed: {source}: {error}')
+            context = [f"stage={item.get('stage', 'unknown')}", f"code={item.get('code', 'upload_failed')}"]
+            if item.get('cloud_id'):
+                context.append(f"cloud_id={item['cloud_id']}")
+            if item.get('work_completed'):
+                context.append('work=complete')
+            if item.get('library_verified'):
+                context.append('library=verified')
+            context.append(f"retryable={'yes' if item.get('retryable') else 'no'}")
+            lines.append(f"  failed: {source}: {error} | {' | '.join(context)}")
+            if item.get('next_step'):
+                lines.append('    ' + redact_text(str(item['next_step'])))
             continue
         if dry_run:
             lines.append(f'  prepared: {source}')
@@ -35,9 +45,12 @@ def _format_upload_summary(result: dict[str, Any], *, verify: bool, mode: str = 
             status.append(f'{name}={value}')
         if mode == 'fingerprint' or item.get('verification') == 'library-only':
             status.append('verification=library-only')
-        status.append(f"size={format_bytes(int(item.get('uploaded_bytes', 0) or 0))}")
+        status.append(f"source_size={format_bytes(int(item.get('source_size', item.get('prepared', {}).get('size', 0)) or 0))}")
+        status.append(f"transferred={format_bytes(int(item.get('transferred_bytes', item.get('uploaded_bytes', 0)) or 0))}")
+        if item.get('skip_reason'):
+            status.append('reason=' + str(item['skip_reason']))
         status.append(f"transcoded={'yes' if item.get('transcoded') else 'no'}")
-        action = 'added (fingerprint)' if mode == 'fingerprint' else 'uploaded'
+        action = 'reused' if item.get('reused') else ('matched' if item.get('matched') else ('added (fingerprint)' if mode == 'fingerprint' else 'uploaded'))
         lines.append(f"  {action}: {source} | {' | '.join(status)}")
     return '\n'.join(lines)
 
