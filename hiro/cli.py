@@ -21,6 +21,7 @@ from typing import Any
 
 from . import __version__
 from .query_output import emit_query_output
+from .preflight import inspect_output_target, inspect_planned_outputs
 from . import m3u8 as m3u8_mod
 from .config import HiroConfig, apply_config_to_parser, explain_config, extract_config_flag, load_config, prepare_config_explanation
 from .doctor import DEFAULT_DOCTOR_TIMEOUT, DEFAULT_DOCTOR_RETRIES, DEFAULT_DOCTOR_BUDGET
@@ -711,6 +712,18 @@ def _radio_inspection_options(kwargs: dict) -> dict:
     return {key: value for key, value in kwargs.items() if key in names}
 
 
+def _inspect_audio_selection(master, quality: str, quality_priority) -> tuple[Any, str | None, int, str]:
+    """Choose from public playlist metadata using the runtime fallback order."""
+    for index, candidate in enumerate(_quality_candidates(quality, quality_priority)):
+        try:
+            variant = master.by_quality(candidate)
+        except PlaylistError:
+            continue
+        if variant is not None:
+            return variant, candidate, index, 'requested_quality_available' if index == 0 else 'requested_quality_unavailable_using_fallback'
+    return None, None, 0, 'no_candidate_quality_available'
+
+
 def _run_inspect(
     args,
     runtime: Runtime,
@@ -791,8 +804,10 @@ def _run_inspect(
                 artwork_format=kwargs.get('artwork_format', DEFAULT_ARTWORK_FORMAT),
                 **_radio_inspection_options(kwargs),
             )
-            print_json(radio_summary)
-            return 0
+            if not list_variants:
+                inspect_planned_outputs(radio_summary, overwrite=bool(kwargs.get('overwrite', False)))
+            emit_query_output(args, radio_summary)
+            return 1 if radio_summary.get('failed_count') else 0
 
     failed: list[dict] = []
     collections: list[dict] = []
@@ -935,11 +950,6 @@ def _run_inspect(
     if not list_variants and is_collection_or_batch:
         interpret_output_path(args.out, batch=True)
         out_dir = Path('downloads') if args.out is None else Path(args.out).expanduser()
-        if out_dir.exists() and not out_dir.is_dir():
-            raise ConfigError(
-                'output path for album/playlist/batch download must be a directory',
-                path=str(out_dir),
-            )
 
     entries: list[dict] = []
     used_names: set[str] = set()
@@ -1059,7 +1069,7 @@ def _run_inspect(
                     'variants': serialized,
                 })
             elif list_variants:
-                chosen = master.by_quality(quality)
+                chosen, selected_quality, _, selection_reason = _inspect_audio_selection(master, quality, quality_priority)
                 serialized = [
                     _serialize_variant(
                         variant,
@@ -1095,7 +1105,10 @@ def _run_inspect(
                     'artist': artist,
                     'album': album,
                     'master_url': master_url,
-                    'selected_quality': quality,
+                    'requested_quality': quality,
+                    'selected_quality': selected_quality,
+                    'actual_quality': _serialize_variant(chosen)['quality_tier'] if chosen is not None else None,
+                    'selection_reason': selection_reason,
                     'variants': serialized,
                 })
             elif kind in ('music-video', 'music-videos') and any(v.is_video for v in master.variants):
@@ -1130,24 +1143,8 @@ def _run_inspect(
                     'selected_variant': selected_variant,
                 })
             else:
-                selected_variant = None
-                effective_quality = quality
-                selected_cand_idx = 0
-                last_variant_err: PlaylistError | None = None
-                for cand_idx, candidate_q in enumerate(_quality_candidates(quality, quality_priority)):
-                    try:
-                        candidate_variant = master.by_quality(candidate_q)
-                    except PlaylistError as exc:
-                        last_variant_err = exc
-                        continue
-                    if candidate_variant is not None:
-                        selected_variant = candidate_variant
-                        effective_quality = candidate_q
-                        selected_cand_idx = cand_idx
-                        break
+                selected_variant, effective_quality, selected_cand_idx, selection_reason = _inspect_audio_selection(master, quality, quality_priority)
                 if selected_variant is None:
-                    if last_variant_err is not None:
-                        raise last_variant_err
                     raise PlaylistError('no variant matches the requested quality', quality=quality)
                 codec_tag, quality_tag = stream_template_tags(selected_variant)
                 rank = stream_template_rank(selected_variant, candidate_index=selected_cand_idx)
@@ -1174,6 +1171,7 @@ def _run_inspect(
                     'rank': rank,
                     'group_key': group_key,
                     'effective_quality': effective_quality,
+                    'selection_reason': selection_reason,
                     'selected_variant': selected_variant,
                 })
         except Exception as exc:
@@ -1305,8 +1303,26 @@ def _run_inspect(
                     'duration_ms': merged.duration_ms if merged is not None else None,
                     'output': str(target),
                     'quality': effective_quality,
+                    'requested_quality': quality,
+                    'selected_quality': effective_quality,
+                    'actual_quality': _serialize_variant(selected_variant)['quality_tier'],
+                    'selection_reason': item.get('selection_reason', 'requested_quality_available'),
                     'selected_variant': _serialize_variant(selected_variant),
                 })
+            entry = entries[-1]
+            preflight = inspect_output_target(target, overwrite=bool(kwargs.get('overwrite', False)))
+            entry['output_preflight'] = preflight
+            entry['ok'] = preflight['ok']
+            if not preflight['ok']:
+                failed.append({
+                    'index': pos, 'url': track_link.url, 'adam_id': adam_id,
+                    'output': str(target), 'title': title, 'reason': preflight['reason'],
+                    'error_type': 'OutputPreflightError', 'error': 'Planned output rejected: ' + preflight['reason'],
+                })
+            bandwidth = getattr(item.get('selected_variant'), 'bandwidth', 0)
+            duration_ms = merged.duration_ms if merged is not None else None
+            entry['estimated_media_bytes'] = int(bandwidth * duration_ms / 8000) if bandwidth and duration_ms else None
+            entry['space_estimate_note'] = 'Estimate from advertised bitrate and duration only; excludes temporary files and sidecars and does not guarantee free space.'
 
     station_prechecks: list[dict] = []
     for station_link in station_links:
@@ -1343,6 +1359,12 @@ def _run_inspect(
             ctx['stats']['media_request_count'] += int(radio_entry.get('media_request_count') or 0)
             if isinstance(radio_entry.get('precheck'), dict):
                 station_prechecks.append(radio_entry['precheck'])
+            if not list_variants and inspect_planned_outputs(radio_entry, overwrite=bool(kwargs.get('overwrite', False))):
+                failed.append({
+                    'url': station_link.url, 'adam_id': station_link.resource_id,
+                    'error_type': 'OutputPreflightError', 'error': 'Station planned output rejected',
+                    'output': radio_entry.get('planned_output', radio_entry.get('planned_output_dir')),
+                })
             entries.append(radio_entry)
         except Exception as exc:
             _log.error('station inspect failed ({}): {}', station_link.resource_id, exc)
@@ -1386,8 +1408,8 @@ def _run_inspect(
             'quality': quality,
             'name_template': effective_template,
             'output_dir': str(summary_out_dir) if summary_out_dir is not None else None,
-            'total': len(entries) + len(failed),
-            'planned_count': len(entries),
+            'total': len(entries) + sum('output' not in item for item in failed),
+            'planned_count': sum(item.get('ok', True) for item in entries),
             'failed_count': len(failed),
             'tracks': entries,
             'failed': failed,

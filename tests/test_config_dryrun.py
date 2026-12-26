@@ -521,6 +521,112 @@ class ConfigLoaderTests(unittest.TestCase):
 
 
 class DryRunAndListVariantsTests(unittest.TestCase):
+    def test_planned_radio_outputs_share_read_only_conflict_checks(self) -> None:
+        from hiro.preflight import inspect_planned_outputs
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'recording.m4a'
+            target.write_text('original', encoding='utf-8')
+            for plan in ({'planned_output': str(target)}, {'tracks': [{'planned_output': str(target)}]}):
+                self.assertEqual(inspect_planned_outputs(plan), 1)
+                self.assertEqual(plan['failed_count'], 1)
+                self.assertEqual(target.read_text(), 'original')
+
+    def test_inspection_fallback_choice_is_shared_by_list_and_dry_run(self) -> None:
+        master = '\n'.join([
+            '#EXTM3U',
+            '#EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",AUDIO="audio-stereo-256"',
+            'aac.m3u8',
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            world = _InspectWorld(master_text=master)
+            runtime = _make_fake_runtime(state, world)
+            results = []
+            for mode in ('--list-variants', '--dry-run'):
+                output = io.StringIO()
+                with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(['--no-config', 'run', 'https://music.apple.com/us/song/1234', '--quality', 'alac', '--quality-priority', 'aac', '--state', str(state), '-o', str(root / 'planned.m4a'), mode])
+                self.assertEqual(rc, 0)
+                results.append(json.loads(output.getvalue())['tracks'][0])
+            for item in results:
+                self.assertEqual(item['requested_quality'], 'alac')
+                self.assertEqual(item['selected_quality'], 'aac')
+                self.assertEqual(item['actual_quality'], 'aac')
+                self.assertEqual(item['selection_reason'], 'requested_quality_unavailable_using_fallback')
+            self.assertTrue(results[0]['variants'][0]['selected'])
+            self.assertFalse((root / 'planned.m4a').exists())
+
+    def test_dry_run_reports_create_reject_and_overwrite_without_changing_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            runtime = _make_fake_runtime(state, _InspectWorld())
+            target = root / 'planned.m4a'
+            for exists, overwrite, expected, exit_code in ((False, False, 'create', 0), (True, False, 'reject', 1), (True, True, 'overwrite', 0)):
+                if exists:
+                    target.write_text('original', encoding='utf-8')
+                output = io.StringIO()
+                argv = ['--no-config', 'run', 'https://music.apple.com/us/song/1234', '--state', str(state), '-o', str(target), '--dry-run']
+                if overwrite:
+                    argv.append('--overwrite')
+                with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(argv)
+                payload = json.loads(output.getvalue())
+                self.assertEqual(rc, exit_code)
+                self.assertEqual(payload['total'], 1)
+                self.assertEqual(payload['planned_count'], int(exit_code == 0))
+                self.assertEqual(payload['failed_count'], int(exit_code != 0))
+                item = payload['tracks'][0]
+                self.assertEqual(item['output_preflight']['action'], expected)
+                self.assertIn('reason', item['output_preflight'])
+                self.assertIn('Estimate', item['space_estimate_note'])
+                self.assertGreater(item['estimated_media_bytes'], 0)
+                if exists:
+                    self.assertEqual(target.read_text(), 'original')
+                else:
+                    self.assertFalse(target.exists())
+
+    def test_dry_run_parent_file_and_denied_parent_are_structured_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            runtime = _make_fake_runtime(state, _InspectWorld())
+            blocked = root / 'blocked'
+            blocked.write_text('original', encoding='utf-8')
+            for target, denied, reason in ((blocked / 'song.m4a', False, 'parent_is_not_directory'), (root / 'missing' / 'song.m4a', True, 'parent_not_writable')):
+                output = io.StringIO()
+                with patch.object(Runtime, 'create', return_value=runtime), patch('hiro.preflight.os.access', return_value=not denied), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(['--no-config', 'run', 'https://music.apple.com/us/song/1234', '--state', str(state), '-o', str(target), '--dry-run'])
+                payload = json.loads(output.getvalue())
+                self.assertEqual(rc, 1)
+                self.assertEqual(payload['failed_count'], 1)
+                self.assertEqual(payload['failed'][0]['reason'], reason)
+                self.assertEqual(blocked.read_text(), 'original')
+                self.assertFalse((root / 'missing').exists())
+
+    def test_dry_run_collection_file_as_output_directory_returns_failed_items(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            target = root / 'not-directory'
+            target.write_text('original', encoding='utf-8')
+            runtime = _make_fake_runtime(state, _InspectWorld())
+            output = io.StringIO()
+            with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(['--no-config', 'run', 'https://music.apple.com/us/album/demo/999', '--tracks', '1', '--state', str(state), '-o', str(target), '--dry-run'])
+            payload = json.loads(output.getvalue())
+            self.assertEqual(rc, 1)
+            self.assertEqual(payload['total'], 1)
+            self.assertEqual(payload['planned_count'], 0)
+            self.assertEqual(payload['failed_count'], 1)
+            self.assertEqual(payload['failed'][0]['reason'], 'parent_is_not_directory')
+            self.assertEqual(target.read_text(), 'original')
+
     def test_output_choices_match_dry_run_and_explain_final_interpretation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
