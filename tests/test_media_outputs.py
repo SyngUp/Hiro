@@ -98,8 +98,10 @@ class MediaOutputTests(unittest.TestCase):
         _, kept = self.classic(target, MediaOutputs(), overwrite=False)
         self.assertEqual(lrc.read_text(encoding="utf-8"), "custom lyrics\n")
         self.assertEqual(cover.read_bytes(), b"custom-cover")
-        self.assertIsNone(kept["lyrics_sidecar"])
-        self.assertIsNone(kept["artwork_sidecar"])
+        self.assertEqual(kept["lyrics_sidecar"], str(lrc))
+        self.assertEqual(kept["artwork_sidecar"], str(cover))
+        self.assertEqual(kept["lyrics_sidecar_status"], "kept_existing")
+        self.assertEqual(kept["artwork_sidecar_status"], "kept_existing")
 
         _, replaced = self.classic(target, MediaOutputs(), overwrite=True)
         self.assertIn("Hello", lrc.read_text(encoding="utf-8"))
@@ -152,10 +154,46 @@ class MediaOutputTests(unittest.TestCase):
                 self.assertEqual(cover_path.read_bytes(), expected_bytes)
                 self.assertEqual(summary["collections"][winner].get("artwork_sidecar"), str(cover_path))
                 self.assertNotIn("artwork_sidecar", summary["collections"][1 - winner])
+                outcomes = [item for item in summary['auxiliary_outputs'] if item['kind'] == 'collection_artwork']
+                self.assertEqual([item['status'] for item in outcomes], ['written', 'written' if overwrite else 'kept_existing'])
+                self.assertTrue(all(item['path'] == str(cover_path) for item in outcomes))
                 self.assertIn("playlist_covers=1", _format_run_summary(summary))
 
 
 class AtomicAuxiliaryWriteTests(unittest.TestCase):
+    def test_summary_kept_sidecars_do_not_count_as_new_outputs(self):
+        item = {'artwork_embedded': False, 'artwork_sidecar': 'out/cover.jpg', 'artwork_sidecar_status': 'kept_existing',
+                'lyrics_sidecar': 'out/song.txt', 'lyrics_sidecar_status': 'kept_existing', 'lyrics_status': 'kept_existing'}
+        text = _format_run_summary({'mode': 'batch', 'total': 1, 'succeeded_count': 1, 'failed_count': 0, 'succeeded': [item]})
+        self.assertIn('artwork=0/1', text)
+        self.assertIn('lyrics=0/1', text)
+        self.assertIn('sidecars_kept=2', text)
+        self.assertNotIn('sidecars_written=', text)
+        self.assertNotIn('sidecars_failed=', text)
+        single = _format_run_summary(item)
+        self.assertIn('artwork=kept_existing', single)
+        self.assertIn('lyrics=kept_existing', single)
+        self.assertIn('sidecars_kept=2', single)
+
+    def test_summary_old_schema_retains_path_based_compatibility(self):
+        item = {'artwork_embedded': False, 'artwork_sidecar': 'out/cover.jpg', 'lyrics_status': 'sidecar', 'lyrics_sidecar': 'out/song.txt'}
+        text = _format_run_summary({'mode': 'batch', 'succeeded': [item]})
+        self.assertIn('artwork=1/1', text)
+        self.assertIn('lyrics=1/1', text)
+        self.assertIn('sidecars_written=2', text)
+
+    def test_summary_auxiliary_states_report_collection_and_playlist_actions(self):
+        result = {'mode': 'radio', 'station_type': 'tracks', 'total': 1, 'succeeded_count': 1, 'auxiliary_outputs': [
+            {'kind': 'collection_artwork', 'status': 'kept_existing', 'path': 'out/cover.jpg'},
+            {'kind': 'playlist', 'status': 'written', 'path': 'out/playlist.m3u8'},
+            {'kind': 'lyrics', 'status': 'failed', 'path': 'out/song.txt'},
+            {'kind': 'artwork', 'status': 'unavailable', 'path': None},
+        ]}
+        text = _format_run_summary(result)
+        self.assertIn('sidecars_written=1', text)
+        self.assertIn('sidecars_kept=1', text)
+        self.assertIn('sidecars_failed=1', text)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -242,3 +280,49 @@ class AtomicAuxiliaryWriteTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b'custom list')
         _write_batch_playlist(self.root, entries, {**self.ctx, 'overwrite': True})
         self.assertIn(b'#EXTM3U', target.read_bytes())
+
+    def test_each_auxiliary_outcome_has_four_distinct_states(self):
+        for kind in ('lyrics', 'cover', 'collection', 'playlist'):
+            with self.subTest(kind=kind):
+                target = self.destination(kind)
+                if target.exists():
+                    target.unlink()
+                self.write(kind, False)
+                result = self.ctx['auxiliary_outputs'][-1]
+                self.assertEqual(result['status'], 'written')
+                self.assertEqual(result['path'], str(target))
+                self.write(kind, False)
+                result = self.ctx['auxiliary_outputs'][-1]
+                self.assertEqual(result['status'], 'kept_existing')
+                self.assertEqual(result['path'], str(target))
+                self.assertEqual(result['reason'], 'overwrite_disabled')
+                with patch('hiro.runtime._atomic_write_user_file', side_effect=OSError('disk full')):
+                    self.assertIsNone(self.write(kind, True))
+                self.assertEqual(self.ctx['auxiliary_outputs'][-1]['status'], 'failed')
+                self.assertEqual(self.ctx['auxiliary_outputs'][-1]['path'], str(target))
+                disabled = dict(self.ctx)
+                self.ctx.update(save_sidecars=False, save_playlist=False)
+                self.assertIsNone(self.write(kind, False))
+                self.assertEqual(self.ctx['auxiliary_outputs'][-1]['status'], 'unavailable')
+                self.ctx.update(disabled)
+
+    def test_existing_lyrics_are_retained_when_new_content_unavailable(self):
+        from hiro.runtime import _write_track_sidecars
+        target = self.destination('lyrics')
+        target.write_text('custom text', encoding='utf-8')
+        info = {'lyrics_ttml': '', 'lyrics_format': 'plain', 'lyrics_status': 'unavailable', 'artwork_embedded': False}
+        result = _write_track_sidecars(self.audio, info, self.ctx, MediaOutputs())
+        self.assertEqual(result['lyrics_status'], 'kept_existing')
+        self.assertEqual(result['lyrics_sidecar_status'], 'kept_existing')
+        self.assertEqual(result['lyrics_sidecar'], str(target))
+        self.assertEqual(result['artwork_sidecar_status'], 'unavailable')
+        self.assertEqual(target.read_text(encoding='utf-8'), 'custom text')
+
+    def test_optional_outcome_contains_actual_collection_path(self):
+        from hiro.runtime import _write_collection_cover
+        target = self.destination('collection')
+        target.write_bytes(b'custom cover')
+        outcome = {}
+        with patch('hiro.runtime.fetch_artwork_cached', side_effect=AssertionError('fetch should be skipped')):
+            self.assertIsNone(_write_collection_cover(self.root, self.collection, self.ctx, outcome=outcome))
+        self.assertEqual(outcome, {'kind': 'collection_artwork', 'status': 'kept_existing', 'path': str(target), 'reason': 'overwrite_disabled'})

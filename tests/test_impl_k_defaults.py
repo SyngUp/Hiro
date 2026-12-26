@@ -312,10 +312,12 @@ class CollectionConcurrencyTests(unittest.TestCase):
 
             with self.subTest(ext=ext), ThreadPoolExecutor(max_workers=4) as pool:
                 paths = list(pool.map(write, self.ids[:4]))
-                self.assertEqual(paths.count(str(cover)), 1)
-                self.assertEqual(cover.read_bytes(), self.ids[paths.index(str(cover))].encode())
+                self.assertEqual(paths, [str(cover)] * 4)
+                self.assertIn(cover.read_bytes(), [item.encode() for item in self.ids[:4]])
+                self.assertEqual(sum(item['status'] == 'written' for item in ctx['auxiliary_outputs']), 1)
+                self.assertEqual(sum(item['status'] == 'kept_existing' for item in ctx['auxiliary_outputs']), 3)
                 cover.write_bytes(b"original")
-                self.assertEqual(list(pool.map(write, self.ids[:4])), [None] * 4)
+                self.assertEqual(list(pool.map(write, self.ids[:4])), [str(cover)] * 4)
                 self.assertEqual(cover.read_bytes(), b"original")
 
     def test_concurrent_cached_lyrics_failures_share_one_refresh(self):

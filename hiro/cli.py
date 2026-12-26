@@ -255,6 +255,26 @@ def _result_exit_code(summary: dict[str, Any]) -> int:
     return 130 if status == 'cancelled' else 3 if status in ('verification_failed', 'not_verified') else 1 if status in ('failed', 'partial_success') else 0
 
 
+
+def _sidecar_summary_parts(summary: dict[str, Any], items: list[dict]) -> list[str]:
+    records = summary.get('auxiliary_outputs')
+    if not isinstance(records, list):
+        records = []
+        for item in items:
+            for kind, key in (('lyrics', 'lyrics_sidecar'), ('artwork', 'artwork_sidecar')):
+                status = item.get(key + '_status')
+                if status is None and item.get(key):
+                    status = 'written'
+                if status:
+                    records.append({'kind': kind, 'status': status, 'path': item.get(key)})
+    counts = {status: 0 for status in ('written', 'kept_existing', 'failed')}
+    for record in records:
+        if isinstance(record, dict) and record.get('status') in counts:
+            counts[record['status']] += 1
+    labels = (('written', 'sidecars_written'), ('kept_existing', 'sidecars_kept'), ('failed', 'sidecars_failed'))
+    return [f'{label}={counts[status]}' for status, label in labels if counts[status]]
+
+
 def _format_run_summary(summary: dict[str, Any]) -> str:
     status = _classify_result(summary)
     text = _format_run_summary_body(summary)
@@ -301,10 +321,11 @@ def _format_run_summary_body(summary: dict[str, Any]) -> str:
         if total_bytes > 0:
             parts.append(f"size={format_bytes(total_bytes)}")
         if succ_items:
-            art_ok = sum(1 for item in succ_items if item.get("artwork_embedded") or item.get("artwork_sidecar"))
-            lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") in ("embedded", "sidecar"))
+            art_ok = sum(1 for item in succ_items if item.get("artwork_embedded") or item.get("artwork_sidecar_status") == 'written' or ('artwork_sidecar_status' not in item and item.get("artwork_sidecar")))
+            lyr_ok = sum(1 for item in succ_items if item.get("lyrics_status") == 'embedded' or item.get('lyrics_sidecar_status') == 'written' or ('lyrics_sidecar_status' not in item and item.get("lyrics_status") == 'sidecar'))
             parts.append(f"artwork={art_ok}/{len(succ_items)}")
             parts.append(f"lyrics={lyr_ok}/{len(succ_items)}")
+        parts.extend(_sidecar_summary_parts(summary, succ_items))
         collections = summary.get("collections") or [summary.get("collection")]
         covers = len({c["artwork_sidecar"] for c in collections if isinstance(c, dict) and c.get("artwork_sidecar")})
         if covers:
@@ -331,6 +352,7 @@ def _format_run_summary_body(summary: dict[str, Any]) -> str:
                 parts.append(f"{failed_count} failed")
             if out_dir:
                 parts.append(f"dir={out_dir}")
+            parts.extend(_sidecar_summary_parts(summary, [item for item in summary.get('succeeded', []) if isinstance(item, dict)]))
             lines = [f"radio: {' | '.join(parts)}"]
             raw_radio_failed = summary.get("failed")
             radio_failed: list[Any] = raw_radio_failed if isinstance(raw_radio_failed, list) else []
@@ -359,6 +381,7 @@ def _format_run_summary_body(summary: dict[str, Any]) -> str:
         variant = str(summary.get("variant") or "")
         if variant:
             parts.append(variant)
+        parts.extend(_sidecar_summary_parts(summary, [summary]))
         return f"radio: {' | '.join(parts)}" if parts else "radio: ok"
 
     parts = []
@@ -387,11 +410,18 @@ def _format_run_summary_body(summary: dict[str, Any]) -> str:
         parts.append(f"duration={float(duration_ms) / 1000.0:.2f}s")
     if "artwork_embedded" in summary:
         artwork = 'yes' if summary.get('artwork_embedded') else 'no'
-        if artwork == 'no' and summary.get('artwork_sidecar'):
-            artwork = 'sidecar'
+        if artwork == 'no':
+            status = summary.get('artwork_sidecar_status')
+            if status == 'kept_existing':
+                artwork = 'kept_existing'
+            elif status == 'written' or (status is None and summary.get('artwork_sidecar')):
+                artwork = 'sidecar'
+            elif status == 'failed':
+                artwork = 'failed'
         parts.append(f"artwork={artwork}")
     if summary.get("lyrics_status"):
         parts.append(f"lyrics={summary['lyrics_status']}")
+    parts.extend(_sidecar_summary_parts(summary, [summary]))
     if "faststart" in summary:
         parts.append(f"faststart={'yes' if summary.get('faststart') else 'no'}")
     warnings = ver.get("warnings") if isinstance(ver.get("warnings"), list) else []

@@ -3075,6 +3075,11 @@ class Runtime:
                             'artwork_embedded': result['artwork_embedded'],
                             'artwork_sidecar': result.get('artwork_sidecar'),
                             'lyrics_sidecar': result.get('lyrics_sidecar'),
+                            'lyrics_sidecar_status': result.get('lyrics_sidecar_status', 'unavailable'),
+                            'lyrics_sidecar_reason': result.get('lyrics_sidecar_reason', ''),
+                            'artwork_sidecar_status': result.get('artwork_sidecar_status', 'unavailable'),
+                            'artwork_sidecar_reason': result.get('artwork_sidecar_reason', ''),
+                            'auxiliary_outputs': result.get('auxiliary_outputs', []),
                             'lyrics_status': result['lyrics_status'],
                             'faststart': result['faststart'],
                         }
@@ -3147,6 +3152,7 @@ class Runtime:
                 'precheck': ctx.get('precheck'),
                 'lease': lease_summary,
                 'playlist': playlist_path,
+                'auxiliary_outputs': list(ctx.get('auxiliary_outputs', ())),
                 'control_requests': ctx['control_requests'],
                 'media_request_count': ctx['stats']['media_request_count'],
                 'fps_cert': cert_info,
@@ -3697,6 +3703,11 @@ class Runtime:
                             'artwork_embedded': result['artwork_embedded'],
                             'artwork_sidecar': result.get('artwork_sidecar'),
                             'lyrics_sidecar': result.get('lyrics_sidecar'),
+                            'lyrics_sidecar_status': result.get('lyrics_sidecar_status', 'unavailable'),
+                            'lyrics_sidecar_reason': result.get('lyrics_sidecar_reason', ''),
+                            'artwork_sidecar_status': result.get('artwork_sidecar_status', 'unavailable'),
+                            'artwork_sidecar_reason': result.get('artwork_sidecar_reason', ''),
+                            'auxiliary_outputs': result.get('auxiliary_outputs', []),
                             'lyrics_status': result['lyrics_status'],
                             'faststart': result['faststart'],
                         }
@@ -3752,6 +3763,7 @@ class Runtime:
                 'concurrency': concurrency_val,
                 'song_concurrency': 1 if lease else song_concurrency,
                 'playlist': playlist_path,
+                'auxiliary_outputs': list(ctx.get('auxiliary_outputs', ())),
                 'precheck': ctx.get('precheck'),
                 'lease': lease_summary,
                 'control_requests': ctx['control_requests'],
@@ -4107,6 +4119,7 @@ class Runtime:
             'artwork_embedded': artwork_embedded,
             'artwork_sidecar': artwork_sidecar,
             'playlist': playlist_path,
+            'auxiliary_outputs': list(ctx.get('auxiliary_outputs', ())),
             'alac_repair': alac_report,
             'faststart': bool(faststart),
             'verification': {'actual': actual_info, 'warnings': subtitle_warnings},
@@ -4524,6 +4537,11 @@ class Runtime:
                         'artwork_embedded': result['artwork_embedded'],
                         'artwork_sidecar': result.get('artwork_sidecar'),
                         'lyrics_sidecar': result.get('lyrics_sidecar'),
+                        'lyrics_sidecar_status': result.get('lyrics_sidecar_status', 'unavailable'),
+                        'lyrics_sidecar_reason': result.get('lyrics_sidecar_reason', ''),
+                        'artwork_sidecar_status': result.get('artwork_sidecar_status', 'unavailable'),
+                        'artwork_sidecar_reason': result.get('artwork_sidecar_reason', ''),
+                        'auxiliary_outputs': result.get('auxiliary_outputs', []),
                         'lyrics_status': result['lyrics_status'],
                         'faststart': result['faststart'],
                     }
@@ -4701,6 +4719,7 @@ class Runtime:
             'precheck': ctx.get('precheck'),
             'lease': lease_summary,
             'playlist': playlist_path,
+            'auxiliary_outputs': list(ctx.get('auxiliary_outputs', ())),
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
             'fps_cert': cert_info,
@@ -4964,57 +4983,77 @@ def _atomic_write_user_file(path: Path, payload: bytes, *, overwrite: bool, fsyn
         _cleanup_part(temporary)
 
 
+def _sidecar_outcome(ctx: dict, kind: str, status: str, path: Path | None = None, *, reason: str = '', outcome: dict | None = None) -> str | None:
+    result = {'kind': kind, 'status': status, 'path': str(path) if path is not None else None, 'reason': reason}
+    if outcome is not None:
+        outcome.update(result)
+    with _run_lock(ctx, 'auxiliary_result_lock'):
+        ctx.setdefault('auxiliary_outputs', []).append(result)
+    return result['path'] if status in ('written', 'kept_existing') else None
+
+
 def _write_track_sidecars(
     path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs, *, overwrite: bool = False,
 ) -> dict:
-    lyrics = _write_lyrics_sidecar(path, meta_info, ctx, outputs, overwrite=overwrite)
-    cover = _write_cover_sidecar(path, meta_info, ctx, outputs, overwrite=overwrite)
+    lyric_result: dict = {}
+    cover_result: dict = {}
+    lyrics = _write_lyrics_sidecar(path, meta_info, ctx, outputs, overwrite=overwrite, outcome=lyric_result)
+    cover = _write_cover_sidecar(path, meta_info, ctx, outputs, overwrite=overwrite, outcome=cover_result)
     status = meta_info['lyrics_status']
-    if status == 'fetched':
-        status = 'sidecar' if lyrics else 'sidecar_failed'
+    if lyric_result.get('status') == 'kept_existing' and status != 'embedded':
+        status = 'kept_existing'
+    elif status == 'fetched':
+        status = 'sidecar' if lyrics else ('sidecar_failed' if lyric_result.get('status') == 'failed' else 'unavailable')
     elif lyrics and status != 'embedded':
         status = 'sidecar'
     return {
         'lyrics_status': status,
         'lyrics_sidecar': lyrics,
+        'lyrics_sidecar_status': lyric_result.get('status', 'unavailable'),
+        'lyrics_sidecar_reason': lyric_result.get('reason', ''),
         'artwork_embedded': meta_info['artwork_embedded'],
         'artwork_sidecar': cover,
+        'artwork_sidecar_status': cover_result.get('status', 'unavailable'),
+        'artwork_sidecar_reason': cover_result.get('reason', ''),
+        'auxiliary_outputs': [lyric_result, cover_result],
     }
 
 
 def _write_lyrics_sidecar(
-    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None, *, overwrite: bool = False,
+    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None, *, overwrite: bool = False, outcome: dict | None = None,
 ) -> str | None:
     """Write a lyrics sidecar (txt/lrc/ttml) next to ``path`` when requested."""
     if not (outputs or _media_outputs(ctx)).lyrics_sidecar:
-        return None
+        return _sidecar_outcome(ctx, 'lyrics', 'unavailable', reason='disabled', outcome=outcome)
     ttml = str(meta_info.get('lyrics_ttml') or '')
-    if not ttml:
-        return None
     lyrics_format = str(meta_info.get('lyrics_format') or 'plain')
     try:
         name = lyrics_sidecar_name(str(path), lyrics_format)
+        sidecar = path.with_name(name)
+        if not overwrite and sidecar.is_file():
+            return _sidecar_outcome(ctx, 'lyrics', 'kept_existing', sidecar, reason='overwrite_disabled', outcome=outcome)
+        if not ttml:
+            return _sidecar_outcome(ctx, 'lyrics', 'unavailable', reason='no_content', outcome=outcome)
         content = render_lyrics(
             ttml, lyrics_format, translation=True, transliteration=True,
             language=ctx.get('language'),
         )
     except ValueError as exc:
         _log.warning('lyrics sidecar skipped: {}', exc)
-        return None
+        return _sidecar_outcome(ctx, 'lyrics', 'failed', reason='invalid_format', outcome=outcome)
     if not content:
-        return None
-    sidecar = path.with_name(name)
+        return _sidecar_outcome(ctx, 'lyrics', 'unavailable', reason='empty_content', outcome=outcome)
     try:
         payload = content if content.endswith('\n') else content + '\n'
         _atomic_write_user_file(sidecar, payload.encode('utf-8'), overwrite=overwrite, fsync=bool(ctx.get('fsync', True)))
     except FileExistsError:
         _log.info('lyrics sidecar exists; keeping existing file ({})', sidecar)
-        return None
+        return _sidecar_outcome(ctx, 'lyrics', 'kept_existing' if sidecar.is_file() else 'failed', sidecar, reason='overwrite_disabled', outcome=outcome)
     except (OSError, MediaError) as exc:
         _log.warning('lyrics sidecar write failed ({}): {}', sidecar, exc)
-        return None
+        return _sidecar_outcome(ctx, 'lyrics', 'failed', sidecar, reason='write_failed', outcome=outcome)
     _log.info('lyrics sidecar: {}', sidecar)
-    return str(sidecar)
+    return _sidecar_outcome(ctx, 'lyrics', 'written', sidecar, outcome=outcome)
 
 
 def _cover_sidecar_extension(mime: str) -> str:
@@ -5023,15 +5062,17 @@ def _cover_sidecar_extension(mime: str) -> str:
 
 
 def _write_cover_sidecar(
-    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None, *, overwrite: bool = False,
+    path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs | None = None, *, overwrite: bool = False, outcome: dict | None = None,
 ) -> str | None:
     """Write a ``cover.<ext>`` sidecar next to ``path`` from cached cover bytes."""
     if not (outputs or _media_outputs(ctx)).artwork_sidecar:
-        return None
+        return _sidecar_outcome(ctx, 'artwork', 'unavailable', reason='disabled', outcome=outcome)
+    sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
+    if not overwrite and sidecar.is_file():
+        return _sidecar_outcome(ctx, 'artwork', 'kept_existing', sidecar, reason='overwrite_disabled', outcome=outcome)
     data = meta_info.get('artwork_bytes')
     if not data:
-        return None
-    sidecar = path.with_name('cover' + _cover_sidecar_extension(str(meta_info.get('artwork_mime') or '')))
+        return _sidecar_outcome(ctx, 'artwork', 'unavailable', reason='no_content', outcome=outcome)
     try:
         # Exclusive creation protects existing files even across processes.
         # Only explicit replacement needs to honor the input order.
@@ -5040,18 +5081,18 @@ def _write_cover_sidecar(
                 position = ctx.get('cover_positions', {}).get(path, 0)
                 written = ctx.setdefault('written_cover_positions', {})
                 if written.get(sidecar, -1) > position:
-                    return None
+                    return _sidecar_outcome(ctx, 'artwork', 'kept_existing', sidecar, reason='later_item_already_written', outcome=outcome)
             _atomic_write_user_file(sidecar, data, overwrite=overwrite, fsync=bool(ctx.get('fsync', True)))
             if overwrite:
                 written[sidecar] = position
     except FileExistsError:
         _log.info('cover sidecar exists; keeping existing file ({})', sidecar)
-        return None
+        return _sidecar_outcome(ctx, 'artwork', 'kept_existing' if sidecar.is_file() else 'failed', sidecar, reason='overwrite_disabled', outcome=outcome)
     except (OSError, MediaError) as exc:
         _log.warning('cover sidecar write failed ({}): {}', sidecar, exc)
-        return None
+        return _sidecar_outcome(ctx, 'artwork', 'failed', sidecar, reason='write_failed', outcome=outcome)
     _log.info('cover sidecar: {}', sidecar)
-    return str(sidecar)
+    return _sidecar_outcome(ctx, 'artwork', 'written', sidecar, outcome=outcome)
 
 
 def _write_collection_cover(
@@ -5062,6 +5103,7 @@ def _write_collection_cover(
     artwork_size: int = DEFAULT_ARTWORK_SIZE,
     artwork_format: str = DEFAULT_ARTWORK_FORMAT,
     overwrite: bool = False,
+    outcome: dict | None = None,
 ) -> str | None:
     """Write a single collection ``cover.<ext>`` sidecar from the collection's own artwork.
 
@@ -5069,10 +5111,14 @@ def _write_collection_cover(
     its own artwork writes no cover (no per-track fallback).
     """
     if not _media_outputs(ctx).artwork_sidecar:
+        return _sidecar_outcome(ctx, 'collection_artwork', 'unavailable', reason='disabled', outcome=outcome)
+    expected = Path(collection_dir) / ('cover' + _cover_sidecar_extension('image/' + artwork_format))
+    if not overwrite and expected.is_file():
+        _sidecar_outcome(ctx, 'collection_artwork', 'kept_existing', expected, reason='overwrite_disabled', outcome=outcome)
         return None
     artwork_url = str(getattr(collection, 'artwork_url', '') or '')
     if not artwork_url:
-        return None
+        return _sidecar_outcome(ctx, 'collection_artwork', 'unavailable', reason='no_content', outcome=outcome)
     try:
         cached = fetch_artwork_cached(
             COVER_CACHE,
@@ -5085,27 +5131,32 @@ def _write_collection_cover(
         )
     except Exception as exc:  # noqa: BLE001
         _log.warning('collection artwork fetch failed: {}', exc)
-        return None
+        return _sidecar_outcome(ctx, 'collection_artwork', 'failed', reason='fetch_failed', outcome=outcome)
     if not cached:
-        return None
+        return _sidecar_outcome(ctx, 'collection_artwork', 'unavailable', reason='no_content', outcome=outcome)
     data, mime = cached
     sidecar = Path(collection_dir) / ('cover' + _cover_sidecar_extension(mime))
     try:
         _atomic_write_user_file(sidecar, data, overwrite=overwrite, fsync=bool(ctx.get('fsync', True)))
     except FileExistsError:
         _log.info('collection cover sidecar exists; keeping existing file ({})', sidecar)
+        _sidecar_outcome(ctx, 'collection_artwork', 'kept_existing' if sidecar.is_file() else 'failed', sidecar, reason='overwrite_disabled', outcome=outcome)
         return None
     except (OSError, MediaError) as exc:
         _log.warning('collection cover sidecar write failed ({}): {}', sidecar, exc)
-        return None
+        return _sidecar_outcome(ctx, 'collection_artwork', 'failed', sidecar, reason='write_failed', outcome=outcome)
     _log.info('playlist cover sidecar: {}', sidecar)
-    return str(sidecar)
+    return _sidecar_outcome(ctx, 'collection_artwork', 'written', sidecar, outcome=outcome)
 
 
-def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict, *, overwrite: bool | None = None) -> str | None:
+def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict, *, overwrite: bool | None = None, outcome: dict | None = None) -> str | None:
     """Write a ``playlist.m3u8`` listing downloaded tracks when ``save_playlist`` is set."""
     if not bool(ctx.get('save_playlist', False)):
-        return None
+        return _sidecar_outcome(ctx, 'playlist', 'unavailable', reason='disabled', outcome=outcome)
+    playlist = Path(out_dir) / 'playlist.m3u8'
+    replace_existing = bool(ctx.get('overwrite', False)) if overwrite is None else overwrite
+    if not replace_existing and playlist.is_file():
+        return _sidecar_outcome(ctx, 'playlist', 'kept_existing', playlist, reason='overwrite_disabled', outcome=outcome)
     entries: list[tuple[str, str]] = []
     for item in succeeded:
         output = item.get('output') if isinstance(item, dict) else None
@@ -5119,8 +5170,7 @@ def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict, *, ov
         title = str(item.get('title') or Path(str(output)).stem)
         entries.append((title, str(rel_path).replace(os.sep, '/')))
     if not entries:
-        return None
-    playlist = Path(out_dir) / 'playlist.m3u8'
+        return _sidecar_outcome(ctx, 'playlist', 'unavailable', reason='no_entries', outcome=outcome)
     lines = ['#EXTM3U']
     for title, rel in entries:
         lines.append(f'#EXTINF:-1,{title}')
@@ -5128,17 +5178,17 @@ def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict, *, ov
     try:
         _atomic_write_user_file(
             playlist, ('\n'.join(lines) + '\n').encode('utf-8'),
-            overwrite=bool(ctx.get('overwrite', False)) if overwrite is None else overwrite,
+            overwrite=replace_existing,
             fsync=bool(ctx.get('fsync', True)),
         )
     except FileExistsError:
         _log.info('playlist exists; keeping existing file ({})', playlist)
-        return None
+        return _sidecar_outcome(ctx, 'playlist', 'kept_existing' if playlist.is_file() else 'failed', playlist, reason='overwrite_disabled', outcome=outcome)
     except (OSError, MediaError) as exc:
         _log.warning('playlist export failed ({}): {}', playlist, exc)
-        return None
+        return _sidecar_outcome(ctx, 'playlist', 'failed', playlist, reason='write_failed', outcome=outcome)
     _log.info('playlist export: {} ({} track(s))', playlist, len(entries))
-    return str(playlist)
+    return _sidecar_outcome(ctx, 'playlist', 'written', playlist, outcome=outcome)
 
 
 def _quality_candidates(quality: str, quality_priority=None) -> list[str]:
