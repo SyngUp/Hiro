@@ -814,6 +814,21 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             ],
         )
 
+    def test_print_json_roundtrips_legacy_encodings(self) -> None:
+        payload = {"title": "é 😀", "nested": ["中文", "\\literal"]}
+        for encoding in ("ascii", "gbk", "utf-8"):
+            with self.subTest(encoding=encoding):
+                raw = io.BytesIO()
+                wrapped = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+                with contextlib.redirect_stdout(wrapped):
+                    cli.print_json(payload)
+                    wrapped.flush()
+                decoded = raw.getvalue().decode(encoding)
+                self.assertEqual(json.loads(decoded), payload)
+                self.assertNotIn("\\U0001f600", decoded)
+                self.assertNotIn("\\xe9", decoded)
+                wrapped.detach()
+
     def test_print_json_survives_non_utf8_legacy_stdout(self) -> None:
         raw = io.BytesIO()
         wrapped = io.TextIOWrapper(raw, encoding="gbk", errors="strict")

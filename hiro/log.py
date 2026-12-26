@@ -473,7 +473,10 @@ def print_stdout(text: str) -> None:
 
 def print_json(payload: object) -> None:
     """Print a JSON payload to stdout with legacy-encoding fallback."""
-    print_stdout(json.dumps(payload, indent=2, ensure_ascii=False))
+    try:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    except UnicodeEncodeError:
+        print(json.dumps(payload, indent=2, ensure_ascii=True))
 
 
 def emit_action_output(args: object, payload: object, summary: str | Sequence[str]) -> None:
