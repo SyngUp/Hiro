@@ -158,6 +158,123 @@ class AtomicCommitTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b'new')
 
 
+    def test_private_staging_never_consumes_another_writer(self):
+        from hiro.media_pipeline import _new_part_path, _cleanup_part
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / 'output.bin'
+            first, second = _new_part_path(target), _new_part_path(target)
+            self.assertNotEqual(first, second)
+            first.write_bytes(b'writer one')
+            second.write_bytes(b'writer two')
+            _commit_part(first, target, overwrite=False)
+            self.assertEqual(target.read_bytes(), b'writer one')
+            self.assertEqual(second.read_bytes(), b'writer two')
+            _cleanup_part(second)
+
+    def test_same_target_process_is_rejected_and_lock_recovers(self):
+        import subprocess
+        import sys
+        from hiro.media_pipeline import _output_lock
+        code = chr(10).join([
+            'import socket,sys; sys.path.insert(0,sys.argv[1])',
+            'socket.socket.connect=lambda *a,**k: (_ for _ in ()).throw(AssertionError("network"))',
+            'from hiro.media_pipeline import _output_lock',
+            'try:',
+            ' with _output_lock(sys.argv[2]): pass',
+            'except Exception as exc:',
+            ' sys.exit(23 if "another operation" in str(exc) else 24)',
+        ])
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / 'output.bin'
+            with _output_lock(target):
+                result = subprocess.run([sys.executable, '-c', code, str(Path(__file__).resolve().parents[1]), str(target)], cwd=td, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 23, result.stderr.decode(errors='replace'))
+            with _output_lock(target):
+                pass
+
+    def test_mux_cancel_rejects_competitor_then_allows_retry(self):
+        import threading
+        from hiro.media_pipeline import mux_av_tracks
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / 'output.bin'
+            target.write_bytes(b'original')
+            entered, release = threading.Event(), threading.Event()
+            failures = []
+            def cancelled(_video, _audio, part):
+                part.write_bytes(b'first writer')
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('owner was not released')
+                raise KeyboardInterrupt()
+            def owner():
+                try:
+                    mux_av_tracks('video', 'audio', target, overwrite=True)
+                except BaseException as exc:
+                    failures.append(exc)
+            with mock.patch('hiro.mux.mux_av_fmp4_files', side_effect=cancelled):
+                thread = threading.Thread(target=owner)
+                thread.start()
+                try:
+                    self.assertTrue(entered.wait(5))
+                    with self.assertRaisesRegex(MediaError, 'another operation'):
+                        mux_av_tracks('other', 'other', target, overwrite=True)
+                finally:
+                    release.set()
+                    thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertIsInstance(failures[0], KeyboardInterrupt)
+            self.assertEqual(target.read_bytes(), b'original')
+            self.assertEqual(list(Path(td).glob('.hiro-*.part')), [])
+            with mock.patch('hiro.mux.mux_av_fmp4_files', side_effect=lambda _v, _a, p: p.write_bytes(b'second writer')):
+                mux_av_tracks('video', 'audio', target, overwrite=True)
+            self.assertEqual(target.read_bytes(), b'second writer')
+
+    def test_defrag_late_target_creation_does_not_replace_winner(self):
+        from hiro.defrag import defragment_file
+        with tempfile.TemporaryDirectory() as td:
+            source, target = Path(td) / 'input.bin', Path(td) / 'output.bin'
+            source.write_bytes(b'synthetic input')
+            def emit(_mapped, write, **_kwargs):
+                write(b'converted text')
+                target.write_bytes(b'external winner')
+                return 1
+            with mock.patch('hiro.defrag._defragment', side_effect=emit):
+                with self.assertRaises(MediaError):
+                    defragment_file(source, target, fsync=False)
+            self.assertEqual(target.read_bytes(), b'external winner')
+            self.assertEqual(list(Path(td).glob('.hiro-*.part')), [])
+
+    def test_classic_cancel_retains_raw_checkpoint_separate_from_output(self):
+        from types import SimpleNamespace
+        from hiro.media_pipeline import download_and_decrypt_classic
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / 'output.bin'
+            target.write_bytes(b'original')
+            checkpoint = target.with_name(target.name + '.resume.part')
+            legacy = part_path_for(target)
+            legacy.write_bytes(b'raw prefix')
+            def interrupted(**kwargs):
+                self.assertEqual(kwargs['part'], checkpoint)
+                self.assertEqual(checkpoint.read_bytes(), b'raw prefix')
+                checkpoint.write_bytes(b'raw prefix continued')
+                raise KeyboardInterrupt()
+            options = dict(overwrite=True, resume=True, stream_client=SimpleNamespace(stream_bytes=True), verify_chunks=False, faststart=False, fsync=False)
+            with mock.patch('hiro.media_pipeline._download_classic_bytes_resumable', side_effect=interrupted), mock.patch('hiro.media_pipeline._download_classic_bytes') as fallback:
+                with self.assertRaises(KeyboardInterrupt):
+                    download_and_decrypt_classic(None, SimpleNamespace(url='https://example.test/asset'), {}, target, **options)
+                fallback.assert_not_called()
+            self.assertEqual(target.read_bytes(), b'original')
+            self.assertEqual(checkpoint.read_bytes(), b'raw prefix continued')
+            self.assertEqual(list(Path(td).glob('.hiro-*.part')), [])
+            def resumed(**kwargs):
+                self.assertEqual(kwargs['part'].read_bytes(), b'raw prefix continued')
+                return b'raw complete'
+            with mock.patch('hiro.media_pipeline._download_classic_bytes_resumable', side_effect=resumed), mock.patch('hiro.media_pipeline.decrypt_classic_mp4', return_value=(b'finished text', {'tracks_decrypted': {}, 'boxes_patched': 0})):
+                download_and_decrypt_classic(None, SimpleNamespace(url='https://example.test/asset'), {}, target, **options)
+            self.assertEqual(target.read_bytes(), b'finished text')
+            self.assertFalse(checkpoint.exists())
+
+
 class RuntimeIntegrationTests(unittest.TestCase):
     def test_finalize_alac_output_repairs_damaged_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

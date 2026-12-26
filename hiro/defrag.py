@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .errors import MediaError
+from .media_pipeline import _exclusive_output
 from .media import (
     TrackMetadata,
     _boxes_fill_exactly,
@@ -1273,6 +1274,7 @@ def defragment_bytes(
     return bytes(out)
 
 
+@_exclusive_output(1, 'dst')
 def defragment_file(
     src,
     dst,
@@ -1290,10 +1292,10 @@ def defragment_file(
     """
     source_path = Path(src)
     target = Path(dst)
-    if target.exists() and not overwrite:
-        raise MediaError("refusing to overwrite existing output", path=str(target))
+    from .media_pipeline import _check_output_target, _commit_part, _new_part_path
+    _check_output_target(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(target.name + ".part")
+    temporary = _new_part_path(target)
     try:
         with source_path.open("rb") as handle:
             with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
@@ -1308,7 +1310,7 @@ def defragment_file(
                     out.flush()
                     if fsync:
                         os.fsync(out.fileno())
-        os.replace(temporary, target)
+        _commit_part(temporary, target, overwrite=overwrite)
     except BaseException:
         try:
             temporary.unlink()

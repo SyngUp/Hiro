@@ -108,6 +108,7 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
 
             def seg_gen():
                 yield self.seg1
+                part = next(target.parent.glob('.hiro-*.part'))
                 observed.append((target.exists(), part.exists(), part.stat().st_size if part.exists() else 0))
                 yield self.seg2
 
@@ -228,13 +229,15 @@ class AtomicWriteAndOverwriteTests(unittest.TestCase):
                     target, self.init, failing_gen(), self.key, keep_part_on_error=True
                 )
             self.assertFalse(target.exists())
+            part = next(target.parent.glob('.hiro-*.part'))
             self.assertTrue(part.exists())
             self.assertGreater(part.stat().st_size, 0)
 
-            # A subsequent run against the same target overwrites the stale .part cleanly.
+            # A retry must not consume the incomplete file retained by an earlier operation.
+            incomplete = part.read_bytes()
             write_plaintext_stream(target, self.init, [self.seg1, self.seg2], self.key)
             self.assertTrue(target.exists())
-            self.assertFalse(part.exists())
+            self.assertEqual(part.read_bytes(), incomplete)
             self.assertEqual(target.read_bytes(), decrypt_media(self.init, [self.seg1, self.seg2], self.key))
 
     def test_concurrent_target_creation_mid_stream_refuses_overwrite(self) -> None:

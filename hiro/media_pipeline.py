@@ -7,10 +7,12 @@ import contextvars
 import ctypes
 import errno
 import functools
+import hashlib
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -97,9 +99,69 @@ def _require_tenc_entries(init: bytes) -> dict:
 
 
 def part_path_for(path) -> Path:
-    """Return the temporary .part path co-located with the target output file."""
+    """Return the legacy checkpoint path used to recover interrupted downloads."""
     target = Path(path)
     return target.with_name(target.name + '.part')
+
+
+def _new_part_path(target: Path) -> Path:
+    """Reserve a private staging file in the destination filesystem."""
+    fd, name = tempfile.mkstemp(prefix='.hiro-', suffix='.part', dir=str(target.parent))
+    os.close(fd)
+    return Path(name)
+
+
+_OUTPUT_OWNERS = threading.local()
+
+
+@contextlib.contextmanager
+def _output_lock(path):
+    """Reject concurrent writers; kernel locks are released after a process exits."""
+    identity = os.path.normcase(str(Path(path).resolve()))
+    owner = (os.getpid(), identity)
+    held = getattr(_OUTPUT_OWNERS, 'held', set())
+    if owner in held:
+        yield
+        return
+    lock_dir = Path(tempfile.gettempdir()) / 'hiro-output-locks'
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / (hashlib.sha256(identity.encode('utf-8')).hexdigest() + '.lock')
+    # Keep the lock inode stable: unlinking it would allow a second lock domain.
+    with lock_path.open('a+b') as handle:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b'0')
+            handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise MediaError('another operation is writing this output; retry after it finishes', path=str(path)) from exc
+        _OUTPUT_OWNERS.held = held
+        held.add(owner)
+        try:
+            yield
+        finally:
+            held.remove(owner)
+            if os.name == 'nt':
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _exclusive_output(position: int, name: str):
+    def decorate(function):
+        @functools.wraps(function)
+        def wrapped(*args, **kwargs):
+            target = kwargs[name] if name in kwargs else args[position]
+            with _output_lock(target):
+                return function(*args, **kwargs)
+        return wrapped
+    return decorate
 
 
 def _refuse_overwrite(target: Path) -> MediaError:
@@ -198,10 +260,7 @@ def _commit_part(part: Path, target: Path, *, overwrite: bool) -> None:
     except OSError as exc:
         if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
             raise
-        if target.exists() or target.is_symlink():
-            raise _refuse_overwrite(target) from exc
-        os.replace(part, target)
-        return
+        raise MediaError('filesystem does not support atomic no-overwrite installation', path=str(target)) from exc
     _cleanup_part(part)
 
 
@@ -214,6 +273,7 @@ _TAG_COPY_CHUNK = 8 * 1024
 _MAX_MOOV_BYTES = 64 * 1024 * 1024
 
 
+@_exclusive_output(0, 'target')
 def _defragment_in_place(
     target: Path,
     *,
@@ -231,7 +291,7 @@ def _defragment_in_place(
     top_boxes = list_top_level_boxes(target)
     if not any(entry[0] == 'moof' for entry in top_boxes):
         return False
-    temporary = target.with_name(target.name + '.defrag.part')
+    temporary = _new_part_path(target)
     try:
         defragment_file(
             target,
@@ -249,6 +309,7 @@ def _defragment_in_place(
     return True
 
 
+@_exclusive_output(0, 'path')
 def finalize_m4a_file(
     path,
     *,
@@ -314,7 +375,7 @@ def finalize_m4a_file(
 
     patched_moov, offset_map = _patch_moov_to_fixed_point(new_moov, _build_offset_map)
 
-    tmp = target.with_name(target.name + '.mux.part')
+    tmp = _new_part_path(target)
     try:
         with target.open('rb') as src, tmp.open('wb') as dst:
             for idx in order:
@@ -393,6 +454,7 @@ def _write_zeros(fp, count: int) -> None:
         remaining -= n
 
 
+@_exclusive_output(0, 'path')
 def write_mp4_freeform_tag(
     path,
     name: str,
@@ -596,6 +658,7 @@ def _shift_segment_base_offsets(segment: bytes, delta: int) -> bytes:
     return bytes(data) if data is not None else segment
 
 
+@_exclusive_output(0, 'path')
 def write_plaintext_stream(
     path,
     init: bytes,
@@ -621,7 +684,6 @@ def write_plaintext_stream(
     _check_output_target(target, overwrite=overwrite)
     tencs = _require_tenc_entries(init)
     target.parent.mkdir(parents=True, exist_ok=True)
-    part = part_path_for(target)
     key_iter = iter(segment_keys) if segment_keys is not None else None
     total = total_segments if total_segments is not None else _STREAM_TOTAL_SEGMENTS.get()
     if total is None and hasattr(segments, '__len__'):
@@ -635,6 +697,7 @@ def write_plaintext_stream(
     written_bytes = len(init_out)
     count = 0
     last_logged = 0
+    part = _new_part_path(target)
     try:
         with part.open('wb') as handle:
             handle.write(init_out)
@@ -668,6 +731,8 @@ def write_plaintext_stream(
     except BaseException:
         if not keep_part_on_error:
             _cleanup_part(part)
+        else:
+            _log.warning('incomplete output retained for inspection: %s', part)
         raise
     if count > 0 and count != last_logged:
         if total is not None and total > 0:
@@ -1049,6 +1114,7 @@ def _download_classic_bytes_resumable(
         raise MediaError('resumed classic download left a truncated trailing box')
     return part.read_bytes()
 
+@_exclusive_output(3, 'out_path')
 def download_and_decrypt_classic(
     http,
     asset,
@@ -1076,25 +1142,29 @@ def download_and_decrypt_classic(
     target = Path(out_path)
     _check_output_target(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
-    part = part_path_for(target)
+    part = _new_part_path(target)
+    checkpoint = target.with_name(target.name + '.resume.part')
     try:
         raw = None
         if resume and stream_client is not None and hasattr(stream_client, 'stream_bytes'):
+            legacy = part_path_for(target)
+            if legacy.exists() and not checkpoint.exists():
+                os.replace(legacy, checkpoint)
             try:
                 raw = _download_classic_bytes_resumable(
                     url=asset.url,
                     headers=headers,
-                    part=part,
+                    part=checkpoint,
                     expected_size=getattr(asset, 'file_size', None),
                     stream_client=stream_client,
                     fsync=fsync,
                 )
-            except BaseException as resume_exc:
+            except Exception as resume_exc:
                 _log.warning(
                     'classic resume failed (%s: %s); re-downloading from scratch',
                     type(resume_exc).__name__, resume_exc,
                 )
-                _cleanup_part(part)
+                _cleanup_part(checkpoint)
                 raw = None
         if raw is None:
             raw = _download_classic_bytes(
@@ -1134,6 +1204,8 @@ def download_and_decrypt_classic(
                 fsync=fsync,
             )
         _commit_part(part, target, overwrite=overwrite)
+        if resume:
+            _cleanup_part(checkpoint)
     except BaseException:
         if not keep_part_on_error:
             _cleanup_part(part)
@@ -1199,6 +1271,7 @@ def _mux_av_tracks_ffmpeg(video_path, audio_path, part: Path, *, faststart: bool
         )
 
 
+@_exclusive_output(2, 'out_path')
 def mux_av_tracks(
     video_path,
     audio_path,
@@ -1218,7 +1291,7 @@ def mux_av_tracks(
     target = Path(out_path)
     _check_output_target(target, overwrite=overwrite)
     target.parent.mkdir(parents=True, exist_ok=True)
-    part = part_path_for(target)
+    part = _new_part_path(target)
     try:
         backend = resolve_muxer(muxer)
         if backend == 'ffmpeg':
