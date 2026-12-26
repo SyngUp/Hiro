@@ -50,6 +50,47 @@ def _self_signed_cert_and_key():
 
 
 class SingleSourceVersionTests(unittest.TestCase):
+    def test_adjacent_source_version_wins_over_stale_editable_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = root / 'hiro' / '__init__.py'
+            module.parent.mkdir()
+            module.touch()
+            project = root / 'pyproject.toml'
+            project.write_text('[project]\nname = "hiro"\nversion = "9.8.7"\n', encoding='utf-8')
+            with mock.patch.object(hiro, '__file__', str(module)), mock.patch.object(hiro._metadata, 'version', return_value='1.0.0') as metadata:
+                self.assertEqual(hiro._resolve_version(), '9.8.7')
+                metadata.assert_not_called()
+
+    def test_wheel_without_adjacent_source_keeps_metadata_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            module = Path(tmp) / 'hiro' / '__init__.py'
+            module.parent.mkdir()
+            module.touch()
+            with mock.patch.object(hiro, '__file__', str(module)), mock.patch.object(hiro._metadata, 'version', return_value='4.5.6') as metadata:
+                self.assertEqual(hiro._resolve_version(), '4.5.6')
+                metadata.assert_called_once_with('hiro')
+
+    def test_foreign_or_unrelated_project_does_not_override_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = root / 'hiro' / '__init__.py'
+            module.parent.mkdir()
+            module.touch()
+            project = root / 'pyproject.toml'
+            for content in ('[project]\nname = "another-project"\nversion = "9.8.7"\n', '[project]\nname = "hiro"\nversion = 123\n', 'invalid toml ['):
+                with self.subTest(content=content):
+                    project.write_text(content, encoding='utf-8')
+                    with mock.patch.object(hiro, '__file__', str(module)), mock.patch.object(hiro._metadata, 'version', return_value='4.5.6'):
+                        self.assertEqual(hiro._resolve_version(), '4.5.6')
+            unrelated = root / 'unrelated'
+            (unrelated / 'hiro').mkdir(parents=True)
+            (unrelated / 'hiro' / '__init__.py').touch()
+            other_project = unrelated / 'pyproject.toml'
+            other_project.write_text('[project]\nname = "hiro"\nversion = "9.8.7"\n', encoding='utf-8')
+            with mock.patch.object(hiro, '__file__', str(module)), mock.patch.object(hiro._metadata, 'version', return_value='4.5.6'):
+                self.assertEqual(hiro._resolve_version(pyproject_path=other_project), '4.5.6')
+
     def test_version_matches_pyproject_and_metadata(self) -> None:
         pyproject = tomllib.loads((REPO / 'pyproject.toml').read_text(encoding='utf-8'))
         expected = pyproject['project']['version']
