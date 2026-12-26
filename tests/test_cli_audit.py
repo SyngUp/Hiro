@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -90,6 +91,90 @@ class CliAuditTests(unittest.TestCase):
             with patch.object(Runtime, 'create') as create:
                 self.assertEqual(self.invoke(['run', 'one', '--timeout', value])[0], 2)
                 create.assert_not_called()
+
+    def test_two_factor_command_has_bounded_wait_and_cleans_tree(self):
+        process, cleanup = Mock(), Mock()
+        process.communicate.side_effect = subprocess.TimeoutExpired("private-command", 30, output="867530", stderr="private-output")
+        with patch("hiro.cli_support._start_two_factor_command", return_value=(process, cleanup)):
+            with self.assertRaises(ConfigError) as caught:
+                two_factor_callback("cmd:private-command")()
+        process.communicate.assert_called_once_with(timeout=30.0)
+        cleanup.assert_called_once()
+        process.wait.assert_called_once_with(timeout=5)
+        process.stdout.close.assert_called_once()
+        process.stderr.close.assert_called_once()
+        self.assertIn("timed out", str(caught.exception))
+        self.assertIn("file:", str(caught.exception))
+        self.assertNotIn("867530", str(caught.exception))
+        self.assertNotIn("private-command", str(caught.exception))
+        self.assertNotIn("private-output", str(caught.exception))
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_two_factor_command_failure_and_invalid_output_are_private(self):
+        for returncode, output in ((1, "867530"), (0, ""), (0, "sensitive-text"), (0, "１２３４５６")):
+            with self.subTest(returncode=returncode, output=output):
+                process, cleanup = Mock(returncode=returncode), Mock()
+                process.communicate.return_value = (output, "private-stderr")
+                with patch("hiro.cli_support._start_two_factor_command", return_value=(process, cleanup)):
+                    with self.assertRaises(ConfigError) as caught:
+                        two_factor_callback("cmd:private-command")()
+                self.assertNotIn("private", str(caught.exception))
+                self.assertNotIn("867530", str(caught.exception))
+                self.assertNotIn("sensitive-text", str(caught.exception))
+                self.assertIn("file:", str(caught.exception))
+                cleanup.assert_called_once()
+
+    def test_two_factor_command_success_and_cancel_clean_up(self):
+        for result in (("123456\n", ""), KeyboardInterrupt()):
+            process, cleanup = Mock(returncode=0), Mock()
+            if isinstance(result, BaseException):
+                process.communicate.side_effect = result
+            else:
+                process.communicate.return_value = result
+            with patch("hiro.cli_support._start_two_factor_command", return_value=(process, cleanup)):
+                if isinstance(result, BaseException):
+                    with self.assertRaises(KeyboardInterrupt):
+                        two_factor_callback("cmd:helper")()
+                else:
+                    self.assertEqual(two_factor_callback("cmd:helper")(), "123456")
+            cleanup.assert_called_once()
+
+    def test_two_factor_command_windows_job_assigned_before_resume(self):
+        import ctypes
+        from hiro.cli_support import _start_two_factor_command
+        kernel, native, process = Mock(), Mock(), Mock()
+        kernel.CreateJobObjectW.return_value = 42
+        native.NtResumeProcess.return_value = 0
+        process._handle = 43
+        with patch("hiro.cli_support.os.name", "nt"), patch.object(ctypes, "WinDLL", side_effect=[kernel, native], create=True), patch("hiro.cli_support.subprocess.Popen", return_value=process) as start:
+            returned, cleanup = _start_two_factor_command("helper")
+            self.assertIs(returned, process)
+            self.assertEqual(start.call_args.kwargs["creationflags"], 4)
+            self.assertEqual(start.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            kernel.AssignProcessToJobObject.assert_called_once_with(42, 43)
+            native.NtResumeProcess.assert_called_once_with(43)
+            cleanup()
+            kernel.CloseHandle.assert_called_once_with(42)
+
+    def test_two_factor_command_posix_uses_private_process_group(self):
+        from hiro.cli_support import _start_two_factor_command
+        process = Mock(pid=4242)
+        with patch("hiro.cli_support.os.name", "posix"), patch("hiro.cli_support.signal.SIGKILL", 9, create=True), patch("hiro.cli_support.subprocess.Popen", return_value=process) as start, patch("hiro.cli_support.os.killpg", create=True) as kill:
+            returned, cleanup = _start_two_factor_command("helper")
+            self.assertIs(returned, process)
+            self.assertTrue(start.call_args.kwargs["start_new_session"])
+            self.assertEqual(start.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            cleanup()
+            kill.assert_called_once()
+            self.assertEqual(kill.call_args.args[0], 4242)
+
+    def test_two_factor_command_start_failure_hides_command(self):
+        with patch("hiro.cli_support._start_two_factor_command", side_effect=OSError("private-command 867530")):
+            with self.assertRaises(ConfigError) as caught:
+                two_factor_callback("cmd:private-command")()
+        self.assertNotIn("private-command", str(caught.exception))
+        self.assertNotIn("867530", repr(caught.exception.detail))
+        self.assertTrue(caught.exception.__suppress_context__)
 
     def test_interactive_two_factor_keeps_json_stdout_clean(self):
         with tempfile.TemporaryDirectory() as tmp:
