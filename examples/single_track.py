@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from hiro.errors import HiroError
+from hiro.net import HttpClient
 from hiro.runtime import Runtime
 
 
@@ -27,17 +28,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    runtime = Runtime.create(Path(args.state), store_state=args.store_state)
     try:
-        result = runtime.run(
-            args.url,
-            quality=args.quality,
-            out=args.out,
-            session_path=args.session,
-            cert_path=args.cert,
-            overwrite=args.overwrite,
-        )
-    except HiroError as exc:
+        with HttpClient() as http:
+            runtime = Runtime.create(Path(args.state), store_state=args.store_state, http=http)
+            result = runtime.run(
+                args.url,
+                quality=args.quality,
+                out=args.out,
+                session_path=args.session,
+                cert_path=args.cert,
+                overwrite=args.overwrite,
+            )
+    except (HiroError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, ensure_ascii=False))

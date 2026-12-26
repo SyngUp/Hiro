@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from hiro.errors import HiroError
+from hiro.net import HttpClient
 from hiro.runtime import Runtime
 from hiro.urls import read_batch_file
 
@@ -31,30 +32,31 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    runtime = Runtime.create(Path(args.state), store_state=args.store_state)
     try:
-        if args.batch_file:
-            urls = read_batch_file(args.batch_file)
-            result = runtime.run_batch(
-                urls,
-                quality=args.quality,
-                out=args.out,
-                tracks=args.tracks,
-                concurrency=args.concurrency,
-                session_path=args.session,
-                overwrite=args.overwrite,
-            )
-        else:
-            result = runtime.run(
-                args.url,
-                quality=args.quality,
-                out=args.out,
-                tracks=args.tracks,
-                concurrency=args.concurrency,
-                session_path=args.session,
-                overwrite=args.overwrite,
-            )
-    except HiroError as exc:
+        with HttpClient() as http:
+            runtime = Runtime.create(Path(args.state), store_state=args.store_state, http=http)
+            if args.batch_file:
+                urls = read_batch_file(args.batch_file)
+                result = runtime.run_batch(
+                    urls,
+                    quality=args.quality,
+                    out=args.out,
+                    tracks=args.tracks,
+                    concurrency=args.concurrency,
+                    session_path=args.session,
+                    overwrite=args.overwrite,
+                )
+            else:
+                result = runtime.run(
+                    args.url,
+                    quality=args.quality,
+                    out=args.out,
+                    tracks=args.tracks,
+                    concurrency=args.concurrency,
+                    session_path=args.session,
+                    overwrite=args.overwrite,
+                )
+    except (HiroError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -194,3 +194,61 @@ class ReleaseArtifactsAndExamplesTests(unittest.TestCase):
             self.assertIn('doctor', payload)
             self.assertTrue(payload['session']['exists'])
             self.assertTrue(payload['session']['has_dsid'])
+
+    def test_download_examples_close_http_on_creation_and_run_errors(self) -> None:
+        import runpy
+        from hiro.errors import ConfigError
+
+        for script, argv in [('single_track.py', ['https://example.invalid/song']),
+                             ('album_batch.py', ['--url', 'https://example.invalid/album'])]:
+            example = runpy.run_path(str(REPO / 'examples' / script))['main']
+            for failure in ('create', 'run', 'success'):
+                with self.subTest(script=script, failure=failure):
+                    client = mock.MagicMock()
+                    runtime = mock.Mock()
+                    runtime.run.return_value = {'failed_count': 0}
+                    if failure == 'run':
+                        runtime.run.side_effect = OSError('output directory is not writable')
+                    with mock.patch.dict(example.__globals__, {
+                        'HttpClient': client,
+                        'Runtime': mock.Mock(create=mock.Mock(
+                            side_effect=ConfigError('invalid configuration') if failure == 'create' else None,
+                            return_value=runtime,
+                        )),
+                    }), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(example(argv), 0 if failure == 'success' else 2)
+                    client.return_value.__exit__.assert_called_once()
+
+    def test_session_example_report_strict_and_http_context(self) -> None:
+        import runpy
+
+        example = runpy.run_path(str(REPO / 'examples' / 'session_check.py'))['main']
+        for ready, valid, strict in [(False, False, False), (False, False, True), (True, False, True), (True, True, True)]:
+            with self.subTest(ready=ready, valid=valid, strict=strict):
+                client = mock.MagicMock()
+                with mock.patch.dict(example.__globals__, {
+                    'build_doctor_report': mock.Mock(return_value={}),
+                    'doctor_report_ok': mock.Mock(return_value=ready),
+                    'resolve_session_target': mock.Mock(return_value='synthetic-session.json'),
+                    'summarize_session_file': mock.Mock(return_value={'exists': True}),
+                    'check_session_online': mock.Mock(return_value={'valid': valid}),
+                    'HttpClient': client,
+                }), mock.patch.object(Path, 'is_file', return_value=True), contextlib.redirect_stdout(io.StringIO()):
+                    code = example(['--online'] + (['--strict'] if strict else []))
+                    self.assertEqual(code, 0 if not strict or (ready and valid) else 1)
+                client.return_value.__exit__.assert_called_once()
+
+    def test_session_example_closes_http_when_online_check_raises(self) -> None:
+        import runpy
+
+        example = runpy.run_path(str(REPO / 'examples' / 'session_check.py'))['main']
+        client = mock.MagicMock()
+        with mock.patch.dict(example.__globals__, {
+            'build_doctor_report': mock.Mock(return_value={}),
+            'resolve_session_target': mock.Mock(return_value='synthetic-session.json'),
+            'summarize_session_file': mock.Mock(return_value={'exists': True}),
+            'check_session_online': mock.Mock(side_effect=OSError('offline')),
+            'HttpClient': client,
+        }), mock.patch.object(Path, 'is_file', return_value=True), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(example(['--online']), 2)
+        client.return_value.__exit__.assert_called_once()
