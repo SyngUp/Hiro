@@ -2074,8 +2074,10 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     repair_alac = sub.add_parser("repair-alac", help="Scan an ALAC MP4/M4A file and repair damaged escape frames.")
     repair_alac.add_argument("input", help="ALAC MP4/M4A file to scan or repair.")
     repair_alac.add_argument("--dry-run", action="store_true", help="Report damaged frames without writing any change.")
-    repair_alac.add_argument("-o", "--out", default=None, help="Write the repaired copy here instead of editing the input in place.")
-    repair_alac.add_argument("--overwrite", action="store_true", help="Replace an existing --out file; in-place repair is explicit when --out is omitted.")
+    repair_target = repair_alac.add_mutually_exclusive_group()
+    repair_target.add_argument("-o", "--out", default=None, help="Write the repaired copy here (default: INPUT.repaired with the original extension).")
+    repair_target.add_argument("--in-place", action="store_true", help="Replace the input after preserving a uniquely named .bak copy.")
+    repair_alac.add_argument("--overwrite", action="store_true", help="Replace an existing output copy; the input requires --in-place.")
     repair_alac.add_argument("--order", type=positive_int, default=16, help="Bilateral VAR model order (positive integer, default: 16).")
     repair_alac.add_argument("--half-window", type=positive_int, default=512, help="Context half-window in samples (positive integer, default: 512).")
     repair_alac.add_argument("--no-tag", action="store_true", help="Skip embedding the ----:com.apple.iTunes:AlacBroken diagnostic tag.")
@@ -2160,9 +2162,12 @@ def _repair_alac(args) -> int:
     path = Path(args.input).expanduser()
     if not path.is_file():
         raise ConfigError('input file not found', path=str(path))
-    out = Path(args.out).expanduser() if args.out else path
+    explicit_in_place = bool(getattr(args, 'in_place', False))
+    out = Path(args.out).expanduser() if args.out else (path if explicit_in_place else path.with_name(path.stem + '.repaired' + path.suffix))
     in_place = out.resolve() == path.resolve()
-    if args.out and not in_place:
+    if in_place and not explicit_in_place:
+        raise ConfigError('replacing the input requires --in-place; a backup will be preserved', path=str(path))
+    if not in_place:
         _check_output_target(out, overwrite=args.overwrite)
     scan = scan_alac_file(path)
     summary: dict[str, Any] = {
@@ -2194,11 +2199,32 @@ def _repair_alac(args) -> int:
                         write_alac_broken_tag(staged, alac_broken)
             else:
                 shutil.copyfile(path, staged)
+            if in_place:
+                number = 0
+                while True:
+                    backup = path.with_name(path.name + '.bak' + (f'.{number}' if number else ''))
+                    try:
+                        backup_handle = backup.open('xb')
+                        break
+                    except FileExistsError:
+                        number += 1
+                try:
+                    with path.open('rb') as original, backup_handle:
+                        shutil.copyfileobj(original, backup_handle)
+                        backup_handle.flush()
+                        os.fsync(backup_handle.fileno())
+                except BaseException:
+                    backup.unlink(missing_ok=True)
+                    raise
+                summary['backup'] = str(backup)
             _commit_part(staged, out, overwrite=in_place or args.overwrite)
             summary['output'] = str(out)
         finally:
             staged.unlink(missing_ok=True)
-    emit_action_output(args, summary, _format_repair_alac(summary))
+    text = _format_repair_alac(summary)
+    if summary.get('backup'):
+        text += f"\nOriginal preserved: {summary['backup']}\nRestore by copying that backup over {path}."
+    emit_action_output(args, summary, text)
     return 0
 
 

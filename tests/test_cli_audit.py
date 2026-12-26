@@ -131,6 +131,31 @@ class CliAuditTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), original)
             self.assertFalse(list(Path(tmp).glob('.*.part')))
 
+    def test_repair_defaults_to_copy_and_explicit_in_place_keeps_backup(self):
+        scan = SimpleNamespace(container_kind='mp4', total_frames=2, escape_frames=1, damaged_frames=[1])
+        def repair(source, target, **kwargs):
+            Path(target).write_bytes(b'repaired synthetic content')
+            return SimpleNamespace(repaired_count=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'source.m4a'
+            source.write_bytes(b'original synthetic content')
+            with patch.object(cli, 'scan_alac_file', return_value=scan), patch.object(cli, 'repair_alac_file', side_effect=repair), patch.object(cli, 'format_alac_broken_tag', return_value=''):
+                rc, _, _ = self.invoke(['repair-alac', str(source)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(source.read_bytes(), b'original synthetic content')
+                self.assertEqual(source.with_name('source.repaired.m4a').read_bytes(), b'repaired synthetic content')
+                rc, text, _ = self.invoke(['repair-alac', str(source), '--in-place'])
+                self.assertEqual(rc, 0)
+                self.assertEqual(source.read_bytes(), b'repaired synthetic content')
+                backup = source.with_name('source.m4a.bak')
+                self.assertEqual(backup.read_bytes(), b'original synthetic content')
+                self.assertIn(str(backup), text)
+                self.assertIn('Restore', text)
+                self.assertEqual(self.invoke(['repair-alac', str(source), '-o', str(source), '--overwrite'])[0], 2)
+                self.assertEqual(self.invoke(['repair-alac', str(source), '--in-place'])[0], 0)
+                self.assertEqual(backup.read_bytes(), b'original synthetic content')
+                self.assertTrue(source.with_name('source.m4a.bak.1').is_file())
+
     def test_positive_artwork_and_repair_parameters(self):
         for argv in (['run', 'one', '--artwork-size', '-1'], ['radio', 'ra.1', '--artwork-size', '0'], ['repair-alac', 'one', '--order', '-1'], ['repair-alac', 'one', '--half-window', '0']):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
