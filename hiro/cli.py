@@ -238,6 +238,17 @@ def _classify_result(summary: dict[str, Any], *, require_decode: bool = False) -
     return status
 
 
+def _save_run_report(args, summary: dict[str, Any]) -> None:
+    if summary.get('mode') != 'batch' and summary.get('station_type') != 'tracks' and summary.get('status') != 'cancelled':
+        return
+    from .batch_report import save_batch_report
+    try:
+        summary.update(save_batch_report(summary, directory=getattr(args, 'report_dir', None)))
+    except OSError as error:
+        summary['report_error'] = redact_text(str(error))
+        _log.warning('Could not save the batch report: {}. Keep the displayed results before closing this window.', error)
+
+
 def _result_exit_code(summary: dict[str, Any]) -> int:
     status = summary.get('status') or _classify_result(summary)
     return 130 if status == 'cancelled' else 3 if status in ('verification_failed', 'not_verified') else 1 if status in ('failed', 'partial_success') else 0
@@ -261,6 +272,13 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
     for child in summary.get('succeeded', ()):
         if isinstance(child, dict) and child.get('status') in ('verification_failed', 'not_verified'):
             notes.append(f"{child.get('title') or child.get('adam_id') or child.get('output') or 'item'}: {child['status']}")
+    if summary.get('report_path'):
+        notes.append('Report: ' + str(summary['report_path']))
+    if summary.get('retry_file'):
+        import shlex
+        retry_path = str(summary['retry_file'])
+        retry_arg = "'" + retry_path.replace("'", "''") + "'" if sys.platform == 'win32' else shlex.quote(retry_path)
+        notes.append('Retry failed/not-started items: hiro run --batch-file ' + retry_arg + ' (existing outputs are preserved; use --overwrite only to replace them)')
     return text + ''.join('\n  ' + redact_text(note) for note in notes)
 
 
@@ -1502,6 +1520,7 @@ def _run(args) -> int:
             _log.info('FPS certificate loaded from --cert: {}', cert_loc)
     if isinstance(summary, dict):
         _classify_result(summary, require_decode=bool(getattr(args, 'ffmpeg_verify', False)))
+        _save_run_report(args, summary)
     emit_action_output(args, summary, _format_run_summary(summary) if isinstance(summary, dict) else "run: ok")
     return _result_exit_code(summary) if isinstance(summary, dict) else 0
 
@@ -1613,6 +1632,7 @@ def _radio(args) -> int:
         return 0
     if isinstance(summary, dict):
         _classify_result(summary, require_decode=bool(getattr(args, 'ffmpeg_verify', False)))
+        _save_run_report(args, summary)
     emit_action_output(args, summary, _format_run_summary(summary) if isinstance(summary, dict) else 'radio: ok')
     return _result_exit_code(summary) if isinstance(summary, dict) else 0
 
@@ -1784,6 +1804,7 @@ def _share_radio_options(run: argparse.ArgumentParser, radio: argparse.ArgumentP
             target = copied_groups[id(group)]
         target._add_action(copy.copy(action))
     radio.set_defaults(**{key: value for key, value in run._defaults.items() if key in shared})
+    radio.add_argument('--report-dir', default=None, help='Directory for complete batch reports and retry lists.')
 
 
 def _group_media_help(parser: argparse.ArgumentParser) -> None:
@@ -1863,6 +1884,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
 
     run = sub.add_parser("run", help="Download songs, albums, playlists, artists, videos, or station URLs.")
     run.intermixed_urls = True
+    run.add_argument("--report-dir", default=None, help="Directory for unique full batch reports and failed-item retry lists (default: output/.hiro-reports).")
     run.add_argument("urls", nargs="*", metavar="URL", help="One or more media URLs or isrc:<code>; options may appear between URLs.")
     run.add_argument("--batch-file", default=None, help="Path to a text file with one URL per line (# comments and blank lines ignored).")
     run.add_argument("--tracks", default=None, help="1-based track selection for albums/playlists (e.g. 1,3,5-7).")

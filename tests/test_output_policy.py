@@ -231,6 +231,23 @@ class OutputPolicyTests(unittest.TestCase):
                 self.assertTrue(payload['error']['next_step'])
         self.assertFalse(cli._json_requested(['--json', '--no-json']))
 
+    def test_batch_report_persists_full_failures_and_exact_retry_items(self) -> None:
+        from hiro.batch_report import save_batch_report
+        failures = [{'index': number, 'adam_id': str(number), 'title': f'Item {number}', 'url': f'https://example.invalid/us/album/demo/100?i={number}', 'error': 'HTTP 503 token=synthetic-report-secret', 'key_uri': 'do not persist'} for number in range(1, 9)]
+        summary = {'mode': 'batch', 'total': 9, 'succeeded_count': 1, 'failed_count': 8, 'failed': failures, 'succeeded': [{'title': 'Success', 'url': 'https://example.invalid/us/song/99'}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            first = save_batch_report(summary, directory=tmp)
+            second = save_batch_report(summary, directory=tmp)
+            self.assertNotEqual(first['report_path'], second['report_path'])
+            data = Path(first['report_path']).read_text(encoding='utf-8')
+            self.assertNotIn('synthetic-report-secret', data)
+            self.assertNotIn('key_uri', data)
+            self.assertEqual(len(json.loads(data)['failed']), 8)
+            retries = [line for line in Path(first['retry_file']).read_text(encoding='utf-8').splitlines() if line and not line.startswith('#')]
+            self.assertEqual(len(retries), 8)
+            self.assertNotIn('https://example.invalid/us/song/99', retries)
+            self.assertIn('i=8', retries[-1])
+
     def test_login_summary_omits_credentials_and_includes_guid_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
