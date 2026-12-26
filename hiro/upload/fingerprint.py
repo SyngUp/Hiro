@@ -48,6 +48,8 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, List
 
 from .core import CapabilityError, audio_hash
+from .media import validate_upload_metadata
+from ..errors import ConfigError
 
 FORMAT = "hiro-upload-fingerprint"
 VERSION = 1
@@ -397,6 +399,10 @@ def _validate_document(document: Mapping[str, Any]) -> dict[str, Any]:
             raise FingerprintError("metadata." + key + " 必须为文本。")
     if not metadata["item-name"].strip() or not re.fullmatch(r"[a-z0-9]{1,12}", metadata["format"]):
         raise FingerprintError("metadata 曲名或音频格式无效。")
+    try:
+        result["metadata"] = validate_upload_metadata(metadata)
+    except ConfigError as error:
+        raise FingerprintError(str(error)) from None
     return result
 
 

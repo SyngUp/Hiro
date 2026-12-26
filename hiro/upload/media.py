@@ -405,6 +405,30 @@ def _track_value(value: Any, *, explicit: bool = False) -> int:
     return int(value)
 
 
+def validate_upload_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Validate final declarations before dry runs or any cloud side effects."""
+    result = dict(metadata)
+    for key in ('item-name', 'artist-name', 'playlist-name', 'album-artist'):
+        value = result.get(key, '')
+        if not isinstance(value, str) or any(ord(char) < 32 for char in value):
+            raise ConfigError('Upload metadata field must be text without control characters', field=key)
+        result[key] = value.strip()
+    if not result['item-name']:
+        raise ConfigError('Upload title must not be empty', field='item-name')
+    for key, width, minimum in (('duration', 4, 1), ('size', 4, 1), ('sample-rate', 4, 1),
+                                ('bit-rate', 2, 0), ('track-number', 2, 0), ('track-count', 2, 0),
+                                ('audio-codec', 4, 0), ('audio-codec-sub-type', 4, 0)):
+        value = result.get(key, 0)
+        if type(value) is not int or not minimum <= value < (1 << (width * 8)):
+            raise ConfigError('Upload metadata numeric field is out of range', field=key)
+        result[key] = value
+    if result['track-count'] and result['track-number'] > result['track-count']:
+        raise ConfigError('Track number must not exceed track count', field='track-number')
+    if 'year' in result and (type(result['year']) is not int or not 1000 <= result['year'] <= 9999):
+        raise ConfigError('Year must be a four-digit positive year', field='year')
+    return result
+
+
 def _metadata(source: Path, path: Path, info: _AudioInfo, tags: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
     def text(key: str, default: str = '') -> str:
         value = overrides[key] if overrides[key] is not None else tags.get(key)
@@ -412,7 +436,7 @@ def _metadata(source: Path, path: Path, info: _AudioInfo, tags: dict[str, Any], 
             return default
         if not isinstance(value, str):
             raise ConfigError('Title, artist, album, and album artist must be text.')
-        return value.strip() or default
+        return value.strip() if overrides[key] is not None else (value.strip() or default)
 
     track_number = _track_value(overrides['track_number'] if overrides['track_number'] is not None else tags.get('track_number'), explicit=overrides['track_number'] is not None)
     track_count = _track_value(overrides['track_count'] if overrides['track_count'] is not None else tags.get('track_count'), explicit=overrides['track_count'] is not None)
@@ -438,7 +462,7 @@ def _metadata(source: Path, path: Path, info: _AudioInfo, tags: dict[str, Any], 
         raise ConfigError('Year must be a four-digit positive year.')
     if match is not None and int(match[1]) > 0:
         metadata['year'] = int(match[1])
-    return metadata
+    return validate_upload_metadata(metadata)
 
 
 def _convert(source: Path, destination: Path, bitrate: int) -> None:

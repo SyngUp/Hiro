@@ -30,7 +30,7 @@ from ..log import get_logger, redact_text
 from ..net import Clock, HttpClient
 from .constants import DESKTOP_PLATFORM, DESKTOP_USER_AGENT, DESKTOP_VERSION
 from .core import CapabilityError, TrackMedia, WorkLoop, audio_hash
-from .media import prepare_audio
+from .media import prepare_audio, validate_upload_metadata
 from .protocol import LibraryError, field, find_item, integer, metadata_item, number, parse_dmap, tlv
 from .verify import MediaVerificationError
 
@@ -442,6 +442,7 @@ class CloudLibrary:
 
     def upload_one(self, path, metadata, *, identity_hash, provider=None, document=None):
         """Add or reuse one track and return transfer and verification results."""
+        validate_upload_metadata(metadata)
         self.deadline = time.monotonic() + self.options.deadline
         self.item_start_bytes, self.item_start_puts = self.uploaded_bytes, self.blob_requests
         self.item_result = {"stage": "lookup", "work_completed": False, "library_verified": False, "media_verified": False}
@@ -547,6 +548,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                     for option, key in (("title", "item-name"), ("artist", "artist-name"), ("album", "playlist-name"), ("album_artist", "album-artist"), ("track_number", "track-number"), ("track_count", "track-count"), ("year", "year")):
                         if getattr(options, option) is not None:
                             metadata[key] = getattr(options, option)
+                    metadata = validate_upload_metadata(metadata)
                     item.update({"title": metadata["item-name"], "transcoded": False, "prepared": metadata, "fingerprint_bytes": document["bytes"]})
                     if not dry_run:
                         if client is None:
@@ -558,6 +560,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                         item.update(client.upload_one(Path(document["source"]), metadata, identity_hash=document["source_sha256"], provider=provider, document=document))
                 else:
                     with prepare_audio(source, title=options.title, artist=options.artist, album=options.album, album_artist=options.album_artist, track_number=options.track_number, track_count=options.track_count, year=options.year, transcode=options.transcode, bitrate=options.bitrate) as prepared, _stable_audio(prepared.path) as frozen:
+                        validate_upload_metadata(prepared.metadata)
                         item.update({"title": prepared.metadata["item-name"], "transcoded": prepared.transcoded, "prepared": prepared.metadata})
                         provider = None
                         if options.mode == "auto":
