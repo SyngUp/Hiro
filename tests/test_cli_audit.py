@@ -258,7 +258,7 @@ class CliAuditTests(unittest.TestCase):
             cli.build_parser().parse_args(['classic', 'media-d80', '--show', '--set', 'seed.bin'])
 
     def test_radio_receives_all_shared_output_flags(self):
-        run_radio = Mock(return_value={})
+        run_radio = Mock(return_value={'ffmpeg_verified': True})
         with patch.object(Runtime, 'create', return_value=SimpleNamespace(run_radio=run_radio)):
             rc, _, _ = self.invoke(['radio', 'ra.1', '--no-embed-lyrics', '--no-sidecars', '--lyrics-format', 'karaoke', '--ffmpeg-verify', '--no-fsync', '--song-concurrency', '2'])
         self.assertEqual(rc, 0)
@@ -269,6 +269,15 @@ class CliAuditTests(unittest.TestCase):
         self.assertTrue(kwargs['ffmpeg_verify'])
         self.assertFalse(kwargs['fsync'])
         self.assertEqual(kwargs['song_concurrency'], 2)
+
+    def test_radio_strict_verification_requires_an_explicit_success_result(self):
+        for verified, expected in ((False, 'verification_failed'), (None, 'not_verified')):
+            with self.subTest(verified=verified):
+                run_radio = Mock(return_value={'ffmpeg_verified': verified})
+                with patch.object(Runtime, 'create', return_value=SimpleNamespace(run_radio=run_radio)):
+                    rc, out, _ = self.invoke(['radio', 'ra.1', '--ffmpeg-verify', '--json'])
+                self.assertEqual(rc, 3)
+                self.assertEqual(json.loads(out)['status'], expected)
 
     def test_run_station_quality_matches_radio_without_overriding_explicit_quality(self):
         for flags, quality in (([], 'auto'), (['--quality', 'alac'], 'alac')):
