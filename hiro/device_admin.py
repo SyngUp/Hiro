@@ -1021,14 +1021,17 @@ def import_device_dir(
 
 
 def list_device_backups(device_dir: Path | str) -> list[Path]:
-    """List profile backups oldest first, ordering collision suffixes numerically."""
+    """List profile and sibling directory backups oldest first."""
     directory = Path(device_dir).expanduser()
     def key(path: Path):
-        match = re.fullmatch(r"device\.json\.bak-(\d{8})[-_](\d{6})(?:-(\d+))?", path.name)
+        match = re.search(r"(?:\.bak-|\.removed-|\.replaced-)(\d{8})[-_](\d{6})(?:-(\d+))?$", path.name)
         if match:
             return match[1] + match[2], int(match[3] or 0), path.name
         return "", 0, path.name
-    return sorted((p for p in directory.glob(DEVICE_FILE + ".bak-*") if p.is_file()), key=key)
+    backups = [p for p in directory.glob(DEVICE_FILE + ".bak-*") if p.is_file()]
+    for marker in (REMOVED_MARKER, REPLACED_MARKER):
+        backups.extend(p for p in directory.parent.glob(directory.name + marker + "*") if p.is_dir())
+    return sorted(backups, key=key)
 
 
 def restore_device_backup(device_dir: Path | str, *, source: str | None = None) -> dict:
@@ -1037,14 +1040,19 @@ def restore_device_backup(device_dir: Path | str, *, source: str | None = None) 
     if source:
         candidate = Path(source).expanduser()
         if not candidate.is_absolute() and candidate.parent == Path("."):
-            candidate = directory / candidate
+            sibling = directory.parent / candidate
+            candidate = sibling if sibling.is_dir() else directory / candidate
     else:
         backups = list_device_backups(directory)
         if not backups:
             raise ConfigError(f"no {DEVICE_FILE} backup found under {directory}; use --from <backup> to select a file")
         candidate = backups[-1]
-    if not candidate.is_file():
+    if candidate.is_dir():
+        return _restore_directory_backup(directory, candidate)
+    if not candidate.exists():
         raise ConfigError(f"device backup does not exist: {candidate}")
+    if not candidate.is_file():
+        raise ConfigError(f"device backup must be a profile file or directory: {candidate}")
     if candidate.resolve() == (directory / DEVICE_FILE).resolve():
         raise ConfigError("--from must select a backup, not the current device.json")
     # Validate independently before preparing or changing the target directory.
@@ -1055,6 +1063,7 @@ def restore_device_backup(device_dir: Path | str, *, source: str | None = None) 
         if not check["ok"]:
             raise ConfigError("device backup is invalid: " + "; ".join(check["errors"]))
     saved_backup = None
+    cleared = sorted(name for name in SESSION_FILES | ACCOUNT_MATERIAL_FILES if (directory / name).exists())
     with staged_device_directory(directory, overwrite=True, keep_backup=True, clear_identity=False) as (stage, transaction):
         shutil.copy2(candidate, stage / DEVICE_FILE)
         for name in SESSION_FILES | ACCOUNT_MATERIAL_FILES:
@@ -1071,6 +1080,32 @@ def restore_device_backup(device_dir: Path | str, *, source: str | None = None) 
         "restored": str(directory / DEVICE_FILE), "from": candidate.name,
         "state": str(directory), "backup": saved_backup,
         "directory_backup": transaction.get("backup"),
+        "backup_type": "profile", "scope": "device.json",
+        "cleared_files": cleared, "requires_login": True,
+    }
+
+
+def _restore_directory_backup(directory: Path, candidate: Path) -> dict:
+    """Restore a directory snapshot through the existing staged swap transaction."""
+    target, source = directory.resolve(), candidate.resolve()
+    if target == source or target in source.parents or source in target.parents:
+        raise ConfigError("directory backup must be separate from the target directory")
+    if candidate.is_symlink() or any(p.is_symlink() for p in candidate.rglob("*")):
+        raise ConfigError("directory backup must not contain symbolic links")
+    check = verify_device(candidate)
+    if not check["ok"]:
+        raise ConfigError("device directory backup is invalid: " + "; ".join(check["errors"]))
+    cleared = sorted(name for name in SESSION_FILES | ACCOUNT_MATERIAL_FILES if (candidate / name).exists())
+    with staged_device_directory(directory, overwrite=True, keep_backup=True, clear_identity=False) as (stage, transaction):
+        shutil.rmtree(stage)
+        shutil.copytree(candidate, stage)
+        for name in SESSION_FILES | ACCOUNT_MATERIAL_FILES:
+            (stage / name).unlink(missing_ok=True)
+    return {
+        "restored": str(directory), "from": str(candidate), "state": str(directory),
+        "backup": None, "directory_backup": transaction.get("backup"),
+        "backup_type": "directory", "scope": "directory (sessions and account materials cleared)",
+        "cleared_files": cleared, "requires_login": True,
     }
 
 

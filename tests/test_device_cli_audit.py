@@ -19,6 +19,7 @@ from hiro.device_admin import (
     list_devices,
     parse_remove_slot_response,
     remove_remote_device_slot,
+    remove_device,
     restore_device_backup,
     show_device,
     verify_device,
@@ -234,6 +235,81 @@ class DeviceVerifyAuditTests(unittest.TestCase):
 
 
 class DeviceRestoreAndNewAuditTests(unittest.TestCase):
+    def test_directory_backup_remove_list_restore_and_undo(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("hiro.device_admin.verify_device", return_value={"ok": True}):
+            target = Path(tmp) / "device with spaces"
+            target.mkdir()
+            (target / "device.json").write_text("synthetic profile", encoding="utf-8")
+            (target / "notes.txt").write_text("original", encoding="utf-8")
+            (target / "session.json").write_text("synthetic session", encoding="utf-8")
+            for name in ACCOUNT_MATERIAL_FILES:
+                (target / name).write_text("synthetic account material", encoding="utf-8")
+            removed = remove_device(target, yes=True)
+            backup = Path(removed["backup"])
+            before = _snapshot(backup)
+            rc, output = _run("device", "restore-backup", str(target), "--list")
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(output)["backup_details"][0]["type"], "directory")
+            restored = restore_device_backup(target)
+            self.assertEqual(restored["backup_type"], "directory")
+            self.assertEqual(restored["cleared_files"], sorted({"session.json"} | ACCOUNT_MATERIAL_FILES))
+            self.assertEqual((target / "notes.txt").read_text(), "original")
+            self.assertFalse((target / "session.json").exists())
+            self.assertEqual(_snapshot(backup), before)
+            (target / "notes.txt").write_text("current", encoding="utf-8")
+            (target / "current-only.txt").write_text("keep in backup", encoding="utf-8")
+            current = _snapshot(target)
+            restored = restore_device_backup(target, source=backup.name)
+            self.assertEqual(_snapshot(Path(restored["directory_backup"])), current)
+            self.assertFalse((target / "current-only.txt").exists())
+            undo = restore_device_backup(target, source=restored["directory_backup"])
+            self.assertEqual(_snapshot(target), current)
+            self.assertTrue(Path(undo["directory_backup"]).is_dir())
+
+    def test_directory_restore_swap_failure_preserves_target_and_source(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("hiro.device_admin.verify_device", return_value={"ok": True}):
+            target, source = Path(tmp) / "target", Path(tmp) / "target.removed-20260101-000000"
+            for directory in (target, source):
+                directory.mkdir()
+                (directory / "device.json").write_text(directory.name, encoding="utf-8")
+            before, snapshot = _snapshot(target), _snapshot(source)
+            real_rename = Path.rename
+            def fail_swap(path, destination):
+                if path.name == "state" and ".stage-" in str(path.parent):
+                    raise OSError("injected swap failure")
+                return real_rename(path, destination)
+            with patch.object(Path, "rename", fail_swap), self.assertRaises(OSError):
+                restore_device_backup(target, source=str(source))
+            self.assertEqual(_snapshot(target), before)
+            self.assertEqual(_snapshot(source), snapshot)
+
+    def test_invalid_directory_backup_is_reported_without_changing_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, source = Path(tmp) / "target", Path(tmp) / "target.removed-20260101-000000"
+            target.mkdir()
+            (target / "notes.txt").write_text("preserve", encoding="utf-8")
+            source.mkdir()
+            before = _snapshot(target)
+            with self.assertRaisesRegex(ConfigError, "directory backup is invalid"):
+                restore_device_backup(target, source=str(source))
+            self.assertEqual(_snapshot(target), before)
+
+    def test_restore_text_names_full_backup_cleared_files_and_next_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            _create_hiro_device_dir(target)
+            profile = (target / "device.json").read_bytes()
+            (target / "device.json.bak-20260101-000000").write_bytes(profile)
+            (target / "session.json").write_text("synthetic session", encoding="utf-8")
+            rc, output = _run("device", "restore-backup", str(target))
+            self.assertEqual(rc, 0)
+            self.assertIn(".replaced-", output)
+            self.assertIn("sessions/account materials cleared: session.json", output)
+            self.assertIn("hiro login", output)
+            self.assertIn("--session-out", output)
+            self.assertIn("--store-state", output)
+            self.assertIn("type=profile", output)
+
     def test_restore_sorts_numeric_suffixes_lists_and_selects_explicit_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)

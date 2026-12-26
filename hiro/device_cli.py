@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 from pathlib import Path
+import shlex
 
 from .cli_support import TWO_FACTOR_HELP, positive_int, read_password_file, two_factor_callback, validate_net_options
 from .device_admin import (
@@ -27,9 +29,22 @@ from .errors import ConfigError
 from .log import emit_action_output, get_logger
 from .query_output import emit_query_output
 from .runtime import Runtime
+from .session import build_relogin_command
 
 DEFAULT_STATE = Path("state")
 _log = get_logger("device")
+
+def _backup_recovery(result: dict, target: Path | str) -> str:
+    backup = result.get("directory_backup") or result.get("backup")
+    if not backup:
+        return ""
+    # Reuse the platform-specific quoting of path arguments.
+    quote = (lambda value: "'" + str(value).replace("'", "''") + "'") if os.name == "nt" else lambda value: shlex.quote(str(value))
+    command = f"hiro device restore-backup {quote(target)} --from {quote(backup)}"
+    result["restore_command"] = command
+    result["backup_type"] = result.get("backup_type", "directory")
+    result["backup_scope"] = "complete directory snapshot"
+    return f" | directory backup={backup} (complete snapshot) | undo: {command}"
 
 def _resolve_target(args) -> str:
     explicit = getattr(args, "directory", None)
@@ -62,10 +77,11 @@ def _device_new(args) -> int:
     }
     guid_shape = classify_guid_shape(profile.guid)
     guid_preview = _mask_identifier(profile.guid)
+    recovery = _backup_recovery(payload, target)
     emit_action_output(
         args,
         payload,
-        f"device new: state={target} | storefront={profile.storefront} | android_id={profile.android_id} | guid={guid_shape} ({guid_preview}) | backup={transaction.get('backup') or 'none'}",
+        f"device new: state={target} | storefront={profile.storefront} | android_id={profile.android_id} | guid={guid_shape} ({guid_preview}) | backup={transaction.get('backup') or 'none'}{recovery}",
     )
     return 0
 
@@ -77,10 +93,11 @@ def _device_import(args) -> int:
         storefront=args.storefront,
         overwrite=getattr(args, "overwrite", False),
     )
+    recovery = _backup_recovery(result, args.state)
     emit_action_output(
         args,
         result,
-        f"device import: state={result.get('state')} | layout={result.get('source_layout')} | storefront={result.get('storefront')} | profile={result.get('profile')} | guid={result.get('guid_shape')} | verified={'yes' if result.get('verified') else 'no'} | backup={result.get('backup') or 'none'}",
+        f"device import: state={result.get('state')} | layout={result.get('source_layout')} | storefront={result.get('storefront')} | profile={result.get('profile')} | guid={result.get('guid_shape')} | verified={'yes' if result.get('verified') else 'no'} | backup={result.get('backup') or 'none'}{recovery}",
     )
     return 0
 
@@ -124,10 +141,11 @@ def _device_export(args) -> int:
 
 def _device_remove(args) -> int:
     result = remove_device(_resolve_target(args), yes=getattr(args, "yes", False))
+    recovery = _backup_recovery(result, _resolve_target(args))
     emit_action_output(
         args,
         result,
-        f"device remove: removed={result.get('removed')} | backup={result.get('backup')} | files={result.get('files_backed_up')}",
+        f"device remove: removed={result.get('removed')} | backup={result.get('backup')} | files={result.get('files_backed_up')}{recovery}",
     )
     return 0
 
@@ -135,10 +153,14 @@ def _device_restore_backup(args) -> int:
     directory = Path(_resolve_target(args)).expanduser()
     if args.list:
         backups = list_device_backups(directory)
-        emit_query_output(args, {"state": str(directory), "backups": [str(p) for p in reversed(backups)], "count": len(backups)})
+        emit_query_output(args, {"state": str(directory), "backups": [str(p) for p in reversed(backups)], "count": len(backups),
+                    "backup_details": [{"path": str(p), "type": "directory" if p.is_dir() else "profile",
+                                        "scope": "complete directory snapshot" if p.is_dir() else "device.json only"} for p in reversed(backups)]})
         return 0
     payload = restore_device_backup(directory, source=args.source)
-    emit_action_output(args, payload, f"device restore-backup: restored {payload['restored']} from {payload['from']} | backup={payload['backup'] or 'none'}")
+    recovery = _backup_recovery(payload, directory)
+    payload["next_command"] = build_relogin_command(state=directory, store_state=directory, session_path=directory / "session.json")
+    emit_action_output(args, payload, f"device restore-backup: restored {payload['restored']} from {payload['from']} | type={payload['backup_type']} | scope={payload['scope']} | sessions/account materials cleared: {', '.join(payload['cleared_files']) or 'none present'}{recovery} | next: {payload['next_command']}")
     return 0
 
 def register_device_commands(
@@ -217,12 +239,12 @@ def register_device_commands(
 
     device_restore = device_sub.add_parser(
         "restore-backup",
-        help="Restore a validated device.json backup, back up the current profile, and clear saved sessions.",
+        help="Restore a profile or full directory backup, preserve the current directory, and clear sessions/account materials before relogin.",
     )
     device_restore.add_argument("directory", nargs="?", default=None, help="Optional device directory.")
     device_restore.add_argument("--state", default=state_default, help="Default device directory.")
     restore_mode = device_restore.add_mutually_exclusive_group()
-    restore_mode.add_argument("--from", dest="source", metavar="BACKUP", help="Backup path or filename under the device directory (default: newest timestamp and numeric suffix).")
+    restore_mode.add_argument("--from", dest="source", metavar="BACKUP", help="Profile backup file or sibling .removed-/.replaced- directory (default: newest timestamp and numeric suffix).")
     restore_mode.add_argument("--list", action="store_true", help="List available backups newest first without restoring.")
     device_restore.set_defaults(func=_device_restore_backup)
 
