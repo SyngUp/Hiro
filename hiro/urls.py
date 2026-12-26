@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from string import Formatter
@@ -46,8 +47,11 @@ _INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _WHITESPACE_RE = re.compile(r'\s+')
 _WINDOWS_RESERVED_NAMES = frozenset({
     'CON', 'PRN', 'AUX', 'NUL',
+    'CONIN$', 'CONOUT$',
     *(f'COM{i}' for i in range(1, 10)),
     *(f'LPT{i}' for i in range(1, 10)),
+    *(f'COM{i}' for i in '\u00b9\u00b2\u00b3'),
+    *(f'LPT{i}' for i in '\u00b9\u00b2\u00b3'),
 })
 
 PATH_RE = re.compile(r'^/([a-zA-Z-]{2,10})?/?([a-z-]+)/(?:[^/]+/)?([A-Za-z0-9._-]+)/?$')
@@ -437,15 +441,48 @@ def validate_disc_dir_template(template: str) -> str:
     return cleaned
 
 
-def sanitize_filename(value: str, *, max_length: int = 180) -> str:
+def sanitize_filename(value: str, *, max_length: int = 180, reserve: int = 64) -> str:
     """Sanitize a filename stem for safe cross-platform (Windows/POSIX) use."""
     cleaned = _INVALID_FILENAME_RE.sub('_', str(value or ''))
+    cleaned = re.sub(r'[\ud800-\udfff]', '_', cleaned)
     cleaned = _WHITESPACE_RE.sub(' ', cleaned).strip().rstrip('. ')
-    if len(cleaned) > max_length:
-        cleaned = cleaned[:max_length].rstrip('. ')
-    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
-        cleaned = cleaned + '_'
-    return cleaned
+    first, dot, rest = cleaned.partition('.')
+    if first.rstrip(' ').upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = first.rstrip(' ') + '_' + (dot + rest if dot else '')
+    budget = 255 - reserve
+    if max_length < 1 or budget < 16:
+        raise ConfigError('filename suffix leaves insufficient space for a safe name')
+    byte_count = len(cleaned.encode('utf-8'))
+    unit_count = len(cleaned.encode('utf-16-le')) // 2
+    if len(cleaned) <= max_length and max(byte_count, unit_count) <= budget:
+        return cleaned
+    marker = '~' + hashlib.sha256(cleaned.encode('utf-8')).hexdigest()[:10]
+    marker = marker[:min(max_length, budget)]
+    prefix = []
+    bytes_left = units_left = budget - len(marker)
+    for char in cleaned:
+        byte_size = len(char.encode('utf-8'))
+        unit_size = len(char.encode('utf-16-le')) // 2
+        if len(prefix) + len(marker) >= max_length or byte_size > bytes_left or unit_size > units_left:
+            break
+        prefix.append(char)
+        bytes_left -= byte_size
+        units_left -= unit_size
+    return ''.join(prefix).rstrip('. ') + marker
+
+
+def fit_filename(stem: str, tail: str) -> str:
+    """Fit a generated stem plus extension/suffix within a portable segment budget."""
+    tail_size = max(len(tail.encode('utf-8')), len(tail.encode('utf-16-le')) // 2)
+    return sanitize_filename(stem, reserve=64 + tail_size) + tail
+
+
+def append_filename_suffix(name: str, extra: str) -> str:
+    """Append a de-duplication suffix while reserving extension and temporary space."""
+    stem, dot, extension = name.rpartition('.')
+    base, extension = (stem, dot + extension) if dot else (name, '')
+    safe_extra = sanitize_filename(extra, max_length=48)
+    return fit_filename(base, ' ' + safe_extra + extension)
 
 
 def template_uses_stream_fields(template: str | None) -> bool:
@@ -1032,4 +1069,4 @@ def format_track_filename(
     stem = sanitize_filename(rendered)
     if not stem:
         stem = sanitize_filename(adam_id) or 'track'
-    return f'{stem}{ext}'
+    return fit_filename(stem, ext)

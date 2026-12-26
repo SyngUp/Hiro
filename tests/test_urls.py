@@ -9,11 +9,53 @@ from hiro.errors import LinkError
 from hiro.errors import ConfigError
 from hiro.urls import read_batch_file
 from hiro.urls import parse_track_ranges, parse_track_selection, select_tracks
+from hiro.urls import sanitize_filename, format_track_filename, append_filename_suffix
 
 BASE = 'https://music.apple.com'
 
 
 class LinkTests(unittest.TestCase):
+    def test_windows_device_names_include_extensions_and_superscripts(self) -> None:
+        for name in ('CON.txt', 'NUL .data', 'com\u00b9.log', 'LPT\u00b2', 'COM\u00b3.txt', 'CONIN$'):
+            with self.subTest(name=name):
+                cleaned = sanitize_filename(name)
+                self.assertNotEqual(cleaned, name)
+                self.assertIn('_', cleaned.split('.')[0])
+        self.assertEqual(sanitize_filename('CON'), 'CON_')
+        self.assertEqual(sanitize_filename('normal.track'), 'normal.track')
+
+    def test_unicode_names_fit_filesystem_and_suffix_budgets_without_collisions(self) -> None:
+        titles = ['\U0001f600' * 180, '\u97f3' * 180, 'x' * 500]
+        with tempfile.TemporaryDirectory() as tmp:
+            for title in titles:
+                first = format_track_filename({'title': title, 'adam_id': '1'}, template='{title}')
+                second = append_filename_suffix(first, '(123456789012345-22)')
+                for name in (first, second):
+                    self.assertLessEqual(len(name.encode('utf-8')), 191)
+                    self.assertLessEqual(len(name.encode('utf-16-le')) // 2, 191)
+                    (Path(tmp) / name).touch()
+                    (Path(tmp) / (name + '.' + 'a' * 58)).touch()
+                self.assertNotEqual(first, second)
+        self.assertNotEqual(sanitize_filename('x' * 500 + 'a'), sanitize_filename('x' * 500 + 'b'))
+
+    def test_duplicate_generated_targets_reserve_temporary_suffix_space(self) -> None:
+        from hiro.live import CatalogTrack
+        from hiro.runtime import _unique_batch_target, _unique_station_target
+        track = CatalogTrack(adam_id='123456789012345', title='\U0001f600' * 180)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            used = set()
+            targets = [_unique_batch_target(root, track, '{title}', used) for _ in range(4)]
+            station_used = set()
+            station_name = format_track_filename({'title': track.title}, template='{title}')
+            targets += [_unique_station_target(root, station_name, 'ra.123456789', station_used) for _ in range(4)]
+            self.assertEqual(len({path.name for path in targets[:4]}), 4)
+            self.assertEqual(len({path.name for path in targets[4:]}), 4)
+            for path in targets:
+                self.assertLessEqual(len(path.name.encode('utf-8')), 191)
+                path.with_name(path.name + '.resume.part').touch()
+
+
     def test_track_selection_validates_actual_bounds_without_expanding(self) -> None:
         self.assertEqual(parse_track_ranges('4,1-2,2-3'), ((1, 4),))
         self.assertEqual(parse_track_selection('1-3,2', total=3), frozenset({1, 2, 3}))

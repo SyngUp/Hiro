@@ -144,6 +144,8 @@ from .urls import (
     DEFAULT_PLAYLIST_DIR_TEMPLATE,
     DEFAULT_PLAYLIST_NAME_TEMPLATE,
     StoreLink,
+    append_filename_suffix,
+    fit_filename,
     format_dir_name,
     format_disc_dir_name,
     format_track_filename,
@@ -3786,7 +3788,7 @@ class Runtime:
                 explicit_tag=explicit_tag, clean_tag=clean_tag,
                 apple_master_tag=apple_master_tag,
             ) if name_template is not None
-            else sanitize_filename(station_info.name or station_info.station_id) + ext
+            else fit_filename(station_info.name or station_info.station_id, ext)
         )
         if out is None or _is_directory_output(out) or used_names is not None:
             target_dir = Path('.') if out is None else Path(out).expanduser()
@@ -5259,14 +5261,13 @@ def _unique_batch_target(
     dir_key = out_dir.as_posix().lower()
     key = f'{dir_key}\x00{name.lower()}'
     if key in used_names:
-        stem, dot, ext = name.rpartition('.')
-        base, suffix = (stem, f'.{ext}') if dot else (name, '')
-        name = f'{base} ({track.adam_id}){suffix}'
+        original_name = name
+        name = append_filename_suffix(original_name, f'({track.adam_id})')
         key = f'{dir_key}\x00{name.lower()}'
         # A playlist can include the very same song more than twice.
         repeat = 2
         while key in used_names:
-            name = f'{base} ({track.adam_id}-{repeat}){suffix}'
+            name = append_filename_suffix(original_name, f'({track.adam_id}-{repeat})')
             key = f'{dir_key}\x00{name.lower()}'
             repeat += 1
     used_names.add(key)
@@ -5282,11 +5283,10 @@ def _unique_station_target(
     name = default_name
     key = name.lower()
     if key in used_names:
-        stem, dot, ext = name.rpartition('.')
-        candidate = f'{stem} ({station_id}).{ext}' if dot else f'{name} ({station_id})'
+        candidate = append_filename_suffix(name, f'({station_id})')
         suffix_idx = 2
         while candidate.lower() in used_names:
-            candidate = f'{stem} ({station_id}-{suffix_idx}).{ext}' if dot else f'{name} ({station_id}-{suffix_idx})'
+            candidate = append_filename_suffix(name, f'({station_id}-{suffix_idx})')
             suffix_idx += 1
         name = candidate
         key = name.lower()
