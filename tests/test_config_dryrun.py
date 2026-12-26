@@ -617,14 +617,14 @@ class DryRunAndListVariantsTests(unittest.TestCase):
             target.write_text('original', encoding='utf-8')
             runtime = _make_fake_runtime(state, _InspectWorld())
             output = io.StringIO()
-            with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
-                rc = cli.main(['--no-config', 'run', 'https://music.apple.com/us/album/demo/999', '--tracks', '1', '--state', str(state), '-o', str(target), '--dry-run'])
+            with patch.object(Runtime, 'create', return_value=runtime) as create, contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(['--no-config', '--json', 'run', 'https://music.apple.com/us/album/demo/999', '--tracks', '1', '--state', str(state), '--output-dir', str(target), '--dry-run'])
             payload = json.loads(output.getvalue())
-            self.assertEqual(rc, 1)
-            self.assertEqual(payload['total'], 1)
-            self.assertEqual(payload['planned_count'], 0)
-            self.assertEqual(payload['failed_count'], 1)
-            self.assertEqual(payload['failed'][0]['reason'], 'parent_is_not_directory')
+            self.assertEqual(rc, 2)
+            self.assertEqual(payload['status'], 'failed')
+            self.assertIn('directory', payload['error']['message'])
+            self.assertIn('existing file', payload['error']['message'])
+            create.assert_not_called()
             self.assertEqual(target.read_text(), 'original')
 
     def test_output_choices_match_dry_run_and_explain_final_interpretation(self) -> None:
