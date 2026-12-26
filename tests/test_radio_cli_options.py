@@ -83,6 +83,25 @@ class RadioOutputOptionsTests(unittest.TestCase):
             self.assertEqual(dry['planned_output'], result['output'])
             self.assertIn('ra.123 - Test Station.m4a', result['output'])
 
+    def test_stream_subtitle_failure_marks_partial_and_preserves_av(self):
+        def record(*args, **kwargs):
+            target = Path(args[5])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('synthetic output', encoding='utf-8')
+            return {
+                'output': str(target), 'bytes': 16, 'is_vod': False,
+                'duration_requested': 30.0, 'duration_recorded': 30.0,
+                'segments_recorded': 2, 'key_uris': [], 'key_rotations': 0, 'polls': 1,
+                'subtitles': [{'status': 'failed', 'language': 'en', 'error': 'subtitle unavailable'}],
+            }
+        with tempfile.TemporaryDirectory() as root, self.station_runtime(root, streaming=True) as (rt, _ctx):
+            with patch('hiro.runtime.record_radio_stream', side_effect=record):
+                result = rt.run_radio('ra.123', out=root, embed_artwork=False, alac_repair=False)
+            self.assertEqual(result['status'], 'partial_success')
+            self.assertEqual(result['subtitle_failed_count'], 1)
+            self.assertIn('subtitle unavailable', result['warnings'][0])
+            self.assertEqual(Path(result['output']).read_text(encoding='utf-8'), 'synthetic output')
+
     def test_run_station_forwards_independent_output_destinations(self):
         outputs = MediaOutputs(embed_lyrics=False, embed_artwork=False)
         options = dict(

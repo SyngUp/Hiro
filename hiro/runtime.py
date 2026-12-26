@@ -3979,6 +3979,7 @@ class Runtime:
                     'name': rendition.name,
                     'default': rendition.default,
                     'forced': rendition.forced,
+                    'characteristics': rendition.characteristics,
                 })
 
         if resolved.is_dual_track:
@@ -4054,6 +4055,11 @@ class Runtime:
         playlist_path = _write_batch_playlist(
             target.parent, [{'output': str(target), 'title': station_info.name}], ctx,
         )
+        subtitle_failures = [item for item in rec.get('subtitles', []) if item.get('error') or item.get('status') == 'failed']
+        subtitle_warnings = [
+            f"subtitle track {item.get('track_index', index)} ({item.get('language') or 'und'}): {item.get('error') or 'write failed'}"
+            for index, item in enumerate(subtitle_failures, 1)
+        ]
         rec['bytes'] = target.stat().st_size
         actual_info = inspect_mp4_artifact(target)
         _log.info(
@@ -4091,13 +4097,16 @@ class Runtime:
             'polls': rec['polls'],
             'subtitles': rec.get('subtitles', []),
             'subtitles_mode': subtitles_mode,
+            'subtitle_failed_count': len(subtitle_failures),
+            'status': 'partial_success' if subtitle_failures else 'success',
+            'warnings': subtitle_warnings,
             'metadata_applied': bool(embed_metadata),
             'artwork_embedded': artwork_embedded,
             'artwork_sidecar': artwork_sidecar,
             'playlist': playlist_path,
             'alac_repair': alac_report,
             'faststart': bool(faststart),
-            'verification': {'actual': actual_info, 'warnings': []},
+            'verification': {'actual': actual_info, 'warnings': subtitle_warnings},
             'precheck': ctx.get('precheck'),
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],

@@ -222,7 +222,51 @@ class DownloadTests(unittest.TestCase):
             ]
             res = self._run(tmp, PLAYLIST_PLAIN.encode(), tracks)
             names = sorted(Path(r["output"]).name for r in res)
-            self.assertEqual(names, ["episode.de.vtt", "episode.en.vtt"])
+            self.assertEqual(names, ["episode.de.track.subtitle.2.vtt", "episode.en.track.subtitle.1.vtt"])
+
+    def test_same_language_tracks_have_unique_typed_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tracks = [
+                {'url': 'u', 'language': 'en', 'name': 'English'},
+                {'url': 'u', 'language': 'en', 'name': 'English', 'forced': True},
+                {'url': 'u', 'language': 'en', 'name': 'English', 'characteristics': 'describes-music-and-sound'},
+            ]
+            results = self._run(Path(d), PLAYLIST_PLAIN.encode(), tracks)
+            self.assertEqual(len({item['output'] for item in results}), 3)
+            self.assertEqual([item['kind'] for item in results], ['subtitle', 'forced', 'sdh'])
+            self.assertTrue(all(item['status'] == 'written' for item in results))
+
+    def test_atomic_subtitle_failure_preserves_old_file_and_cleans_own_part(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / 'episode.vtt'
+            target.write_text('custom subtitle', encoding='utf-8')
+            for error in (OSError('disk full'), KeyboardInterrupt()):
+                with self.subTest(error=type(error).__name__), patch('hiro.radio.os.fsync', side_effect=error):
+                    with self.assertRaises(type(error)):
+                        radio._write_subtitle_atomic(target, 'WEBVTT\n\nnew', overwrite=True)
+                self.assertEqual(target.read_text(encoding='utf-8'), 'custom subtitle')
+                self.assertEqual(list(Path(d).glob('*.part')), [])
+
+    def test_subtitle_keep_existing_and_no_replace_race(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            target = Path(d) / 'episode.vtt'
+            target.write_text('custom subtitle', encoding='utf-8')
+            def no_http(*args):
+                raise AssertionError('existing subtitle should not be fetched')
+            result = radio.download_radio_subtitles(no_http, [{'url': 'u'}], Path(d) / 'episode.mp4')
+            self.assertEqual(result[0]['status'], 'kept_existing')
+            self.assertEqual(result[0]['output'], str(target))
+            with self.assertRaises(Exception):
+                radio._write_subtitle_atomic(target, 'replacement', overwrite=False)
+            self.assertEqual(target.read_text(encoding='utf-8'), 'custom subtitle')
+            self.assertEqual(list(Path(d).glob('*.part')), [])
+
+    def test_failed_subtitle_returns_failure_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            with patch('hiro.radio._fetch_range_with_retry', side_effect=OSError('disk full')):
+                results = radio.download_radio_subtitles(_http_for_playlist(PLAYLIST_PLAIN.encode()), [{'url': 'u'}], Path(d) / 'episode.mp4')
+            self.assertEqual(results[0]['status'], 'failed')
+            self.assertIn('disk full', results[0]['error'])
 
     def test_off_mode_returns_empty(self) -> None:
         with tempfile.TemporaryDirectory() as d:

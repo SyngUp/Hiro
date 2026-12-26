@@ -1664,11 +1664,29 @@ def merge_webvtt_segments(
     return "WEBVTT\n\n" + body + ("\n" if body else "")
 
 
-def _subtitle_output_path(target, language: str, index: int, total: int):
+def _subtitle_output_path(target, language: str, index: int, total: int, *, track_id: str = "", kind: str = "subtitle"):
     base = Path(target)
     stem_path = base.with_suffix("") if base.suffix else base
-    suffix = (f".{language}" if language else f".{index}") if total > 1 else ""
+    def component(value: str, fallback: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-_")[:40] or fallback
+    suffix = ""
+    if total > 1:
+        suffix = f".{component(language, 'und')}.{component(track_id, 'track')}.{component(kind, 'subtitle')}.{index}"
     return stem_path.with_name(f"{stem_path.name}{suffix}.vtt")
+
+
+def _write_subtitle_atomic(target: Path, text: str, *, overwrite: bool) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".hiro-subtitle-", suffix=".part", dir=target.parent)
+    part = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _commit_part(part, target, overwrite=overwrite)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def download_radio_subtitles(
@@ -1714,7 +1732,15 @@ def download_radio_subtitles(
     for position, track in enumerate(tracks, 1):
         url = str(track.get("url") or track.get("uri") or "")
         language = str(track.get("language") or "").strip()
+        track_id = str(track.get("id") or track.get("name") or "")
+        characteristics = str(track.get("characteristics") or "").lower()
+        kind = "forced" if track.get("forced") else "sdh" if "describes" in characteristics or "sdh" in characteristics else "subtitle"
+        out_path = _subtitle_output_path(target, language, position, total, track_id=track_id, kind=kind)
         entry: dict[str, Any] = {
+            "track_index": position,
+            "track_id": track_id,
+            "kind": kind,
+            "status": "failed",
             "language": language,
             "name": str(track.get("name") or ""),
             "default": bool(track.get("default")),
@@ -1724,6 +1750,10 @@ def download_radio_subtitles(
             "embed_fallback": requested == "embed",
         }
         try:
+            if out_path.is_file() and not overwrite:
+                entry.update(status="kept_existing", output=str(out_path), bytes=out_path.stat().st_size)
+                results.append(entry)
+                continue
             response = http(url, b"", request_headers, "GET")
             if response.status != 200:
                 raise PlaylistError(f"subtitle media playlist HTTP {response.status}", status=response.status)
@@ -1782,11 +1812,9 @@ def download_radio_subtitles(
                 media_base_pts_90k=resolved_base_pts,
                 max_duration=max_duration,
             )
-            out_path = _subtitle_output_path(target, language, position, total)
-            if out_path.exists() and not overwrite:
-                raise MediaError("subtitle sidecar already exists", path=str(out_path))
-            out_path.write_text(merged, encoding="utf-8")
+            _write_subtitle_atomic(out_path, merged, overwrite=overwrite)
             entry.update({
+                "status": "written",
                 "output": str(out_path),
                 "bytes": out_path.stat().st_size,
                 "segments": len(selected_segs),
