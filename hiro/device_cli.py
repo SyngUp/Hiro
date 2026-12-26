@@ -24,7 +24,8 @@ from .device_admin import (
     verify_device,
 )
 from .errors import ConfigError
-from .log import emit_action_output, get_logger, print_json
+from .log import emit_action_output, get_logger
+from .query_output import emit_query_output
 from .runtime import Runtime
 
 DEFAULT_STATE = Path("state")
@@ -98,17 +99,17 @@ def _device_migrate_wrapper(args) -> int:
 def _device_list(args) -> int:
     root = _resolve_target(args)
     devices = list_devices(root)
-    print_json({"state_root": str(root), "count": len(devices), "devices": devices})
+    emit_query_output(args, {"state_root": str(root), "count": len(devices), "devices": devices})
     return 0
 
 def _device_show(args) -> int:
     summary = show_device(_resolve_target(args))
-    print_json(summary)
+    emit_query_output(args, summary)
     return 0
 
 def _device_verify(args) -> int:
     result = verify_device(_resolve_target(args), adi_name=getattr(args, "name", None))
-    print_json(result)
+    emit_query_output(args, result)
     return 0 if result["ok"] else 1
 
 def _device_export(args) -> int:
@@ -118,7 +119,7 @@ def _device_export(args) -> int:
         include_sessions=getattr(args, "include_sessions", False),
         overwrite=getattr(args, "overwrite", False),
     )
-    print_json(result)
+    emit_query_output(args, result)
     return 0
 
 def _device_remove(args) -> int:
@@ -134,7 +135,7 @@ def _device_restore_backup(args) -> int:
     directory = Path(_resolve_target(args)).expanduser()
     if args.list:
         backups = list_device_backups(directory)
-        print_json({"state": str(directory), "backups": [str(p) for p in reversed(backups)], "count": len(backups)})
+        emit_query_output(args, {"state": str(directory), "backups": [str(p) for p in reversed(backups)], "count": len(backups)})
         return 0
     payload = restore_device_backup(directory, source=args.source)
     emit_action_output(args, payload, f"device restore-backup: restored {payload['restored']} from {payload['from']} | backup={payload['backup'] or 'none'}")
@@ -352,7 +353,7 @@ def _device_slots(args) -> int:
         timeout=timeout,
         retries=retries,
     )
-    print_json(result)
+    emit_query_output(args, result)
     return 0
 
 def _device_unbind(args) -> int:
@@ -386,7 +387,7 @@ def _device_unbind(args) -> int:
         retries=retries,
     )
     if bool(args.dry_run):
-        print_json(result)
+        emit_query_output(args, result)
     else:
         raw_target = result.get("target")
         target: dict[str, object] = raw_target if isinstance(raw_target, dict) else {}

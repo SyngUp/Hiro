@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .query_output import emit_query_output
 from . import m3u8 as m3u8_mod
 from .config import HiroConfig, apply_config_to_parser, extract_config_flag, load_config
 from .alac_repair import (
@@ -1341,7 +1342,7 @@ def _run_inspect(
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
         }
-    print_json(summary)
+    emit_query_output(args, summary)
     return 1 if failed else 0
 
 
@@ -1608,7 +1609,7 @@ def _radio(args) -> int:
     kwargs['save_playlist'] = args.save_playlist
     summary = runtime.run_radio(args.station, args.quality, args.out, **kwargs)
     if kwargs['list_variants'] or kwargs['dry_run']:
-        print_json(summary)
+        emit_query_output(args, summary)
         return 0
     if isinstance(summary, dict):
         _classify_result(summary, require_decode=bool(getattr(args, 'ffmpeg_verify', False)))
@@ -1633,7 +1634,7 @@ def _doctor(args) -> int:
         finally:
             http.close()
     report['ok'] = doctor_report_ok(report)
-    print_json(report)
+    emit_query_output(args, report)
     return 1 if args.strict and not report['ok'] else 0
 
 
@@ -1644,7 +1645,7 @@ def _session_show(args) -> int:
         state=getattr(args, "state", str(DEFAULT_STATE)),
     )
     summary = summarize_session_file(target)
-    print_json(summary)
+    emit_query_output(args, summary)
     return 0
 
 
@@ -1665,7 +1666,7 @@ def _session_check(args) -> int:
         timeout=timeout,
         retries=retries,
     )
-    print_json(result)
+    emit_query_output(args, result)
     if not result.get("valid", False):
         _log.error(
             "session check failed ({}): {}",
@@ -1717,8 +1718,9 @@ def _add_json_argument(parser: argparse.ArgumentParser, *, suppress_default: boo
         "--json",
         action="store_true",
         default=default,
-        help="Output the full result as JSON on stdout; query and inspection commands already use JSON.",
+        help="Output the full result as JSON on stdout; queries retain JSON by default for compatibility.",
     )
+    parser.add_argument("--human", action="store_const", const=True, default=argparse.SUPPRESS, help="Readable query status and next steps; equivalent to --no-json for queries.")
 
 
 def _attach_logging_to_subparsers(parser: argparse.ArgumentParser) -> None:
@@ -2546,7 +2548,7 @@ def _json_requested(tokens: list[str], default: bool = False) -> bool:
     for token in tokens:
         if token == '--':
             break
-        if token in ('--json', '--no-json'):
+        if token in ('--json', '--no-json', '--human'):
             enabled = token == '--json'
     return enabled
 
@@ -2630,6 +2632,11 @@ def main(argv: list[str] | None = None) -> int:
         'quality' in config.values_for(command_path)
         or any(t == '--quality' or t.startswith('--quality=') for t in option_tokens)
     )
+    formats = [token for token in option_tokens if token in ('--json', '--no-json', '--human')]
+    args._query_human = (formats[-1] != '--json') if formats else ('json' in config.values_for(command_path) and not args.json)
+    if args._query_human:
+        args.json = False
+    args.human = args._query_human
     setup_logging(
         verbose=bool(getattr(args, 'verbose', False)),
         quiet=bool(getattr(args, 'quiet', False)),

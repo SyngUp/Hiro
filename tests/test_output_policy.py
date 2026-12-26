@@ -377,6 +377,24 @@ class OutputPolicyTests(unittest.TestCase):
             self.assertIn("device new:", out_new.getvalue())
             self.assertNotIn("{", out_new.getvalue())
 
+    def test_queries_offer_readable_output_and_no_json_is_respected(self) -> None:
+        sample = {'ready': False, 'session_path': 'chosen.json', 'guidance': 'Sign in again to refresh this session.'}
+        for flag in ('--human', '--no-json'):
+            with self.subTest(flag=flag), patch.object(cli, 'summarize_session_file', return_value=dict(sample)):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(['--no-config', 'session', 'show', flag])
+                self.assertEqual(rc, 0)
+                self.assertFalse(out.getvalue().lstrip().startswith('{'))
+                self.assertIn('needs attention', out.getvalue())
+                self.assertIn('chosen.json', out.getvalue())
+                self.assertIn(sample['guidance'], out.getvalue())
+        with patch.object(cli, 'summarize_session_file', return_value=dict(sample)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(['--no-config', '--human', 'session', 'show', '--json']), 0)
+            self.assertEqual(json.loads(out.getvalue()), sample)
+
     def test_query_commands_keep_default_json(self) -> None:
         out_doc = io.StringIO()
         with contextlib.redirect_stdout(out_doc):
