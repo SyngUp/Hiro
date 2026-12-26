@@ -33,6 +33,7 @@ from .media import (
     iter_boxes,
     list_top_level_boxes,
     parse_tenc_entries,
+    parse_trex_default_sizes,
     patch_mfra_offsets,
     patch_moof_base_offsets,
     strip_protection,
@@ -79,12 +80,19 @@ def parse_segment(segment: bytes):
     return parse_segment_fragments(segment)[-1]
 
 
-def decrypt_segment(segment: bytes, key: bytes, tenc: dict, iv: bytes | None = None) -> bytes:
+def decrypt_segment(
+    segment: bytes,
+    key: bytes,
+    tenc: dict,
+    iv: bytes | None = None,
+    *,
+    trex_sizes: dict[int, int] | None = None,
+) -> bytes:
     """Decrypt all ``(moof, mdat)`` fragments in one fMP4 media segment and return plaintext bytes."""
     fragments = parse_segment_fragments(segment)
     out = bytearray(segment)
     for moof, offset, mdat in fragments:
-        plain = decrypt_fragment(moof, mdat, key=key, tenc=tenc, iv=iv)
+        plain = decrypt_fragment(moof, mdat, key=key, tenc=tenc, iv=iv, trex_sizes=trex_sizes)
         out[offset:offset + len(mdat)] = plain
     return bytes(out)
 
@@ -683,6 +691,7 @@ def write_plaintext_stream(
     target = Path(path)
     _check_output_target(target, overwrite=overwrite)
     tencs = _require_tenc_entries(init)
+    trex_sizes = parse_trex_default_sizes(init)
     target.parent.mkdir(parents=True, exist_ok=True)
     key_iter = iter(segment_keys) if segment_keys is not None else None
     total = total_segments if total_segments is not None else _STREAM_TOTAL_SEGMENTS.get()
@@ -708,7 +717,7 @@ def write_plaintext_stream(
                     seg_key, seg_iv = next(key_iter)
                 else:
                     seg_key, seg_iv = key, iv
-                plain = decrypt_segment(segment, seg_key, tencs, seg_iv)
+                plain = decrypt_segment(segment, seg_key, tencs, seg_iv, trex_sizes=trex_sizes)
                 if init_delta != 0:
                     plain = _shift_segment_base_offsets(plain, init_delta)
                 handle.write(plain)

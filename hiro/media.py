@@ -275,7 +275,259 @@ def _parse_tfhd(moof: bytes, tfhd: Box) -> tuple:
     return sample_desc_index, default_sample_size
 
 
-def decrypt_fragment(moof: bytes, mdat: bytes, *, key: bytes, tenc: dict, iv: bytes | None = None) -> bytes:
+def parse_trex_default_sizes(init: bytes) -> dict[int, int]:
+    """Return per-track default sample sizes declared by moov/mvex/trex boxes."""
+    sizes: dict[int, int] = {}
+    for start, end in find_path(init, ['moov', 'mvex']):
+        for box in iter_boxes(init, start, end):
+            if box.type != 'trex':
+                continue
+            payload = init[box.payload_start:box.end]
+            if len(payload) < 20:
+                continue
+            track_id = int.from_bytes(payload[4:8], 'big')
+            sizes[track_id] = int.from_bytes(payload[16:20], 'big')
+    return sizes
+
+
+def _trun_diagnostic_base() -> dict:
+    return {
+        'diagnosis': 'metadata_unavailable',
+        'size_source': 'unavailable',
+        'initialization_context': 'unavailable',
+        'malformed_evidence': None,
+        'lookup_status': 'unavailable',
+        'offset_basis': 'moof_relative',
+        'absolute_file_offset': 'unknown',
+        'track_id': None,
+        'fragment_sequence': None,
+        'fragment_sequence_status': 'missing',
+        'tfhd_present': False,
+        'tfhd_flags': None,
+        'tfhd_box_offset': None,
+        'tfhd_base_data_offset': None,
+        'tfhd_sample_description_index': None,
+        'tfhd_default_sample_duration': None,
+        'tfhd_default_sample_size': None,
+        'tfhd_default_sample_flags': None,
+        'tfhd_has_default_sample_size': False,
+        'traf_index': 0,
+        'traf_box_offset': None,
+        'trun_index': 0,
+        'trun_box_offset': None,
+        'trun_present': False,
+        'sample_index': None,
+        'trun_flags': None,
+        'trun_sample_count': None,
+        'trun_has_explicit_sample_sizes': False,
+        'trun_data_offset': None,
+    }
+
+
+def diagnose_trun_size_context(
+    moof: bytes,
+    *,
+    traf_index: int = 0,
+    trun_index: int = 0,
+    sample_index: int | None = None,
+    trex_sizes: Mapping[int, int] | None = None,
+) -> dict:
+    """Return pure box-metadata context for a trun size lookup without decrypting samples."""
+    result = _trun_diagnostic_base()
+    result['traf_index'] = traf_index
+    result['trun_index'] = trun_index
+    result['sample_index'] = sample_index
+    evidence: list[str] = []
+
+    def finish(lookup_status: str, size_source: str = 'unavailable') -> dict:
+        result['malformed_evidence'] = ','.join(evidence) or None
+        result['size_source'] = size_source
+        result['lookup_status'] = lookup_status
+        if evidence:
+            result['diagnosis'] = 'malformed_metadata'
+        elif lookup_status != 'ok':
+            result['diagnosis'] = 'metadata_unavailable'
+        elif size_source != 'unavailable':
+            result['diagnosis'] = 'size_source_available'
+        else:
+            result['diagnosis'] = 'needs_initialization_context'
+        return result
+
+    try:
+        top_boxes = list(iter_boxes(moof))
+    except MediaError:
+        evidence.append('moof_boxes_malformed')
+        return finish('metadata_unavailable')
+    traf_entries = []
+    for top_box in top_boxes:
+        if top_box.type != 'moof':
+            continue
+        try:
+            moof_children = list(iter_boxes(moof, top_box.payload_start, top_box.end))
+        except MediaError:
+            evidence.append('moof_children_malformed')
+            return finish('metadata_unavailable')
+        mfhd_boxes = [box for box in moof_children if box.type == 'mfhd']
+        mfhd_box = mfhd_boxes[0] if mfhd_boxes else None
+        for traf_box in (box for box in moof_children if box.type == 'traf'):
+            traf_entries.append((traf_box, mfhd_box))
+    if traf_index < 0 or traf_index >= len(traf_entries):
+        return finish('traf_index_out_of_range')
+    traf_box, mfhd_box = traf_entries[traf_index]
+    result['traf_box_offset'] = traf_box.start
+
+    if mfhd_box is not None:
+        mfhd_payload = moof[mfhd_box.payload_start:mfhd_box.end]
+        if len(mfhd_payload) < 8:
+            evidence.append('mfhd_payload_truncated')
+            result['fragment_sequence_status'] = 'truncated'
+        else:
+            result['fragment_sequence'] = int.from_bytes(mfhd_payload[4:8], 'big')
+            result['fragment_sequence_status'] = 'available'
+
+    try:
+        traf_children = list(iter_boxes(moof, traf_box.payload_start, traf_box.end))
+    except MediaError:
+        evidence.append('traf_children_malformed')
+        return finish('metadata_unavailable')
+    tfhd_boxes = [box for box in traf_children if box.type == 'tfhd']
+    trun_boxes = [box for box in traf_children if box.type == 'trun']
+
+    tfhd_flags = None
+    tfhd_fields_usable = True
+    if tfhd_boxes:
+        tfhd_box = tfhd_boxes[0]
+        result['tfhd_present'] = True
+        result['tfhd_box_offset'] = tfhd_box.start
+        payload = moof[tfhd_box.payload_start:tfhd_box.end]
+        if len(payload) < 8:
+            evidence.append('tfhd_payload_truncated_for_header')
+            tfhd_fields_usable = False
+            if len(payload) >= 4:
+                tfhd_flags = int.from_bytes(payload[1:4], 'big')
+                result['tfhd_flags'] = '0x' + format(tfhd_flags, 'x')
+        else:
+            tfhd_flags = int.from_bytes(payload[1:4], 'big')
+            result['tfhd_flags'] = '0x' + format(tfhd_flags, 'x')
+            result['track_id'] = int.from_bytes(payload[4:8], 'big')
+            result['tfhd_has_default_sample_size'] = bool(tfhd_flags & 0x000010)
+            pos = 8
+            fields = (
+                (0x000001, 'tfhd_base_data_offset', 8, 'tfhd_base_data_offset_truncated'),
+                (0x000002, 'tfhd_sample_description_index', 4, 'tfhd_sample_description_index_truncated'),
+                (0x000008, 'tfhd_default_sample_duration', 4, 'tfhd_default_sample_duration_truncated'),
+                (0x000010, 'tfhd_default_sample_size', 4, 'tfhd_default_sample_size_truncated'),
+                (0x000020, 'tfhd_default_sample_flags', 4, 'tfhd_default_sample_flags_truncated'),
+            )
+            for bit, key, width, code in fields:
+                if not tfhd_flags & bit:
+                    continue
+                if pos + width > len(payload):
+                    evidence.append(code)
+                    tfhd_fields_usable = False
+                    break
+                result[key] = int.from_bytes(payload[pos:pos + width], 'big')
+                pos += width
+
+    if trun_index < 0 or trun_index >= len(trun_boxes):
+        return finish('trun_index_out_of_range')
+    prior_sample_base = 0
+    prior_headers_complete = True
+    for prior_trun in trun_boxes[:trun_index]:
+        prior_payload = moof[prior_trun.payload_start:prior_trun.end]
+        if len(prior_payload) < 8:
+            evidence.append('prior_trun_payload_truncated_for_header')
+            prior_headers_complete = False
+            break
+        prior_flags = int.from_bytes(prior_payload[1:4], 'big')
+        prior_count = int.from_bytes(prior_payload[4:8], 'big')
+        prior_header_end = 8
+        if prior_flags & 0x000001:
+            prior_header_end += 4
+        if prior_flags & 0x000004:
+            prior_header_end += 4
+        if prior_header_end > len(prior_payload):
+            evidence.append('prior_trun_payload_truncated_for_header')
+            prior_headers_complete = False
+            break
+        prior_sample_base += prior_count
+    trun_box = trun_boxes[trun_index]
+    result['trun_present'] = True
+    result['trun_box_offset'] = trun_box.start
+    payload = moof[trun_box.payload_start:trun_box.end]
+    trun_flags = None
+    trun_fields_usable = True
+    trun_sample_count = None
+    if len(payload) < 4:
+        evidence.append('trun_payload_truncated_for_header')
+        trun_fields_usable = False
+    else:
+        trun_flags = int.from_bytes(payload[1:4], 'big')
+        result['trun_flags'] = '0x' + format(trun_flags, 'x')
+        result['trun_has_explicit_sample_sizes'] = bool(trun_flags & 0x000200)
+        if len(payload) < 8:
+            evidence.append('trun_payload_truncated_for_header')
+            trun_fields_usable = False
+        else:
+            trun_sample_count = int.from_bytes(payload[4:8], 'big')
+            result['trun_sample_count'] = trun_sample_count
+            pos = 8
+            if trun_flags & 0x000001:
+                if pos + 4 > len(payload):
+                    evidence.append('trun_data_offset_truncated')
+                    trun_fields_usable = False
+                else:
+                    result['trun_data_offset'] = int.from_bytes(payload[pos:pos + 4], 'big', signed=True)
+                    pos += 4
+            if trun_fields_usable and trun_flags & 0x000004:
+                if pos + 4 > len(payload):
+                    evidence.append('trun_first_sample_flags_truncated')
+                    trun_fields_usable = False
+                else:
+                    pos += 4
+            if trun_fields_usable:
+                entry_width = sum(4 for bit in (0x000100, 0x000200, 0x000400, 0x000800) if trun_flags & bit)
+                if entry_width and trun_sample_count > (len(payload) - pos) // entry_width:
+                    evidence.append('trun_sample_count_exceeds_payload')
+                    trun_fields_usable = False
+
+    lookup_status = 'ok'
+    if trun_sample_count is not None and sample_index is not None:
+        if not prior_headers_complete:
+            lookup_status = 'sample_index_unverifiable'
+        elif sample_index < prior_sample_base or sample_index >= prior_sample_base + trun_sample_count:
+            lookup_status = 'sample_index_out_of_range'
+
+    size_source = 'unavailable'
+    track_id = result.get('track_id')
+    trex_default_size = 0
+    if trex_sizes is not None:
+        if track_id is not None:
+            trex_default_size = int(trex_sizes.get(track_id, 0) or 0)
+            result['initialization_context'] = (
+                'trex_default_available' if trex_default_size > 0
+                else 'trex_default_missing')
+        else:
+            result['initialization_context'] = 'trex_supplied_track_unknown'
+    if trun_fields_usable and trun_flags is not None and trun_flags & 0x000200:
+        size_source = 'trun_per_sample_size'
+    elif (tfhd_fields_usable and tfhd_flags is not None and tfhd_flags & 0x000010
+          and result['tfhd_default_sample_size'] is not None and result['tfhd_default_sample_size'] > 0):
+        size_source = 'tfhd_default_sample_size'
+    elif (trun_fields_usable and tfhd_fields_usable and trex_default_size > 0):
+        size_source = 'trex_default_sample_size'
+    return finish(lookup_status, size_source)
+
+
+def decrypt_fragment(
+    moof: bytes,
+    mdat: bytes,
+    *,
+    key: bytes,
+    tenc: dict,
+    iv: bytes | None = None,
+    trex_sizes: Mapping[int, int] | None = None,
+) -> bytes:
     """Decrypt all samples in an ``mdat`` payload using ``moof`` metadata and ``tenc`` settings."""
     # Minimal fragmented-MP4 path: trun sample sizes drive the offsets and senc
     # carries per-sample IVs and/or subsample tables. tenc may be a single tenc
@@ -285,14 +537,21 @@ def decrypt_fragment(moof: bytes, mdat: bytes, *, key: bytes, tenc: dict, iv: by
         raise MediaError('moof has no traf')
     tenc_map = tenc if (tenc and all(isinstance(k, int) for k in tenc)) else None
     out = bytearray(mdat)
-    for start, end in traf:
+    for traf_index, (start, end) in enumerate(traf):
         children = list(iter_boxes(moof, start, end))
         truns = [b for b in children if b.type == 'trun']
         sencs = [b for b in children if b.type == 'senc']
         tfhds = [b for b in children if b.type == 'tfhd']
         if not truns:
             continue
+        tfhd_track_id = None
+        if tfhds:
+            tfhd_payload = moof[tfhds[0].payload_start:tfhds[0].end]
+            if len(tfhd_payload) >= 8:
+                tfhd_track_id = int.from_bytes(tfhd_payload[4:8], 'big')
         sample_desc_index, default_sample_size = _parse_tfhd(moof, tfhds[0]) if tfhds else (1, 0)
+        if default_sample_size <= 0 and trex_sizes and tfhd_track_id is not None:
+            default_sample_size = int(trex_sizes.get(tfhd_track_id, 0) or 0)
         if tenc_map is not None:
             active_tenc = tenc_map.get(sample_desc_index) or tenc_map[min(tenc_map)]
         else:
@@ -302,7 +561,7 @@ def decrypt_fragment(moof: bytes, mdat: bytes, *, key: bytes, tenc: dict, iv: by
         cursor = None
         ivs = _senc_ivs(moof, sencs[0], iv_size=iv_size) if sencs else []
         sample_index = 0
-        for trun in truns:
+        for trun_index, trun in enumerate(truns):
             payload = moof[trun.payload_start:trun.end]
             flags = int.from_bytes(payload[1:4], 'big')
             count = int.from_bytes(payload[4:8], 'big')
@@ -328,7 +587,13 @@ def decrypt_fragment(moof: bytes, mdat: bytes, *, key: bytes, tenc: dict, iv: by
                 elif default_sample_size > 0:
                     size = default_sample_size
                 else:
-                    raise MediaError('trun without per-sample sizes is unsupported')
+                    raise MediaError(
+                        'trun without per-sample sizes is unsupported',
+                        **diagnose_trun_size_context(
+                            moof, traf_index=traf_index, trun_index=trun_index,
+                            sample_index=sample_index, trex_sizes=trex_sizes,
+                        ),
+                    )
                 if flags & 0x000400:
                     position += 4
                 if flags & 0x000800:

@@ -2783,6 +2783,45 @@ def _json_requested(tokens: list[str]) -> bool:
     return False
 
 
+_MEDIA_CONTEXT_NUMBERS = frozenset({
+    "track_id", "fragment_sequence", "traf_index", "trun_index", "sample_index",
+    "tfhd_box_offset", "tfhd_base_data_offset", "tfhd_sample_description_index",
+    "tfhd_default_sample_duration", "tfhd_default_sample_size", "tfhd_default_sample_flags",
+    "traf_box_offset", "trun_box_offset", "trun_sample_count", "trun_data_offset",
+})
+_MEDIA_CONTEXT_LABELS = frozenset({
+    "diagnosis", "size_source", "initialization_context", "malformed_evidence",
+    "lookup_status", "offset_basis", "absolute_file_offset", "fragment_sequence_status",
+})
+_MEDIA_CONTEXT_FLAGS = frozenset({"trun_flags", "tfhd_flags"})
+_MEDIA_CONTEXT_BOOLEANS = frozenset({
+    "tfhd_present", "tfhd_has_default_sample_size", "trun_present", "trun_has_explicit_sample_sizes",
+})
+
+
+def _media_error_context(detail: dict[str, Any]) -> dict[str, Any]:
+    """Expose only container coordinates and size provenance in machine-readable errors."""
+    context = {}
+    for name in _MEDIA_CONTEXT_NUMBERS:
+        value = detail.get(name)
+        if name in detail and (value is None or isinstance(value, int) and not isinstance(value, bool)):
+            context[name] = value
+    for name in _MEDIA_CONTEXT_LABELS:
+        value = detail.get(name)
+        if name in detail and (value is None or isinstance(value, str)):
+            context[name] = redact_text(value) if isinstance(value, str) else None
+    for name in _MEDIA_CONTEXT_FLAGS:
+        value = detail.get(name)
+        if name in detail and (value is None or isinstance(value, int) and not isinstance(value, bool)):
+            context[name] = value
+        elif isinstance(value, str) and value.startswith("0x") and 2 < len(value) <= 10 and all(char in "0123456789abcdefABCDEF" for char in value[2:]):
+            context[name] = value
+    for name in _MEDIA_CONTEXT_BOOLEANS:
+        if isinstance(detail.get(name), bool):
+            context[name] = detail[name]
+    return dict(sorted(context.items()))
+
+
 def _emit_cli_error(error: Exception, *, json_mode: bool) -> None:
     """Keep failure output machine-readable without exposing raw error details."""
     _log.error('{}', error)
@@ -2797,6 +2836,10 @@ def _emit_cli_error(error: Exception, *, json_mode: bool) -> None:
         'retryable': bool(detail.get('retryable', stage == 'net')),
         'next_step': redact_text(str(detail.get('next_step') or steps.get(stage, 'Keep the error and retained output information; retry only after checking the cause.'))),
     }}
+    if stage == "media":
+        context = _media_error_context(detail)
+        if context:
+            payload["error"]["context"] = context
     print_json(payload)
 
 

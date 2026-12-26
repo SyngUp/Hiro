@@ -1,15 +1,36 @@
 import struct
 import unittest
 
-from tests._fixtures_mp4 import build_init, build_segment, decrypt_media
-from hiro.crypto import cbc_encrypt
+from tests._fixtures_mp4 import build_box, build_init, build_segment, decrypt_media
+from hiro.crypto import BLOCK, cbc_encrypt
 from hiro.media_pipeline import (
     decrypt_segment,
     parse_segment,
     parse_segment_fragments,
 )
 from hiro.errors import MediaError
-from hiro.media import parse_tenc, strip_protection
+from hiro.media import find_path, parse_tenc, strip_protection
+
+
+def build_trex_default_segment(samples, key: bytes, iv: bytes = bytes(16), track_id: int = 1) -> bytes:
+    """Build an encrypted segment whose trun relies on the init trex default size."""
+    encrypted = bytearray()
+    sizes = []
+    for sample in samples:
+        aligned = len(sample) // BLOCK * BLOCK
+        cipher = (cbc_encrypt(key, iv, sample[:aligned]) if aligned else b'') + sample[aligned:]
+        encrypted += cipher
+        sizes.append(len(cipher))
+    tfhd = build_box('tfhd', b'\x00' + (0x020000).to_bytes(3, 'big') + track_id.to_bytes(4, 'big'))
+    senc = build_box('senc', bytes(4) + len(sizes).to_bytes(4, 'big') + iv * len(sizes))
+    trun_flags = b'\x00\x00\x00\x01'
+    placeholder = build_box('trun', trun_flags + len(sizes).to_bytes(4, 'big') + bytes(4))
+    provisional = build_box('moof', build_box('traf', tfhd + placeholder + senc))
+    offset = (len(provisional) + 8).to_bytes(4, 'big', signed=True)
+    trun = build_box('trun', trun_flags + len(sizes).to_bytes(4, 'big') + offset)
+    moof = build_box('moof', build_box('traf', tfhd + trun + senc))
+    assert len(moof) == len(provisional)
+    return moof + build_box('mdat', bytes(encrypted))
 
 
 class SyntheticTests(unittest.TestCase):
@@ -70,6 +91,21 @@ class SyntheticTests(unittest.TestCase):
                 Path(root) / 'b.m4a', self.init, iter([self.segment]), self.key,
             )
             self.assertEqual(buffered.read_bytes(), streamed.read_bytes())
+
+    def test_stream_writer_uses_init_trex_default_sample_size(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from hiro.media_pipeline import write_plaintext_stream
+        samples = [bytes(16), bytes(range(16))]
+        init = bytearray(self.init)
+        start, _end = find_path(init, ['moov', 'mvex', 'trex'])[0]
+        init[start + 16:start + 20] = (16).to_bytes(4, 'big')
+        segment = build_trex_default_segment(samples, self.key)
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / 'trex-default.m4a'
+            written = write_plaintext_stream(target, bytes(init), [segment], self.key)
+            data = written.read_bytes()
+        self.assertTrue(data.endswith(b''.join(samples)))
 
     def test_strip_protection_rewrites_sample_entry(self) -> None:
         plain = strip_protection(self.init)

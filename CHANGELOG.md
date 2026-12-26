@@ -7,6 +7,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Fixed fragmented MP4 decryption to inherit each track's `moov/mvex/trex` default sample size when `trun` omits per-sample sizes and `tfhd` omits its default.
+- Added track, fragment, and size-source context to fragmented MP4 sample-size errors, with separate diagnostics for malformed box metadata and unavailable initialization defaults.
 - Fixed CLI account selection so an explicit email with an empty password cannot fall back to another saved account. Unified input validation, non-consuming 2FA file reads, password whitespace preservation, stderr prompts, and safe path quoting in recovery commands.
 - Protected device creation, imports, backup restore, and ALAC repairs with staged validation/replacement and backups or no-overwrite commits. Device exports include the default session file; identity checks reject unusable profiles, and remote unbind rejects malformed success responses.
 - Corrected configuration precedence for inspection modes and boolean reverse flags, enabled missing command sections, rejected option abbreviations, and made help/version independent of invalid configuration. Multiple run URLs can be interspersed with options.

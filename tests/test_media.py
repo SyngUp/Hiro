@@ -1,7 +1,7 @@
 import unittest
 
 from hiro.crypto import cbc_encrypt, ecb_decrypt
-from hiro.media import decrypt_fragment, decrypt_subsamples, iter_boxes
+from hiro.media import decrypt_fragment, decrypt_subsamples, iter_boxes, parse_trex_default_sizes
 from hiro.errors import MediaError
 from tests.helpers import fixture
 
@@ -89,6 +89,21 @@ def build_fragment(sizes, ivs, key):
     return moof, cipher
 
 
+def build_trex_default_fragment(sizes, ivs, key, *, track_id=1):
+    """Build a fragment whose trun omits sizes and whose tfhd omits a default size."""
+    tfhd = _box('tfhd', b'\x00' + (0x020000).to_bytes(3, 'big') + track_id.to_bytes(4, 'big'))
+    trun_flags = b'\x00\x00\x00\x01'
+    placeholder = _box('trun', trun_flags + len(sizes).to_bytes(4, 'big') + bytes(4))
+    senc = _box('senc', (0).to_bytes(4, 'big') + len(ivs).to_bytes(4, 'big') + b''.join(ivs))
+    provisional = _box('moof', _box('traf', tfhd + placeholder + senc))
+    offset = (len(provisional) + 8).to_bytes(4, 'big', signed=True)
+    trun = _box('trun', trun_flags + len(sizes).to_bytes(4, 'big') + offset)
+    moof = _box('moof', _box('traf', tfhd + trun + senc))
+    assert len(moof) == len(provisional)
+    cipher = b''.join(encrypt_blocks(key, iv, bytes(size)) for size, iv in zip(sizes, ivs))
+    return moof, cipher
+
+
 class FragmentTests(unittest.TestCase):
     def test_two_sample_fragment_round_trip(self) -> None:
         key = bytes(range(16))
@@ -113,6 +128,31 @@ class FragmentTests(unittest.TestCase):
         with self.assertRaises(MediaError):
             decrypt_fragment(moof, bytes(16), key=bytes(16),
                              tenc={'iv_size': 16, 'crypt_byte_block': 0, 'skip_byte_block': 0})
+
+
+class TrexDefaultSizeTests(unittest.TestCase):
+    def test_parse_trex_default_sizes(self) -> None:
+        trex = _box('trex', (0).to_bytes(4, 'big') + (7).to_bytes(4, 'big')
+                    + (1).to_bytes(4, 'big') + (1024).to_bytes(4, 'big')
+                    + (8224).to_bytes(4, 'big') + (0).to_bytes(4, 'big'))
+        init = _box('moov', _box('mvex', trex))
+        self.assertEqual(parse_trex_default_sizes(init), {7: 8224})
+
+    def test_trun_inherits_trex_default_size(self) -> None:
+        key = bytes(range(16))
+        ivs = [bytes([1]) * 16, bytes([2]) * 16]
+        moof, cipher = build_trex_default_fragment([16, 16], ivs, key, track_id=7)
+        tenc = {'iv_size': 16, 'crypt_byte_block': 0, 'skip_byte_block': 0}
+        out = decrypt_fragment(moof, cipher, key=key, tenc=tenc, trex_sizes={7: 16})
+        self.assertEqual(out, bytes(32))
+
+    def test_missing_trex_track_is_rejected(self) -> None:
+        key = bytes(range(16))
+        ivs = [bytes([1]) * 16, bytes([2]) * 16]
+        moof, cipher = build_trex_default_fragment([16, 16], ivs, key, track_id=7)
+        tenc = {'iv_size': 16, 'crypt_byte_block': 0, 'skip_byte_block': 0}
+        with self.assertRaises(MediaError):
+            decrypt_fragment(moof, cipher, key=key, tenc=tenc, trex_sizes={1: 16})
 
 def build_subsample_fragment(size, iv, subsamples):
     # One sample whose senc carries a subsample table, so decryption must touch only
