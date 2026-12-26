@@ -443,11 +443,15 @@ class CancellationTests(unittest.TestCase):
         from hiro.upload import service
         client = mock.Mock(uploaded_bytes=0, blob_requests=0)
         client.__exit__ = mock.Mock()
-        client.item_result = {'cloud_id': 123, 'stage': 'awaiting_verification', 'uploaded_bytes': 7}
-        client.upload_one.side_effect = [{'cloud_id': 12, 'work_completed': True}, KeyboardInterrupt()]
+        def upload_one(*args, **kwargs):
+            if client.upload_one.call_count == 1:
+                return {'cloud_id': 12, 'work_completed': True}
+            client.item_result = {'cloud_id': 123, 'stage': 'awaiting_verification', 'uploaded_bytes': 7}
+            raise KeyboardInterrupt()
+        client.upload_one.side_effect = upload_one
         @contextlib.contextmanager
         def prepare(source, **kwargs):
-            yield SimpleNamespace(path=Path(source), metadata={'item-name': 'Synthetic'}, transcoded=False)
+            yield SimpleNamespace(path=Path(source), metadata={'item-name': 'Synthetic', 'duration': 1000, 'size': 7, 'sample-rate': 44100}, transcoded=False)
         @contextlib.contextmanager
         def stable(source):
             yield source
