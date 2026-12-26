@@ -153,3 +153,92 @@ class MediaOutputTests(unittest.TestCase):
                 self.assertEqual(summary["collections"][winner].get("artwork_sidecar"), str(cover_path))
                 self.assertNotIn("artwork_sidecar", summary["collections"][1 - winner])
                 self.assertIn("playlist_covers=1", _format_run_summary(summary))
+
+
+class AtomicAuxiliaryWriteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ctx = {'save_sidecars': True, 'save_playlist': True, 'fsync': False, 'traced_http': object()}
+        self.audio = self.root / 'song.bin'
+        self.audio.write_bytes(b'synthetic input')
+        self.collection = CatalogCollection(kind='playlist', resource_id='p', storefront='jp', title='List', tracks=(), source='synthetic', artwork_url='https://example.test/art')
+        for name, value in [('render_lyrics', 'new text'), ('fetch_artwork_cached', (b'new cover', 'image/jpeg'))]:
+            stub = patch('hiro.runtime.' + name, return_value=value)
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def write(self, kind, overwrite):
+        from hiro.runtime import _write_lyrics_sidecar, _write_cover_sidecar, _write_collection_cover, _write_batch_playlist
+        if kind == 'lyrics':
+            return _write_lyrics_sidecar(self.audio, {'lyrics_ttml': 'synthetic text', 'lyrics_format': 'plain'}, self.ctx, overwrite=overwrite)
+        if kind == 'cover':
+            return _write_cover_sidecar(self.audio, {'artwork_bytes': b'new cover'}, self.ctx, overwrite=overwrite)
+        if kind == 'collection':
+            return _write_collection_cover(self.root, self.collection, self.ctx, overwrite=overwrite)
+        return _write_batch_playlist(self.root, [{'output': str(self.audio), 'title': 'Item'}], self.ctx, overwrite=overwrite)
+
+    def destination(self, kind):
+        return self.root / {'lyrics': 'song.txt', 'cover': 'cover.jpg', 'collection': 'cover.jpg', 'playlist': 'playlist.m3u8'}[kind]
+
+    def test_all_auxiliary_outputs_keep_existing_then_atomically_replace(self):
+        for kind in ('lyrics', 'cover', 'collection', 'playlist'):
+            with self.subTest(kind=kind):
+                target = self.destination(kind)
+                target.write_bytes(b'original complete')
+                self.write(kind, False)
+                self.assertEqual(target.read_bytes(), b'original complete')
+                self.assertEqual(self.write(kind, True), str(target))
+                self.assertNotEqual(target.read_bytes(), b'original complete')
+                self.assertEqual(list(self.root.glob('.hiro-*.part')), [])
+
+    def test_partial_write_failure_and_cancel_leave_old_files_intact(self):
+        real_open = Path.open
+        for kind in ('lyrics', 'cover', 'collection', 'playlist'):
+            for failure in (OSError('disk full'), KeyboardInterrupt()):
+                with self.subTest(kind=kind, failure=type(failure).__name__):
+                    target = self.destination(kind)
+                    target.write_bytes(b'original complete')
+                    class PartialWriter:
+                        def __init__(self, handle):
+                            self.handle = handle
+                        def __enter__(self):
+                            return self
+                        def write(self, payload):
+                            self.handle.write(payload[:3])
+                            raise failure
+                        def __exit__(self, *args):
+                            self.handle.close()
+                    def open_file(path, *args, **kwargs):
+                        handle = real_open(path, *args, **kwargs)
+                        return PartialWriter(handle) if path.name.startswith('.hiro-') else handle
+                    with patch.object(Path, 'open', open_file):
+                        if isinstance(failure, KeyboardInterrupt):
+                            with self.assertRaises(KeyboardInterrupt):
+                                self.write(kind, True)
+                        else:
+                            self.assertIsNone(self.write(kind, True))
+                    self.assertEqual(target.read_bytes(), b'original complete')
+                    self.assertEqual(list(self.root.glob('.hiro-*.part')), [])
+                    self.assertEqual(self.write(kind, True), str(target))
+
+    def test_commit_failure_preserves_old_file(self):
+        from hiro.runtime import _atomic_write_user_file
+        target = self.root / 'result.txt'
+        target.write_bytes(b'original complete')
+        with patch('hiro.runtime._commit_part', side_effect=OSError('install failed')):
+            with self.assertRaises(OSError):
+                _atomic_write_user_file(target, b'new text', overwrite=True, fsync=False)
+        self.assertEqual(target.read_bytes(), b'original complete')
+        self.assertEqual(list(self.root.glob('.hiro-*.part')), [])
+
+    def test_playlist_uses_context_overwrite_when_not_explicit(self):
+        from hiro.runtime import _write_batch_playlist
+        target = self.destination('playlist')
+        target.write_bytes(b'custom list')
+        entries = [{'output': str(self.audio), 'title': 'Item'}]
+        _write_batch_playlist(self.root, entries, self.ctx)
+        self.assertEqual(target.read_bytes(), b'custom list')
+        _write_batch_playlist(self.root, entries, {**self.ctx, 'overwrite': True})
+        self.assertIn(b'#EXTM3U', target.read_bytes())

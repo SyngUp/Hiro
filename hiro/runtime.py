@@ -39,6 +39,9 @@ from .alac_repair import (
 )
 from .media_pipeline import (
     DEFAULT_CONCURRENCY,
+    _cleanup_part,
+    _commit_part,
+    _new_part_path,
     download_and_decrypt_classic,
     download_and_decrypt_dual_hls,
     download_and_decrypt_segments,
@@ -3113,7 +3116,7 @@ class Runtime:
                         )
                         if cover_written and playlist_cover is None:
                             playlist_cover = cover_written
-            playlist_path = _write_batch_playlist(summary_dir, succeeded, ctx)
+            playlist_path = _write_batch_playlist(summary_dir, succeeded, ctx, overwrite=overwrite)
             _log.info(
                 'batch done: {}/{} succeeded, {} failed (dir={})',
                 len(succeeded),
@@ -3721,7 +3724,7 @@ class Runtime:
                     (succeeded if state == 'ok' else failed).append(payload)
             finally:
                 lease_summary = self._stop_lease(ctx)
-            playlist_path = _write_batch_playlist(out_dir, succeeded, ctx)
+            playlist_path = _write_batch_playlist(out_dir, succeeded, ctx, overwrite=overwrite)
             _log.info(
                 'radio tracks done: {}/{} succeeded, {} failed (dir={})',
                 len(succeeded),
@@ -4053,7 +4056,7 @@ class Runtime:
             outputs, overwrite=overwrite,
         )
         playlist_path = _write_batch_playlist(
-            target.parent, [{'output': str(target), 'title': station_info.name}], ctx,
+            target.parent, [{'output': str(target), 'title': station_info.name}], ctx, overwrite=overwrite,
         )
         subtitle_failures = [item for item in rec.get('subtitles', []) if item.get('error') or item.get('status') == 'failed']
         subtitle_warnings = [
@@ -4671,7 +4674,7 @@ class Runtime:
             ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
         total_items = len(succeeded) + len(failed)
 
-        playlist_path = _write_batch_playlist(out_dir, succeeded, ctx)
+        playlist_path = _write_batch_playlist(out_dir, succeeded, ctx, overwrite=overwrite)
         _log.info(
             'batch done: {}/{} succeeded, {} failed (dir={})',
             len(succeeded),
@@ -4936,6 +4939,31 @@ def _finalize_alac_output(
     return report
 
 
+def _atomic_write_user_file(path: Path, payload: bytes, *, overwrite: bool, fsync: bool) -> None:
+    """Publish a complete sidecar without ever truncating an existing user file."""
+    if not overwrite and (path.exists() or path.is_symlink()):
+        raise FileExistsError(str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _new_part_path(path)
+    try:
+        with temporary.open('wb') as handle:
+            if handle.write(payload) != len(payload):
+                raise OSError('incomplete sidecar write')
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
+        if temporary.stat().st_size != len(payload):
+            raise OSError('sidecar size verification failed')
+        try:
+            _commit_part(temporary, path, overwrite=overwrite)
+        except MediaError as exc:
+            if not overwrite and (path.exists() or path.is_symlink()):
+                raise FileExistsError(str(path)) from exc
+            raise
+    finally:
+        _cleanup_part(temporary)
+
+
 def _write_track_sidecars(
     path: Path, meta_info: dict, ctx: dict, outputs: MediaOutputs, *, overwrite: bool = False,
 ) -> dict:
@@ -4978,15 +5006,11 @@ def _write_lyrics_sidecar(
     sidecar = path.with_name(name)
     try:
         payload = content if content.endswith('\n') else content + '\n'
-        with sidecar.open('w' if overwrite else 'x', encoding='utf-8') as handle:
-            handle.write(payload)
-            handle.flush()
-            if bool(ctx.get('fsync', True)):
-                os.fsync(handle.fileno())
+        _atomic_write_user_file(sidecar, payload.encode('utf-8'), overwrite=overwrite, fsync=bool(ctx.get('fsync', True)))
     except FileExistsError:
         _log.info('lyrics sidecar exists; keeping existing file ({})', sidecar)
         return None
-    except OSError as exc:
+    except (OSError, MediaError) as exc:
         _log.warning('lyrics sidecar write failed ({}): {}', sidecar, exc)
         return None
     _log.info('lyrics sidecar: {}', sidecar)
@@ -5017,17 +5041,13 @@ def _write_cover_sidecar(
                 written = ctx.setdefault('written_cover_positions', {})
                 if written.get(sidecar, -1) > position:
                     return None
-            with sidecar.open('wb' if overwrite else 'xb') as handle:
-                handle.write(data)
-                handle.flush()
-                if bool(ctx.get('fsync', True)):
-                    os.fsync(handle.fileno())
+            _atomic_write_user_file(sidecar, data, overwrite=overwrite, fsync=bool(ctx.get('fsync', True)))
             if overwrite:
                 written[sidecar] = position
     except FileExistsError:
         _log.info('cover sidecar exists; keeping existing file ({})', sidecar)
         return None
-    except OSError as exc:
+    except (OSError, MediaError) as exc:
         _log.warning('cover sidecar write failed ({}): {}', sidecar, exc)
         return None
     _log.info('cover sidecar: {}', sidecar)
@@ -5071,23 +5091,18 @@ def _write_collection_cover(
     data, mime = cached
     sidecar = Path(collection_dir) / ('cover' + _cover_sidecar_extension(mime))
     try:
-        sidecar.parent.mkdir(parents=True, exist_ok=True)
-        with sidecar.open('wb' if overwrite else 'xb') as handle:
-            handle.write(data)
-            handle.flush()
-            if bool(ctx.get('fsync', True)):
-                os.fsync(handle.fileno())
+        _atomic_write_user_file(sidecar, data, overwrite=overwrite, fsync=bool(ctx.get('fsync', True)))
     except FileExistsError:
         _log.info('collection cover sidecar exists; keeping existing file ({})', sidecar)
         return None
-    except OSError as exc:
+    except (OSError, MediaError) as exc:
         _log.warning('collection cover sidecar write failed ({}): {}', sidecar, exc)
         return None
     _log.info('playlist cover sidecar: {}', sidecar)
     return str(sidecar)
 
 
-def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict) -> str | None:
+def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict, *, overwrite: bool | None = None) -> str | None:
     """Write a ``playlist.m3u8`` listing downloaded tracks when ``save_playlist`` is set."""
     if not bool(ctx.get('save_playlist', False)):
         return None
@@ -5111,8 +5126,15 @@ def _write_batch_playlist(out_dir: Path, succeeded: list[dict], ctx: dict) -> st
         lines.append(f'#EXTINF:-1,{title}')
         lines.append(rel)
     try:
-        playlist.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    except OSError as exc:
+        _atomic_write_user_file(
+            playlist, ('\n'.join(lines) + '\n').encode('utf-8'),
+            overwrite=bool(ctx.get('overwrite', False)) if overwrite is None else overwrite,
+            fsync=bool(ctx.get('fsync', True)),
+        )
+    except FileExistsError:
+        _log.info('playlist exists; keeping existing file ({})', playlist)
+        return None
+    except (OSError, MediaError) as exc:
         _log.warning('playlist export failed ({}): {}', playlist, exc)
         return None
     _log.info('playlist export: {} ({} track(s))', playlist, len(entries))
