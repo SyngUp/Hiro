@@ -531,7 +531,7 @@ class HttpClient:
             merged['Accept-Encoding'] = 'identity'
         if start:
             merged['Range'] = 'bytes=%d-' % start
-        timeout = httpx.Timeout(connect=self.timeout, read=None, write=self.timeout, pool=self.timeout)
+        timeout = httpx.Timeout(self.timeout)
         timed_out = threading.Event()
         response_holder: list[httpx.Response] = []
 
@@ -543,21 +543,23 @@ class HttpClient:
                 except Exception:  # noqa: BLE001 - best-effort unblock of the reader
                     pass
 
-        with self._client.stream('GET', url, headers=merged, timeout=timeout, follow_redirects=True) as response:
-            response_holder.append(response)
-            status = int(response.status_code)
-            if start and status == 200:
-                raise StreamRangeError('server ignored Range request', url=url, reason='HTTP 200 for ranged resume')
-            if status == 416:
-                return
-            if status not in (200, 206):
-                raise NetError('stream HTTP %d' % status, url=url, reason='HTTP %d' % status)
-            self.clock.update_from_headers(dict(response.headers))
-            watchdog: _IdleTimeoutWatchdog | None = None
-            if idle_timeout is not None and idle_timeout > 0:
-                watchdog = _IdleTimeoutWatchdog(float(idle_timeout), _on_timeout)
-                watchdog.start()
-            try:
+        watchdog: _IdleTimeoutWatchdog | None = None
+        phase = 'headers'
+        try:
+            with self._client.stream('GET', url, headers=merged, timeout=timeout, follow_redirects=True) as response:
+                response_holder.append(response)
+                phase = 'body'
+                status = int(response.status_code)
+                if start and status == 200:
+                    raise StreamRangeError('server ignored Range request', url=url, reason='HTTP 200 for ranged resume')
+                if status == 416:
+                    return
+                if status not in (200, 206):
+                    raise NetError('stream HTTP %d' % status, url=url, reason='HTTP %d' % status)
+                self.clock.update_from_headers(dict(response.headers))
+                if idle_timeout is not None and idle_timeout > 0:
+                    watchdog = _IdleTimeoutWatchdog(float(idle_timeout), _on_timeout)
+                    watchdog.start()
                 for chunk in response.iter_bytes(chunk_size):
                     if timed_out.is_set():
                         break
@@ -567,14 +569,18 @@ class HttpClient:
                         yield chunk
                 if timed_out.is_set():
                     raise StreamIdleTimeout('stream idle timeout', url=url, reason='no data for %ss' % idle_timeout)
-            except (httpx.HTTPError, OSError) as error:
-                if timed_out.is_set():
-                    raise StreamIdleTimeout('stream idle timeout', url=url, reason='no data for %ss' % idle_timeout) from error
-                detail = (str(error) or error.__class__.__name__)[:160]
-                raise NetError('stream transport failure', url=url, reason=detail) from error
-            finally:
-                if watchdog is not None:
-                    watchdog.stop()
+        except (httpx.HTTPError, ssl.SSLError, OSError) as error:
+            if timed_out.is_set():
+                raise StreamIdleTimeout('stream idle timeout', url=url, reason='no data for %ss' % idle_timeout) from error
+            detail = (str(error) or error.__class__.__name__)[:160]
+            if isinstance(error, httpx.TimeoutException):
+                detail = 'timeout: ' + detail
+            if _is_ssl_cert_error(error):
+                detail += '; ' + ssl_error_hint(truststore_available=self.truststore_active)
+            raise NetError('stream transport failure', url=url, phase=phase, reason=detail) from error
+        finally:
+            if watchdog is not None:
+                watchdog.stop()
 
 
 def stream_bytes(

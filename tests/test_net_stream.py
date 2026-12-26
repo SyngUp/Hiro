@@ -5,6 +5,9 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from unittest.mock import MagicMock
+
+import httpx
 
 from hiro.errors import NetError
 from hiro.net import (
@@ -80,6 +83,30 @@ class StreamBytesTests(unittest.TestCase):
         self.assertEqual(rec['method'], 'GET')
         self.assertEqual(rec['headers']['Range'], 'bytes=100-')
         self.assertEqual(rec['headers']['Accept-Encoding'], 'identity')
+
+    def test_header_timeout_is_finite_and_converted(self) -> None:
+        client = _make_client(_FakeResponse(200, {}, []), {})
+        stream = MagicMock()
+        client._client.stream = stream
+        for error in (httpx.ConnectTimeout("connect stalled"), httpx.ReadTimeout("headers stalled"), OSError("disconnected")):
+            with self.subTest(error=type(error).__name__):
+                stream.return_value.__enter__.side_effect = error
+                with self.assertRaises(NetError) as caught:
+                    list(client.stream_bytes("https://example.com/text", idle_timeout=None))
+                self.assertEqual(caught.exception.detail["phase"], "headers")
+                timeout = stream.call_args.kwargs["timeout"]
+                self.assertEqual(timeout.read, client.timeout)
+                self.assertGreater(timeout.read, 0)
+
+    def test_body_transport_failure_is_converted_and_response_closed(self) -> None:
+        response = _FakeResponse(200, {}, [])
+        response.iter_bytes = MagicMock(side_effect=httpx.ReadTimeout("body stalled"))
+        client = _make_client(response, {})
+        with self.assertRaises(NetError) as caught:
+            list(client.stream_bytes("https://example.com/text", idle_timeout=None))
+        self.assertEqual(caught.exception.detail["phase"], "body")
+        self.assertIn("timeout", caught.exception.detail["reason"])
+        self.assertTrue(response.closed)
 
     def test_no_range_header_when_start_zero(self) -> None:
         rec = {}
