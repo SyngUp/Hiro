@@ -10,8 +10,12 @@ hiro.media / hiro.defrag ISO-BMFF primitives.
 
 from __future__ import annotations
 
+import os
+import shutil
+import sqlite3
 import struct
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -25,6 +29,7 @@ from .defrag import (
     trak_track_id,
 )
 from .errors import MediaError
+from .log import get_logger
 from .media import _iter_raw_boxes, _pack_box
 
 
@@ -92,7 +97,7 @@ def _patch_moof_track_id(moof: bytes, old_id: int, new_id: int) -> bytes:
 
 
 def _fragment_tfdt(fragment: bytes) -> int | None:
-    moof_span = find_child(fragment, b"moof")
+    moof_span = next((box for box in _iter_raw_boxes(fragment, 0, len(fragment)) if box[0] == b"moof"), None)
     if moof_span is None:
         return None
     moof = bytes(fragment[moof_span[1]:moof_span[3]])
@@ -283,28 +288,196 @@ def mux_mv(video_init: bytes, audio_init: bytes, video_frags: list[bytes], audio
     return bytes(out)
 
 
-def mux_av_fmp4_files(video_path, audio_path, out_path, *, video_track_id: int = 1, audio_track_id: int = 2, temp_dir=None) -> dict[str, int]:
-    """Mux two decrypted fragmented MP4 files into one fragmented MP4 on disk."""
-    video_data = Path(video_path).read_bytes()
-    audio_data = Path(audio_path).read_bytes()
-    v_init, v_frags = split_init_fragments(video_data)
-    a_init, a_frags = split_init_fragments(audio_data)
-    ftyp, moov, v_old, a_old, v_ts, a_ts = build_merged_moov(v_init, a_init, video_track_id, audio_track_id)
-    with tempfile.TemporaryDirectory(prefix="hiro_mux_", dir=str(temp_dir) if temp_dir is not None else None) as tmp:
-        store = FragmentStore(Path(tmp) / "fragments.bin")
-        try:
-            for fragment in v_frags:
-                renumbered = _patch_moof_track_id(fragment, v_old, video_track_id)
-                store.add(0, renumbered, (_fragment_tfdt(renumbered) or 0) / v_ts, v_ts)
-            for fragment in a_frags:
-                renumbered = _patch_moof_track_id(fragment, a_old, audio_track_id)
-                store.add(1, renumbered, (_fragment_tfdt(renumbered) or 0) / a_ts, a_ts)
-            store.normalize_timestamps()
-            _write_stream(ftyp, moov, store, out_path)
-        finally:
-            store.close()
-    return {"video_fragments": len(v_frags), "audio_fragments": len(a_frags)}
+_COPY_CHUNK = 1024 * 1024
+_DEFAULT_MEMORY_BUDGET = 64 * 1024 * 1024
 
+
+def _file_box(handle, offset: int, file_size: int):
+    if offset == file_size:
+        return None
+    handle.seek(offset)
+    header = handle.read(8)
+    if len(header) != 8:
+        raise MediaError("truncated MP4 box header", offset=offset)
+    size, kind = struct.unpack(">I4s", header)
+    header_size = 8
+    if size == 1:
+        extended = handle.read(8)
+        if len(extended) != 8:
+            raise MediaError("truncated extended MP4 box header", offset=offset)
+        size = struct.unpack(">Q", extended)[0]
+        header_size = 16
+    elif size == 0:
+        size = file_size - offset
+    if size < header_size or offset + size > file_size:
+        raise MediaError("invalid MP4 box size", offset=offset, size=size)
+    return kind, offset, offset + size
+
+
+def _read_metadata(handle, offset: int, length: int, limit: int) -> bytes:
+    if length > limit:
+        raise MediaError("MP4 metadata exceeds mux memory budget; increase memory_budget_bytes or use another muxer", bytes=length, limit=limit)
+    handle.seek(offset)
+    data = handle.read(length)
+    if len(data) != length:
+        raise MediaError("input changed or ended during mux", offset=offset)
+    return data
+
+
+def _copy_range(source, target, offset: int, length: int, chunk_size: int) -> None:
+    source.seek(offset)
+    while length:
+        block = source.read(min(length, chunk_size))
+        if not block:
+            raise MediaError("input changed or ended during mux", offset=source.tell())
+        target.write(block)
+        length -= len(block)
+
+
+def _index_file(handle, database, kind: int, limit: int):
+    file_size = os.fstat(handle.fileno()).st_size
+    offset = 0
+    init = None
+    count = 0
+    minimum = None
+    while offset < file_size:
+        box = _file_box(handle, offset, file_size)
+        box_type, start, end = box
+        if box_type == b"moov" and init is None:
+            init = _read_metadata(handle, 0, end, limit)
+        if box_type == b"moof":
+            moof = _read_metadata(handle, start, end - start, limit)
+            ticks = _fragment_tfdt(moof)
+            if ticks is not None:
+                minimum = ticks if minimum is None else min(minimum, ticks)
+            following = _file_box(handle, end, file_size)
+            fragment_end = following[2] if following and following[0] == b"mdat" else end
+            database.execute("INSERT INTO fragments VALUES (?, ?, ?, ?, ?)",
+                             (kind, start, end - start, fragment_end - end, None if ticks is None else str(ticks)))
+            count += 1
+            offset = fragment_end
+        else:
+            offset = end
+    if init is None or not count:
+        raise MediaError("fragmented input needs moov and moof boxes")
+    return init, count, minimum or 0
+
+
+def mux_av_fmp4_files(video_path, audio_path, out_path, *, video_track_id: int = 1, audio_track_id: int = 2, temp_dir=None, memory_budget_bytes: int = _DEFAULT_MEMORY_BUDGET) -> dict[str, int]:
+    """Mux using disk-sorted offsets and bounded metadata/payload buffers.
+
+    On failure, the error identifies a retained recovery directory with input
+    snapshots and a partial output. Run this function again with those snapshots
+    after freeing disk space or increasing the metadata budget. The output is
+    replaced only after a complete write; snapshots are never decoded here.
+    """
+    if memory_budget_bytes < 4 * 1024 * 1024:
+        raise MediaError("mux memory budget must be at least 4 MiB")
+    limit = memory_budget_bytes // 32
+    chunk_size = min(_COPY_CHUNK, limit)
+    inputs = (Path(video_path), Path(audio_path))
+    target = Path(out_path)
+    if any(path.resolve() == target.resolve() for path in inputs):
+        raise MediaError("mux output must differ from both inputs")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    estimated = sum(path.stat().st_size for path in inputs) + 4 * 1024 * 1024
+    available = shutil.disk_usage(target.parent).free
+    get_logger("mux").info("mux: estimated output/staging space {} bytes; memory budget {} bytes", estimated, memory_budget_bytes)
+    recovery = Path(tempfile.mkdtemp(prefix="hiro_mux_", dir=temp_dir or target.parent))
+    part = recovery / "output.part"
+    database = None
+    try:
+        (recovery / "RECOVER.txt").write_text(
+            "Inputs are retained for finalization only. Do not play output.part: it may be incomplete.\n"
+            "Free disk space or increase memory_budget_bytes before retrying.\n"
+            "In your terminal, use cd to enter this recovery directory first.\n"
+            "Use the same Python environment as Hiro and run this single command:\n"
+            "python -c \"from hiro.mux import mux_av_fmp4_files; mux_av_fmp4_files('video.mp4', 'audio.mp4', 'recovered.mp4')\"\n"
+            "A successful retry creates recovered.mp4 here; keep the snapshots until you have checked it.\n"
+            "If a snapshot is missing, use the original input for that stream.\n", encoding="utf-8",
+        )
+        snapshots = []
+        for path, name in zip(inputs, ("video.mp4", "audio.mp4")):
+            snapshot = recovery / name
+            try:
+                os.link(path, snapshot)
+            except OSError:
+                required = path.stat().st_size + estimated
+                if shutil.disk_usage(recovery).free < required:
+                    raise OSError("insufficient space for input snapshot; original input kept")
+                copying = recovery / (name + ".copy")
+                with path.open("rb") as source, copying.open("xb") as output:
+                    _copy_range(source, output, 0, path.stat().st_size, chunk_size)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(copying, snapshot)
+            snapshots.append(snapshot)
+        available = shutil.disk_usage(target.parent).free
+        if available < estimated:
+            raise MediaError("insufficient disk space for mux; input snapshots kept, free space and retry finalization",
+                             required_bytes=estimated, available_bytes=available)
+        database = sqlite3.connect(recovery / "fragments.sqlite")
+        database.execute("PRAGMA temp_store=FILE")
+        database.execute("PRAGMA cache_size=-1024")
+        database.execute("CREATE TABLE fragments (kind INTEGER, offset INTEGER, moof_size INTEGER, payload_size INTEGER, ticks TEXT)")
+        with ExitStack() as stack:
+            sources = [stack.enter_context(path.open("rb")) for path in snapshots]
+            v_init, v_count, v_base = _index_file(sources[0], database, 0, limit)
+            a_init, a_count, a_base = _index_file(sources[1], database, 1, limit)
+            database.commit()
+            ftyp, moov, v_old, a_old, v_ts, a_ts = build_merged_moov(v_init, a_init, video_track_id, audio_track_id)
+            del v_init, a_init
+            from .radio import rebase_fragment_timestamps
+
+            rows = database.execute(
+                "SELECT kind, offset, moof_size, payload_size FROM fragments ORDER BY "
+                "CASE WHEN ticks IS NULL THEN 0 WHEN kind=0 THEN MAX(0, CAST(ticks AS REAL)-?)/? "
+                "ELSE MAX(0, CAST(ticks AS REAL)-?)/? END, kind, offset",
+                (v_base, v_ts, a_base, a_ts),
+            )
+            with part.open("xb") as output:
+                output.write(ftyp)
+                output.write(moov)
+                for kind, offset, moof_size, payload_size in rows:
+                    source = sources[kind]
+                    moof_data = _read_metadata(source, offset, moof_size, limit)
+                    old_id, new_id, base = (v_old, video_track_id, v_base) if kind == 0 else (a_old, audio_track_id, a_base)
+                    moof_data = _patch_moof_track_id(moof_data, old_id, new_id)
+                    if base:
+                        moof_data, _ = rebase_fragment_timestamps(moof_data, base)
+                    output.write(moof_data)
+                    _copy_range(source, output, offset + moof_size, payload_size, chunk_size)
+                output.flush()
+                os.fsync(output.fileno())
+        database.close()
+        database = None
+        # The staging area may be on another volume when temp_dir is explicit.
+        if recovery.parent.resolve() != target.parent.resolve():
+            fd, name = tempfile.mkstemp(prefix=".hiro-mux-", suffix=".part", dir=target.parent)
+            local_part = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as output, part.open("rb") as source:
+                    _copy_range(source, output, 0, part.stat().st_size, chunk_size)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(local_part, target)
+            finally:
+                local_part.unlink(missing_ok=True)
+        else:
+            os.replace(part, target)
+    except (Exception, KeyboardInterrupt) as exc:
+        if database is not None:
+            database.close()
+        if isinstance(exc, KeyboardInterrupt):
+            exc.add_note(f"Mux recovery files retained at {recovery}; read RECOVER.txt before retrying")
+            raise
+        raise MediaError("mux finalization failed; retained inputs and partial output for retry",
+                         recovery_dir=str(recovery), partial_output=str(part) if part.exists() else None,
+                         original_inputs=[str(path) for path in inputs], reason=str(exc),
+                         required_bytes=estimated, available_bytes=shutil.disk_usage(target.parent).free,
+                         guidance="Read RECOVER.txt, free space or adjust memory_budget_bytes, then rerun finalization") from exc
+    shutil.rmtree(recovery)
+    return {"video_fragments": v_count, "audio_fragments": a_count}
 
 __all__ = [
     "FragmentStore",

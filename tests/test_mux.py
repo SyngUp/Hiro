@@ -1,8 +1,11 @@
+import contextlib
+import shlex
 import shutil
 import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from hiro.errors import ConfigError
@@ -85,6 +88,132 @@ class SyntheticMuxTests(unittest.TestCase):
         self.assertEqual(a_old, 1)
         self.assertGreater(v_ts, 0)
         self.assertGreater(a_ts, 0)
+
+
+class FileMuxResourceTests(unittest.TestCase):
+    def inputs(self, root):
+        video, audio = root / 'video.mp4', root / 'audio.mp4'
+        video.write_bytes(build_init(timescale=1000, handler=b'vide', codec=b'avc1') +
+                          build_fragment(1, [(b'later', 1000)], tfdt=9000) +
+                          build_fragment(1, [(b'first', 1000)], tfdt=5000))
+        audio.write_bytes(build_init(timescale=1000) + build_fragment(1, [(b'sound', 1000)], tfdt=12000))
+        return video, audio
+
+    def test_file_mux_sorts_offsets_rebases_and_avoids_whole_file_reads(self):
+        from hiro.mux import _fragment_tfdt
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = self.inputs(root)
+            target = root / 'merged.mp4'
+            with mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('whole file read')):
+                counts = mux_av_fmp4_files(video, audio, target)
+            data = target.read_bytes()
+            fragments = [data[start:end] for kind, start, _, end in _iter_raw_boxes(data, 0, len(data)) if kind == b'moof']
+            self.assertEqual([_fragment_tfdt(fragment) for fragment in fragments], [0, 0, 4000])
+            self.assertEqual(_fragment_track_ids(data), [1, 2, 1])
+            self.assertEqual(counts, {'video_fragments': 2, 'audio_fragments': 1})
+            self.assertEqual(list(root.glob('hiro_mux_*')), [])
+
+    def test_file_mux_payload_reads_are_chunk_bounded(self):
+        from hiro import mux
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = self.inputs(root)
+            video.write_bytes(build_init(handler=b'vide', codec=b'avc1') + build_fragment(1, [(b'x' * (3 * 1024 * 1024), 1)]))
+            requests = []
+            copy = mux._copy_range
+            def checked_copy(source, output, offset, length, chunk_size):
+                self.assertLessEqual(chunk_size, 128 * 1024)
+                requests.append(length)
+                return copy(source, output, offset, length, chunk_size)
+            with mock.patch.object(mux, '_copy_range', side_effect=checked_copy):
+                mux.mux_av_fmp4_files(video, audio, root / 'out.mp4', memory_budget_bytes=4 * 1024 * 1024)
+            self.assertTrue(any(length > 3 * 1024 * 1024 for length in requests))
+
+    def test_disk_failure_retains_inputs_partial_and_old_output_for_retry(self):
+        from hiro import mux
+        from hiro.errors import MediaError
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = self.inputs(root)
+            target = root / 'merged.mp4'
+            target.write_text('old output', encoding='utf-8')
+            with mock.patch.object(mux, '_copy_range', side_effect=OSError('disk full')):
+                with self.assertRaises(MediaError) as caught:
+                    mux.mux_av_fmp4_files(video, audio, target)
+            recovery = Path(caught.exception.detail['recovery_dir'])
+            self.assertEqual(target.read_text(encoding='utf-8'), 'old output')
+            self.assertTrue((recovery / 'output.part').exists())
+            self.assertTrue((recovery / 'RECOVER.txt').exists())
+            instructions = (recovery / 'RECOVER.txt').read_text(encoding='utf-8')
+            self.assertIn('use cd to enter this recovery directory', instructions)
+            command = next(line for line in instructions.splitlines() if line.startswith('python -c '))
+            arguments = shlex.split(command)
+            self.assertEqual(arguments[:2], ['python', '-c'])
+            self.assertEqual(len(arguments), 3)
+            video.unlink()
+            audio.unlink()
+            with contextlib.chdir(recovery):
+                exec(arguments[2], {})
+            self.assertTrue((recovery / 'recovered.mp4').is_file())
+
+    def test_metadata_budget_and_space_precheck_are_actionable(self):
+        from hiro import mux
+        from hiro.errors import MediaError
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = self.inputs(root)
+            with mock.patch.object(mux.shutil, 'disk_usage', return_value=mock.Mock(free=0)):
+                with self.assertRaises(MediaError) as caught:
+                    mux.mux_av_fmp4_files(video, audio, root / 'out.mp4')
+            self.assertIn('required_bytes', caught.exception.detail)
+            recovery = Path(caught.exception.detail['recovery_dir'])
+            self.assertTrue((recovery / 'video.mp4').is_file())
+            self.assertTrue((recovery / 'audio.mp4').is_file())
+            video.write_bytes((200000).to_bytes(4, 'big') + b'moov' + b'x' * 199992)
+            with self.assertRaises(MediaError) as caught:
+                mux.mux_av_fmp4_files(video, audio, root / 'out.mp4', memory_budget_bytes=4 * 1024 * 1024)
+            self.assertIn('memory budget', caught.exception.detail['reason'])
+            self.assertTrue(Path(caught.exception.detail['recovery_dir']).is_dir())
+
+    def test_copy_snapshot_fallback_and_separate_temp_directory(self):
+        from hiro import mux
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = self.inputs(root)
+            staging = root / 'staging'
+            staging.mkdir()
+            with mock.patch.object(mux.os, 'link', side_effect=OSError('hard links unavailable')):
+                result = mux.mux_av_fmp4_files(video, audio, root / 'out.mp4', temp_dir=staging)
+            self.assertEqual(result['video_fragments'], 2)
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertTrue(video.is_file())
+            self.assertTrue(audio.is_file())
+
+    def test_invalid_box_is_reported_without_replacing_old_output(self):
+        from hiro import mux
+        from hiro.errors import MediaError
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = self.inputs(root)
+            target = root / 'out.mp4'
+            target.write_text('old output', encoding='utf-8')
+            video.write_bytes(b'\x00\x00\x00\x01moov')
+            with self.assertRaises(MediaError) as caught:
+                mux.mux_av_fmp4_files(video, audio, target)
+            self.assertIn('truncated extended', caught.exception.detail['reason'])
+            self.assertEqual(target.read_text(encoding='utf-8'), 'old output')
+
+    def test_cancel_preserves_recovery_and_propagates(self):
+        from hiro import mux
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            video, audio = self.inputs(root)
+            with mock.patch.object(mux, '_copy_range', side_effect=KeyboardInterrupt()):
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    mux.mux_av_fmp4_files(video, audio, root / 'out.mp4')
+            self.assertTrue(caught.exception.__notes__)
+            self.assertTrue(list(root.glob('hiro_mux_*/RECOVER.txt')))
 
 
 class RealMuxIntegrationTests(unittest.TestCase):
