@@ -377,11 +377,11 @@ class DefaultLayoutAndNamingRegressionTests(unittest.TestCase):
                 out_song = io.StringIO()
                 with patch.object(Runtime, 'create', return_value=stub_rt), \
                      contextlib.redirect_stdout(out_album), contextlib.redirect_stderr(io.StringIO()):
-                    rc_album = cli.main(['run', 'https://music.apple.com/us/album/demo/999', '--tracks', '1', '--dry-run'])
+                    rc_album = cli.main(['run', 'https://music.apple.com/us/album/demo/999', '--tracks', '1', '--dry-run', '--json'])
                 (root / 'hiro.toml').unlink()
                 with patch.object(Runtime, 'create', return_value=stub_rt), \
                      contextlib.redirect_stdout(out_song), contextlib.redirect_stderr(io.StringIO()):
-                    rc_song = cli.main(['run', 'https://music.apple.com/us/song/1234', '--dry-run'])
+                    rc_song = cli.main(['run', 'https://music.apple.com/us/song/1234', '--dry-run', '--json'])
             finally:
                 os.chdir(prev)
         self.assertEqual(rc_album, 0)

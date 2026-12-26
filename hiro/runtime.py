@@ -4865,9 +4865,9 @@ def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool, order
             raise cancelled(error) from error
         return
 
-    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
     pool = ThreadPoolExecutor(max_workers=song_concurrency, thread_name_prefix='hiro-song')
-    pending = {}
+    pending: dict[Future, int] = {}
     jobs = iter(enumerate(items, 1))
     next_yield = 1
     try:

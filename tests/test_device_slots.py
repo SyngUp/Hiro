@@ -285,10 +285,17 @@ class RemoteDeviceSlotsUnitTest(unittest.TestCase):
 
     def test_cli_device_slots_and_unbind_via_device_cli_and_hiro_cli(self) -> None:
         fake_slots = {"total": 2, "limit": 10, "removable_count": 1, "locked_count": 1, "at_limit": False, "slots": []}
+        buf_human = io.StringIO()
+        with patch("hiro.device_cli.list_remote_device_slots", return_value=fake_slots):
+            with redirect_stdout(buf_human):
+                rc_human = hiro_cli_main(["device", "slots", "--state", "s1", "--pod", "55", "--full-guid"])
+        self.assertEqual(rc_human, 0)
+        self.assertFalse(buf_human.getvalue().lstrip().startswith("{"))
+        self.assertIn("device slots:", buf_human.getvalue())
         buf = io.StringIO()
         with patch("hiro.device_cli.list_remote_device_slots", return_value=fake_slots) as mock_list:
             with redirect_stdout(buf):
-                rc = hiro_cli_main(["device", "slots", "--state", "s1", "--pod", "55", "--full-guid"])
+                rc = hiro_cli_main(["device", "slots", "--state", "s1", "--pod", "55", "--full-guid", "--json"])
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(buf.getvalue())["total"], 2)
         self.assertTrue(mock_list.call_args.kwargs["full_guid"])
@@ -303,10 +310,17 @@ class RemoteDeviceSlotsUnitTest(unittest.TestCase):
         self.assertEqual(rc_bad_pw, 2)
 
         fake_unbind = {"dry_run": True, "removed": False, "target": {"device_name": "Pixel-Old"}}
+        buf2_human = io.StringIO()
+        with patch("hiro.device_cli.remove_remote_device_slot", return_value=fake_unbind):
+            with redirect_stdout(buf2_human):
+                rc2_human = hiro_cli_main(["device", "unbind", "--remote", "--index", "3", "--dry-run"])
+        self.assertEqual(rc2_human, 0)
+        self.assertFalse(buf2_human.getvalue().lstrip().startswith("{"))
+        self.assertIn("device unbind:", buf2_human.getvalue())
         buf2 = io.StringIO()
         with patch("hiro.device_cli.remove_remote_device_slot", return_value=fake_unbind) as mock_unbind:
             with redirect_stdout(buf2):
-                rc2 = hiro_cli_main(["device", "unbind", "--remote", "--index", "3", "--dry-run"])
+                rc2 = hiro_cli_main(["device", "unbind", "--remote", "--index", "3", "--dry-run", "--json"])
         self.assertEqual(rc2, 0)
         self.assertTrue(json.loads(buf2.getvalue())["dry_run"])
         self.assertTrue(mock_unbind.call_args.kwargs["remote"])

@@ -541,7 +541,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
     try:
         for value in paths:
             source = Path(value).expanduser()
-            item = {"source": str(source), "ok": False, "mode": options.mode, "stage": "prepare"}
+            item: dict[str, Any] = {"source": str(source), "ok": False, "mode": options.mode, "stage": "prepare"}
             if client is not None:
                 client.item_result = {}
             items.append(item)
@@ -608,7 +608,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                 if isinstance(error, (KeyboardInterrupt, SystemExit)):
                     raise
                 progress = getattr(client, "item_result", None) if client is not None else None
-                if isinstance(progress, dict):
+                if isinstance(progress, dict) and client is not None:
                     item.update(progress)
                     item["uploaded_bytes"] = client.uploaded_bytes - client.item_start_bytes
                     item["blob_requests"] = client.blob_requests - client.item_start_puts
@@ -629,5 +629,5 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
     finally:
         if client is not None:
             client.__exit__(None, None, None)
-    succeeded = sum(bool(item["ok"]) for item in items)
-    return {"mode": "upload-dry-run" if dry_run else "upload", "total": len(items), "succeeded_count": succeeded, "failed_count": len(items) - succeeded, "items": items}
+    succeeded_count = sum(bool(item["ok"]) for item in items)
+    return {"mode": "upload-dry-run" if dry_run else "upload", "total": len(items), "succeeded_count": succeeded_count, "failed_count": len(items) - succeeded_count, "items": items}

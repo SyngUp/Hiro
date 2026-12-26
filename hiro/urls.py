@@ -82,6 +82,9 @@ class StoreLink:
 class BatchURL(str):
     """String-compatible manifest entry retaining its source location."""
 
+    source_path: str
+    source_line: int
+
     def __new__(cls, value: str, path: Path, line: int):
         entry = super().__new__(cls, value)
         entry.source_path = str(path)
@@ -89,11 +92,14 @@ class BatchURL(str):
         return entry
 
     def strip(self, chars: str | None = None) -> BatchURL:
+        """Return a stripped copy that retains the batch source location."""
         return BatchURL(super().strip(chars), Path(self.source_path), self.source_line)
 
 
 class OutputPath(str):
     """An output path with an explicit file or directory interpretation."""
+
+    output_mode: str
 
     def __new__(cls, value: str, mode: str):
         if mode not in ('file', 'directory'):
@@ -504,7 +510,7 @@ def sanitize_filename(value: str, *, max_length: int = 180, reserve: int = 64) -
         return cleaned
     marker = '~' + hashlib.sha256(cleaned.encode('utf-8')).hexdigest()[:10]
     marker = marker[:min(max_length, budget)]
-    prefix = []
+    prefix: list[str] = []
     bytes_left = units_left = budget - len(marker)
     for char in cleaned:
         byte_size = len(char.encode('utf-8'))

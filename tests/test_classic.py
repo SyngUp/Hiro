@@ -771,7 +771,7 @@ class ClassicPipelineAndRuntimeTests(unittest.TestCase):
                  contextlib.redirect_stdout(buf):
                 rc = cli.main([
                     "run", "https://music.apple.com/jp/music-video/1718892420",
-                    "--state", str(state_dir), "--list-variants", "--video-quality", "sd", "--skip-precheck",
+                    "--state", str(state_dir), "--list-variants", "--video-quality", "sd", "--skip-precheck", "--json",
                 ])
             self.assertEqual(rc, 0)
             listed = json.loads(buf.getvalue())

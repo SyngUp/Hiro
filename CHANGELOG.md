@@ -7,6 +7,8 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Applied TLS protocol bounds through delegated truststore properties so wrapped contexts retain the requested minimum and maximum versions without weakening certificate or hostname verification.
+- Restored CI checks for the explicit-JSON CLI contract, report-directory output, public-module documentation coverage, and cross-platform type annotations; typecheck failures now fail CI.
 - Fixed fragmented MP4 decryption to inherit each track's `moov/mvex/trex` default sample size when `trun` omits per-sample sizes and `tfhd` omits its default.
 - Added track, fragment, and size-source context to fragmented MP4 sample-size errors, with separate diagnostics for malformed box metadata and unavailable initialization defaults.
 - Fixed CLI account selection so an explicit email with an empty password cannot fall back to another saved account. Unified input validation, non-consuming 2FA file reads, password whitespace preservation, stderr prompts, and safe path quoting in recovery commands.

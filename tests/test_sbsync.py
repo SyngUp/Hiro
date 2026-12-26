@@ -250,9 +250,15 @@ class SubplaybackProductizeTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             runtime._normalize_run_source('subplayback-dispatch')
 
+        buf_human = io.StringIO()
+        with contextlib.redirect_stdout(buf_human), contextlib.redirect_stderr(io.StringIO()):
+            code_human = cli.main(['doctor'])
+        self.assertEqual(code_human, 0)
+        self.assertFalse(buf_human.getvalue().lstrip().startswith('{'))
+        self.assertIn('doctor:', buf_human.getvalue())
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = cli.main(['doctor'])
+            code = cli.main(['doctor', '--json'])
         self.assertEqual(code, 0)
         matrix = json.loads(buf.getvalue())
         self.assertTrue(matrix['playback_sources']['subplayback']['available'])

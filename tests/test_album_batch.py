@@ -375,6 +375,24 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
         (state / 'store.json').write_text(json.dumps(_make_store_session_dict(profile)), encoding='utf-8')
         return Runtime.create(state, http=FakeHttp(world), clock=lambda: 1700000000.0, user_agent='HiroTest/1.0', store_state=state)
 
+    def _media_entry_names(self, directory: Path) -> list[str]:
+        return sorted(p.name for p in directory.iterdir() if p.name != '.hiro-reports')
+
+    def _assert_progress_journal(self, out_dir: Path, *, expected_ids: list[str]) -> None:
+        reports_dir = out_dir / '.hiro-reports'
+        self.assertTrue(reports_dir.is_dir())
+        journals = sorted(reports_dir.glob('progress-*.jsonl'))
+        self.assertGreaterEqual(len(journals), 1)
+        entries = []
+        for journal in journals:
+            text = journal.read_text(encoding='utf-8')
+            entries.extend(json.loads(line) for line in text.splitlines() if line.strip())
+        self.assertEqual(len(entries), len(expected_ids))
+        self.assertTrue(all(entry.get('state') == 'ok' for entry in entries))
+        self.assertEqual(
+            sorted(str(entry['item'].get('adam_id')) for entry in entries), sorted(expected_ids)
+        )
+
     @with_fixed_spc(SPCK, SEED)
     def test_run_album_downloads_all_tracks_into_output_dir(self) -> None:
         world = BatchMockWorld()
@@ -549,7 +567,8 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(album_res['succeeded_count'], 2)
             expected_dir = out_dir / 'Demo Album [ALAC 16-bit 44.1kHz]'
             self.assertEqual(Path(album_res['output_dir']), expected_dir)
-            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ['Demo Album [ALAC 16-bit 44.1kHz]'])
+            self.assertEqual(self._media_entry_names(out_dir), ['Demo Album [ALAC 16-bit 44.1kHz]'])
+            self._assert_progress_journal(out_dir, expected_ids=['1001', '1002'])
             for item in album_res['succeeded']:
                 self.assertEqual(Path(item['output']).parent, expected_dir)
                 self.assertTrue(Path(item['output']).is_file())
@@ -616,7 +635,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
                  patch('hiro.cli.request_master_playlist', side_effect=PlaylistError('no hls')), \
                  contextlib.redirect_stdout(stdout):
                 rc = cli.main(['run', *urls, '-o', tmp, '--state', str(root / 'state'),
-                               '--name-template', template, '--dry-run'])
+                               '--name-template', template, '--json', '--dry-run'])
             self.assertEqual(rc, 0)
             planned = json.loads(stdout.getvalue())['tracks']
             with patch('hiro.runtime.request_developer_token', return_value='dev-tok'), \
@@ -695,7 +714,8 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(res['succeeded_count'], 2)
             expected_dir = out_dir / 'Demo Album [M] [E] [ALAC]'
             self.assertEqual(Path(res['output_dir']), expected_dir)
-            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ['Demo Album [M] [E] [ALAC]'])
+            self.assertEqual(self._media_entry_names(out_dir), ['Demo Album [M] [E] [ALAC]'])
+            self._assert_progress_journal(out_dir, expected_ids=['1001', '1002'])
             outputs = [Path(item['output']) for item in res['succeeded']]
             self.assertEqual(outputs, [
                 expected_dir / '1-01 Track One [M] [E].m4a',
@@ -845,7 +865,8 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(album_res['succeeded_count'], 3)
             expected_album_dir = album_out / 'Mixed Album [24-bit 48kHz] [E]'
             self.assertEqual(Path(album_res['output_dir']), expected_album_dir)
-            self.assertEqual([p.name for p in album_out.iterdir()], ['Mixed Album [24-bit 48kHz] [E]'])
+            self.assertEqual(self._media_entry_names(album_out), ['Mixed Album [24-bit 48kHz] [E]'])
+            self._assert_progress_journal(album_out, expected_ids=['1001', '1002', '1003'])
             self.assertEqual(
                 [Path(item['output']) for item in album_res['succeeded']],
                 [
@@ -875,6 +896,7 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             self.assertEqual(pl_res['succeeded_count'], 3)
             expected_pl_dir = pl_out / 'playlists' / 'Demo Playlist [ALAC 24-bit 48kHz]'
             self.assertEqual([p.name for p in (pl_out / 'playlists').iterdir()], ['Demo Playlist [ALAC 24-bit 48kHz]'])
+            self._assert_progress_journal(pl_out, expected_ids=['2001', '2002', '2003'])
             for item in pl_res['succeeded']:
                 self.assertEqual(Path(item['output']).parent, expected_pl_dir)
 
@@ -895,9 +917,10 @@ class AlbumAndBatchRuntimeTests(unittest.TestCase):
             )
             self.assertEqual(artist_res['succeeded_count'], 5)
             self.assertEqual(
-                sorted(p.name for p in artist_out.iterdir()),
+                self._media_entry_names(artist_out),
                 ['CD Album [16-bit 44.1kHz]', 'Mixed Album [24-bit 48kHz]'],
             )
+            self._assert_progress_journal(artist_out, expected_ids=['1001', '1002', '1003', '3001', '3002'])
 
 
 class CliBatchAndNetOptionsTests(unittest.TestCase):

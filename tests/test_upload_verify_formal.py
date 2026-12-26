@@ -152,6 +152,20 @@ class VerifyUploadedMediaTests(unittest.TestCase):
         for secret in ('fixture-api-value', 'fixture-user-value', 'ticket=', 'https://'):
             self.assertNotIn(secret, serialized)
 
+    def test_tls_version_bounds_reach_native_and_wrapped_contexts(self):
+        import truststore
+        from hiro.net import _configure_tls_versions, _raw_ssl_context_cls
+        native = _raw_ssl_context_cls()(ssl.PROTOCOL_TLS_CLIENT)
+        wrapped = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with patch.object(ssl, "SSLContext", truststore.SSLContext):
+            for context in (native, wrapped):
+                with self.subTest(context_type=type(context).__module__):
+                    _configure_tls_versions(context, ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_3)
+                    self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_3)
+                    self.assertEqual(context.maximum_version, ssl.TLSVersion.TLSv1_3)
+                    self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+                    self.assertTrue(context.check_hostname)
+
     def test_session_without_user_agent_uses_default(self):
         self.session = object()
         network = Network(self.replies())

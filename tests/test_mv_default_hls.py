@@ -121,6 +121,7 @@ class DefaultMvHlsTests(unittest.TestCase):
                     store_state=None,
                     session=None,
                     skip_precheck=True,
+                    json=True,
                 ),
                 rt,
                 urls=["https://music.apple.com/jp/music-video/1718892420"],

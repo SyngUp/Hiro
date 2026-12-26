@@ -517,7 +517,8 @@ def _resolve_optional_store_profile(
     selected = diagnostics if diagnostics is not None else {}
     selected.update({"source": None, "reason": "no companion device profile", "candidates": []})
     explicit = store_state is not None
-    candidate = (Path(store_state).expanduser() if explicit else session_path.parent) / "device.json"
+    candidate_base = Path(store_state).expanduser() if store_state is not None else session_path.parent
+    candidate = candidate_base / "device.json"
     record = {"path": str(candidate), "status": "missing"}
     selected["candidates"].append(record)
     if not explicit:

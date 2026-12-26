@@ -49,7 +49,7 @@ def save_batch_report(summary: dict[str, Any], *, directory: str | Path | None =
     base.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-')
     folder = Path(tempfile.mkdtemp(prefix=stamp, dir=base))
-    payload = {key: summary[key] for key in ('mode', 'total', 'succeeded_count', 'failed_count', 'not_started_count', 'status') if key in summary}
+    payload: dict[str, Any] = {key: summary[key] for key in ('mode', 'total', 'succeeded_count', 'failed_count', 'not_started_count', 'status') if key in summary}
     for key in ('succeeded', 'failed', 'not_started'):
         payload[key] = [_safe_item(item) for item in summary.get(key, ()) if isinstance(item, dict)]
     payload['recovery_notes'] = [redact_text(str(note)) for note in summary.get('recovery_notes', ())]
