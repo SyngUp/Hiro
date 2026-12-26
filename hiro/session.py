@@ -510,37 +510,45 @@ def _resolve_optional_store_profile(
     *,
     store_state: str | Path | None = None,
     state: str | Path = "state",
+    diagnostics: dict | None = None,
 ):
     from .backends.port import load_profile, validate_store_profile
 
-    if store_state is not None:
-        dev_file = Path(store_state).expanduser() / "device.json"
-        if not dev_file.is_file():
+    selected = diagnostics if diagnostics is not None else {}
+    selected.update({"source": None, "reason": "no companion device profile", "candidates": []})
+    explicit = store_state is not None
+    candidate = (Path(store_state).expanduser() if explicit else session_path.parent) / "device.json"
+    record = {"path": str(candidate), "status": "missing"}
+    selected["candidates"].append(record)
+    if not explicit:
+        other = Path(state).expanduser() / "device.json"
+        if other.absolute() != candidate.absolute():
+            selected["candidates"].append({
+                "path": str(other), "status": "not_selected",
+                "reason": "outside the session directory; select explicitly with --store-state",
+            })
+    if not candidate.is_file():
+        record["reason"] = "device.json is missing or is not a file"
+        if explicit:
             raise ConfigError(
-                "Store state directory is missing device.json: "
-                + str(dev_file)
-                + ". Next: provision a store profile with `hiro device new` or pass --store-state <dir>."
+                f"Store state directory is missing device.json: {candidate}. "
+                "Next: provision a store profile with `hiro device new` or pass --store-state <dir>."
             )
-        profile = load_profile(dev_file)
-        try:
-            validate_store_profile(profile)
-        except Exception as exc:
-            raise ConfigError(str(exc)) from exc
-        return profile
-
-    candidates = [session_path.parent / "device.json", Path(state).expanduser() / "device.json"]
-    seen: set[Path] = set()
-    for candidate in candidates:
-        resolved = candidate.resolve() if candidate.exists() else candidate
-        if resolved in seen or not candidate.is_file():
-            continue
-        seen.add(resolved)
+    else:
         try:
             profile = load_profile(candidate)
             validate_store_profile(profile)
+        except Exception as exc:
+            # Parser errors may contain credential values; report the failure category only.
+            record.update({"status": "invalid", "reason": f"invalid device profile ({type(exc).__name__}); run hiro device verify"})
+            if explicit:
+                raise ConfigError(f"Invalid store device profile: {candidate}. Next: run `hiro device verify` for that directory or select another --store-state.") from exc
+        else:
+            record["status"] = "selected"
+            selected.update({"source": str(candidate.resolve()), "reason": "explicit --store-state" if explicit else "companion device beside session"})
             return profile
-        except Exception:
-            continue
+    selected["reason"] = "checking with session fields only; no valid companion device profile"
+    selected["guidance"] = "To use a device from another directory, explicitly pass --store-state <device-directory>."
     return None
 
 
@@ -625,6 +633,8 @@ def check_session_online(
             "storefront": summary["storefront"],
             "guid_shape": summary["guid"]["shape"],
             "used_device_profile": False,
+            "device_profile_source": None,
+            "device_profile_selection": {"source": None, "reason": "not checked: incomplete session", "candidates": []},
             "reason": "missing dsid or passwordToken in session",
             "guidance": "Session file is missing required fields (dsid or passwordToken). " + recovery,
         }
@@ -633,7 +643,11 @@ def check_session_online(
     if "guid" not in raw_dict:
         raw_dict["guid"] = ""
     store_session = StoreSession.from_dict(raw_dict)
-    profile = _resolve_optional_store_profile(target, store_state=store_state, state=state)
+    selection: dict = {}
+    profile = _resolve_optional_store_profile(target, store_state=store_state, state=state, diagnostics=selection)
+    selected_source = selection.get("source")
+    if selected_source:
+        recovery = _session_recovery_guidance(target, state=state, store_state=Path(selected_source).parent)
 
     if clock is None:
         clock_obj = Clock()
@@ -737,6 +751,8 @@ def check_session_online(
             "storefront": store_session.storefront,
             "guid_shape": summary["guid"]["shape"],
             "used_device_profile": profile is not None,
+            "device_profile_source": selected_source,
+            "device_profile_selection": selection,
             "reason": (failure_info or {}).get("reason") or str(exc),
             "guidance": "Session expired or invalid. " + recovery if failure_info is not None else PROBE_ERROR_GUIDANCE,
         }
@@ -756,6 +772,8 @@ def check_session_online(
         "storefront": store_session.storefront,
         "guid_shape": summary["guid"]["shape"],
         "used_device_profile": profile is not None,
+        "device_profile_source": selected_source,
+        "device_profile_selection": selection,
         "reason": reason,
         "guidance": (
             None if valid else "Session expired or invalid. " + recovery if status_label == "expired"

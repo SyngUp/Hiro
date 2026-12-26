@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import plistlib
 import tempfile
 import unittest
@@ -252,9 +253,60 @@ class SessionCheckTests(unittest.TestCase):
 
         self.assertTrue(result["valid"])
         self.assertTrue(result["used_device_profile"])
+        self.assertEqual(result["device_profile_source"], str((store_dir / "device.json").resolve()))
+        self.assertEqual(result["device_profile_selection"]["candidates"][0]["status"], "selected")
         self.assertEqual(result["requests"], 2)
         self.assertTrue(bool(calls[1][2].get("X-Apple-AMD")))
         self.assertTrue(bool(calls[1][2].get("X-Apple-AMD-M")))
+
+    def test_explicit_session_never_borrows_cwd_device_and_can_select_it_explicitly(self):
+        fake_http, _ = self._make_fake_http(200, b'{"status": 0}')
+        previous_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            custom = _write_sample_session(root / "sessions" / "saved.json")
+            observations = []
+            try:
+                for name in ("first cwd", "second cwd"):
+                    cwd = root / name
+                    other = cwd / "state"
+                    _create_hiro_device_dir(other)
+                    os.chdir(cwd)
+                    result = check_session_online(custom, http=fake_http)
+                    observations.append(result["device_profile_source"])
+                    self.assertFalse(result["used_device_profile"])
+                    selection = result["device_profile_selection"]
+                    self.assertEqual([item["status"] for item in selection["candidates"]], ["missing", "not_selected"])
+                    self.assertIn("--store-state", selection["guidance"])
+                    explicit = check_session_online(custom, store_state=other, http=fake_http)
+                    self.assertTrue(explicit["used_device_profile"])
+                    self.assertEqual(explicit["device_profile_source"], str((other / "device.json").resolve()))
+                    self.assertEqual(explicit["device_profile_selection"]["reason"], "explicit --store-state")
+            finally:
+                os.chdir(previous_cwd)
+            self.assertEqual(observations, [None, None])
+
+    def test_invalid_companion_is_visible_without_fallback_or_credential_echo(self):
+        fake_http, _ = self._make_fake_http(200, b'{"status": 0}')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            custom = _write_sample_session(root / "sessions" / "saved.json")
+            (custom.parent / "device.json").write_text("synthetic profile", encoding="utf-8")
+            other = root / "other"
+            _create_hiro_device_dir(other)
+            with patch("hiro.backends.port.load_profile", side_effect=ValueError("synthetic-sensitive-value")) as load:
+                result = check_session_online(custom, state=other, http=fake_http)
+                self.assertFalse(result["used_device_profile"])
+                self.assertEqual(load.call_count, 1)
+                candidates = result["device_profile_selection"]["candidates"]
+                self.assertEqual(candidates[0]["status"], "invalid")
+                self.assertIn("ValueError", candidates[0]["reason"])
+                self.assertEqual(candidates[1]["status"], "not_selected")
+                self.assertNotIn("synthetic-sensitive-value", json.dumps(result))
+                with self.assertRaises(ConfigError) as caught:
+                    check_session_online(custom, store_state=custom.parent, http=fake_http)
+                self.assertIn("Invalid store device profile", str(caught.exception))
+                self.assertNotIn("synthetic-sensitive-value", str(caught.exception))
 
     def test_check_expired_http_401_and_store_rejection_return_guidance(self) -> None:
         fake_401, _ = self._make_fake_http(401, b"unauthorized")
