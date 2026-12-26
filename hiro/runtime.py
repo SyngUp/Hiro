@@ -27,6 +27,7 @@ from .backends.port import (
     require_store_profile,
 )
 from .auth_types import SessionProfile
+from .cancellation import ProgressJournal, RunCancelled, notify_cancel
 from .errors import CkcError, ConfigError, FpsError, LinkError, MediaError, PlaylistError, service_error_hint
 from .identity import normalize_android_user_agent
 from .log import format_bytes, get_logger, mask_dsid, sanitize_url
@@ -3104,6 +3105,7 @@ class Runtime:
                 for state, payload in _run_song_jobs(
                     list(zip(selected, targets)), _run_collection_item,
                     song_concurrency=song_concurrency, lease=lease, ordered_targets=needs_stream_tags,
+                    summary_context={'output_dir': str(summary_dir), 'quality': quality, 'input_url': link.url},
                 ):
                     (succeeded if state == 'ok' else failed).append(payload)
             finally:
@@ -3735,6 +3737,7 @@ class Runtime:
                 for state, payload in _run_song_jobs(
                     [(track,) for track in tracks], _run_station_track,
                     song_concurrency=song_concurrency, lease=lease, ordered_targets=True,
+                    summary_context={'output_dir': str(out_dir), 'quality': quality, 'input_url': station_url},
                 ):
                     (succeeded if state == 'ok' else failed).append(payload)
             finally:
@@ -4568,6 +4571,9 @@ class Runtime:
             for state, payload in _run_song_jobs(
                 queue, _run_queue_item, song_concurrency=song_concurrency, lease=lease,
                 ordered_targets=batch_needs_stream_tags,
+                summary_context={'output_dir': str(out_dir), 'quality': quality,
+                                 'additional_not_started': [{'url': item.url, 'adam_id': item.resource_id, 'status': 'not_started'} for item in station_links]},
+                known_succeeded=succeeded, known_failed=failed,
             ):
                 (succeeded if state == 'ok' else failed).append(payload)
             if batch_needs_stream_tags and playlist_collections:
@@ -4596,7 +4602,9 @@ class Runtime:
             lease_summary = self._stop_lease(ctx)
 
         station_prechecks: list[dict[str, Any]] = []
+        station_journal = ProgressJournal(out_dir)
         for station_link in station_links:
+            previous_successes, previous_failures = len(succeeded), len(failed)
             try:
                 station_res = self.run_radio(
                     station_link.url,
@@ -4686,6 +4694,20 @@ class Runtime:
                         'faststart': station_res.get('faststart'),
                         'station_type': station_res.get('station_type'),
                     })
+            except KeyboardInterrupt as error:
+                notify_cancel(error)
+                partial = dict(getattr(error, 'partial_summary', {}) or {})
+                done_items = [*succeeded, *partial.get('succeeded', [])]
+                bad_items = [*failed, *partial.get('failed', [])]
+                if not partial:
+                    bad_items.append({'url': station_link.url, 'adam_id': station_link.resource_id, 'status': 'interrupted', 'error': 'Cancelled before station completed'})
+                remaining = [*partial.get('not_started', []), *[{'url': item.url, 'adam_id': item.resource_id, 'status': 'not_started'} for item in station_links[station_links.index(station_link) + 1:]]]
+                if station_journal.path:
+                    partial.setdefault('progress_path', str(station_journal.path))
+                raise RunCancelled({**partial, 'mode': 'batch', 'output_dir': str(out_dir),
+                                    'succeeded': done_items, 'failed': bad_items, 'not_started': remaining,
+                                    'total': len(done_items) + len(bad_items) + len(remaining),
+                                    'succeeded_count': len(done_items), 'failed_count': len(bad_items), 'not_started_count': len(remaining)}, error) from error
             except Exception as exc:
                 _log.error('station failed (id={}): {}', station_link.resource_id, exc)
                 failed.append({
@@ -4695,6 +4717,10 @@ class Runtime:
                     'error_type': type(exc).__name__,
                     'error': str(exc),
                 })
+            for entry in succeeded[previous_successes:]:
+                station_journal.record('ok', entry)
+            for entry in failed[previous_failures:]:
+                station_journal.record('err', entry)
 
         if ctx.get('precheck') is None and station_prechecks:
             ctx['precheck'] = _summarize_station_prechecks(station_prechecks)
@@ -4734,20 +4760,26 @@ class Runtime:
         }
 
 
-def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool, ordered_targets: bool):
-    """Yield results in input order. Lease renewals must stay serial."""
-    if lease or song_concurrency == 1 or len(items) <= 1:
-        for pos, item in enumerate(items, 1):
-            yield run_item(pos, *item, reserve=nullcontext)
-        return
-
-    from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-
-    # Dispatch and downloads run concurrently. Only the filename reservation
-    # must follow input order so collisions match the serial dry-run.
+def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool, ordered_targets: bool, summary_context=None, known_succeeded=(), known_failed=()):
+    """Yield input-ordered results, durably recording completion before any wait."""
+    context = dict(summary_context or {})
+    journal = ProgressJournal(context.get('output_dir'))
+    results = {}
+    started = set()
     condition = threading.Condition()
+    stopping = threading.Event()
     next_pos = 1
-    finished: set[int] = set()
+    finished = set()
+    cancel_announced = False
+
+    def announce(error):
+        nonlocal cancel_announced
+        with condition:
+            if cancel_announced:
+                error.cancel_notified = True
+            else:
+                notify_cancel(error)
+                cancel_announced = True
 
     def advance(pos):
         nonlocal next_pos
@@ -4762,42 +4794,121 @@ def _run_song_jobs(items, run_item, *, song_concurrency: int, lease: bool, order
     @contextmanager
     def reserve(pos):
         with condition:
-            condition.wait_for(lambda: pos <= next_pos)
+            condition.wait_for(lambda: stopping.is_set() or pos <= next_pos)
+            if stopping.is_set():
+                raise KeyboardInterrupt()
             yield
             advance(pos)
 
     def run(pos, *item):
+        if stopping.is_set():
+            raise KeyboardInterrupt()
+        with condition:
+            started.add(pos)
         try:
-            return run_item(pos, *item, reserve=reserve)
+            outcome = run_item(pos, *item, reserve=reserve if ordered_targets else nullcontext)
+            with condition:
+                results[pos] = outcome
+                journal.record(outcome[0], outcome[1])
+            return outcome
+        except KeyboardInterrupt as error:
+            stopping.set()
+            announce(error)
+            raise
         finally:
-            # A failed dispatch must free its worker even if an earlier track
-            # has not reached the resolver yet.
-            if ordered_targets:
-                with condition:
-                    advance(pos)
+            with condition:
+                advance(pos)
 
-    # Only submit work for free slots. On Ctrl+C the remaining items have
-    # never entered the executor, so shutdown only waits for active tracks.
-    jobs = iter(enumerate(items, 1))
-    results: list[Any] = [None] * len(items)
-    pending: dict[Future, int] = {}
+    def identity(pos, item):
+        entry = {'index': pos, 'status': 'interrupted' if pos in started else 'not_started'}
+        for value in item:
+            for attribute in ('adam_id', 'url', 'title'):
+                text = getattr(value, attribute, None)
+                if text:
+                    entry[attribute] = str(text)
+            if isinstance(value, Path):
+                entry['output'] = str(value)
+        if context.get('input_url'):
+            entry.setdefault('url', context['input_url'])
+        return entry
+
+    def cancelled(error):
+        announce(error)
+        completed_payloads = [value[1] for value in results.values()]
+        succeeded = [item for item in known_succeeded if item not in completed_payloads]
+        failed = [item for item in known_failed if item not in completed_payloads]
+        not_started = list(context.pop('additional_not_started', []))
+        for pos, item in enumerate(items, 1):
+            if pos in results:
+                state, payload = results[pos]
+                payload = dict(payload)
+                if context.get('input_url'):
+                    payload.setdefault('url', context['input_url'])
+                (succeeded if state == 'ok' else failed).append(payload)
+            elif pos in started:
+                failed.append({**identity(pos, item), 'error_type': 'KeyboardInterrupt', 'error': 'Cancelled before item completion; check retained files before retrying'})
+            else:
+                not_started.append(identity(pos, item))
+        summary = {**context, 'mode': 'batch', 'status': 'cancelled',
+                   'total': len(succeeded) + len(failed) + len(not_started),
+                   'succeeded': succeeded, 'failed': failed, 'not_started': not_started,
+                   'succeeded_count': len(succeeded), 'failed_count': len(failed), 'not_started_count': len(not_started)}
+        if journal.path:
+            summary['progress_path'] = str(journal.path)
+        return RunCancelled(summary, error)
+
+    if lease or song_concurrency == 1 or len(items) <= 1:
+        try:
+            for pos, item in enumerate(items, 1):
+                yield run(pos, *item)
+        except KeyboardInterrupt as error:
+            raise cancelled(error) from error
+        return
+
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     pool = ThreadPoolExecutor(max_workers=song_concurrency, thread_name_prefix='hiro-song')
+    pending = {}
+    jobs = iter(enumerate(items, 1))
+    next_yield = 1
     try:
         while True:
-            while len(pending) < song_concurrency:
+            while not stopping.is_set() and len(pending) < song_concurrency:
                 job = next(jobs, None)
                 if job is None:
                     break
                 pos, item = job
                 pending[pool.submit(run, pos, *item)] = pos
+            if stopping.is_set():
+                for future in pending:
+                    if future.done():
+                        future.result()
+                raise KeyboardInterrupt()
             if not pending:
                 break
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
-                results[pending.pop(future) - 1] = future.result()
+                pending.pop(future)
+                future.result()
+            while next_yield in results:
+                yield results[next_yield]
+                next_yield += 1
+    except KeyboardInterrupt as error:
+        stopping.set()
+        announce(error)
+        with condition:
+            condition.notify_all()
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+        for future in pending:
+            if future.done() and not future.cancelled():
+                worker_error = future.exception()
+                for note in tuple(getattr(worker_error, '__notes__', ())):
+                    if str(note) not in getattr(error, '__notes__', ()):
+                        error.add_note(str(note))
+        raise cancelled(error) from error
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
-    yield from results
 
 
 def _is_collection_link(link: StoreLink) -> bool:

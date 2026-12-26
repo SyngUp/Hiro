@@ -26,6 +26,7 @@ import httpx
 
 from ..backends.port import load_store_session, make_store_client, open_sap, require_store_profile
 from ..errors import ConfigError, HiroError, NetError
+from ..cancellation import ProgressJournal, RunCancelled, notify_cancel
 from ..log import get_logger, redact_text
 from ..net import Clock, HttpClient
 from .constants import DESKTOP_PLATFORM, DESKTOP_USER_AGENT, DESKTOP_VERSION
@@ -534,6 +535,7 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
     if len(paths) > 1 and (options.title is not None or options.track_number is not None or options.fingerprint_file is not None):
         raise ConfigError("Title, track number, and fingerprint file overrides require one input")
     items: list[dict] = []
+    journal = ProgressJournal()
     client = None
     initializing = False
     try:
@@ -584,6 +586,24 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                             item.update(client.upload_one(frozen, prepared.metadata, identity_hash=_digest(frozen), provider=provider))
                 item["ok"] = True
                 item["stage"] = "prepared" if dry_run else "completed"
+                item['status'] = 'succeeded'
+            except KeyboardInterrupt as error:
+                notify_cancel(error)
+                progress = getattr(client, 'item_result', None) if client is not None else None
+                if isinstance(progress, dict):
+                    item.update(progress)
+                item.update(ok=False, status='interrupted', error_type='KeyboardInterrupt', error='Cancelled; check completed cloud work before retrying')
+                journal.record('interrupted', item)
+                succeeded = [entry for entry in items if entry.get('ok')]
+                failed = [entry for entry in items if not entry.get('ok')]
+                not_started = [{'source': str(Path(value).expanduser()), 'status': 'not_started'} for value in paths[len(items):]]
+                summary = {'mode': 'upload-dry-run' if dry_run else 'upload', 'status': 'cancelled',
+                           'total': len(paths), 'items': items, 'succeeded': succeeded, 'failed': failed,
+                           'not_started': not_started, 'succeeded_count': len(succeeded),
+                           'failed_count': len(failed), 'not_started_count': len(not_started)}
+                if journal.path:
+                    summary['progress_path'] = str(journal.path)
+                raise RunCancelled(summary, error) from error
             except Exception as error:
                 if isinstance(error, (KeyboardInterrupt, SystemExit)):
                     raise
@@ -603,7 +623,9 @@ def upload_files(paths: Sequence[Path | str], options: UploadOptions, *, event=N
                 if initializing and isinstance(error, ConfigError):
                     raise
                 initializing = False
+                item["status"] = "failed"
                 _log.warning("upload failed: {}", item["error"])
+            journal.record("ok" if item["ok"] else "err", item)
     finally:
         if client is not None:
             client.__exit__(None, None, None)

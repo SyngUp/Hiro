@@ -1305,7 +1305,7 @@ def mux_av_tracks(
                 from .mux import mux_av_fmp4_files
 
                 mux_av_fmp4_files(video_path, audio_path, part)
-            except BaseException as python_exc:
+            except Exception as python_exc:
                 _log.warning(
                     'pure-Python muxer failed (%s: %s); retrying with ffmpeg',
                     type(python_exc).__name__, python_exc,

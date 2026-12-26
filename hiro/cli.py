@@ -288,6 +288,11 @@ def _format_run_summary(summary: dict[str, Any]) -> str:
     if isinstance(verification, dict):
         notes.extend(str(note) for note in verification.get('warnings', ()) if note)
     notes.extend(str(note) for note in summary.get('warnings', ()) if note)
+    notes.extend(str(note) for note in summary.get('recovery_notes', ()) if note)
+    if status == 'cancelled':
+        notes.append(f"Not started: {summary.get('not_started_count', 0)}; completed outputs are retained.")
+        if summary.get('progress_path'):
+            notes.append('Item progress: ' + str(summary['progress_path']))
     repair = summary.get('alac_repair') or {}
     if isinstance(repair, dict) and int(repair.get('damaged', 0) or 0) > int(repair.get('repaired', 0) or 0):
         notes.append('Output retained, but some damaged frames remain unrepaired.')
@@ -1492,6 +1497,7 @@ def _run(args) -> int:
             except LinkError:
                 pass
         interpret_output_path(args.out, batch=collection_output)
+    args._cancel_inputs = urls
     if len(urls) == 1 and not getattr(args, '_quality_explicit', False):
         try:
             if parse_link(urls[0]).kind == 'station':
@@ -1646,6 +1652,7 @@ def _run(args) -> int:
 
 
 def _radio(args) -> int:
+    args._cancel_inputs = [args.station]
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
     _validate_media_inputs(args)
     _normalize_output_options(args)
@@ -2728,6 +2735,45 @@ def _emit_cli_error(error: Exception, *, json_mode: bool) -> None:
     print_json(payload)
 
 
+def _emit_cancelled(args, error: KeyboardInterrupt) -> int:
+    from .cancellation import notify_cancel
+    notify_cancel(error)
+    summary = dict(getattr(error, 'partial_summary', {}) or {})
+    summary.setdefault('mode', 'batch')
+    summary['status'] = 'cancelled'
+    summary.setdefault('succeeded', [])
+    summary.setdefault('failed', [])
+    summary.setdefault('not_started', [])
+    if not summary.get('total') and not summary['succeeded'] and not summary['failed']:
+        sources = list(getattr(args, '_cancel_inputs', []) or [])
+        if not sources and getattr(args, 'command', None) == 'upload':
+            sources = list(getattr(args, 'files', []) or [])
+        key = 'source' if getattr(args, 'command', None) == 'upload' else 'url'
+        if sources:
+            summary['failed'] = [{key: str(sources[0]), 'status': 'interrupted', 'error_type': 'KeyboardInterrupt',
+                                  'error': 'Cancelled before completion; inspect any retained files before retrying'}]
+        summary['not_started'] = [{key: str(value), 'status': 'not_started'} for value in sources[1:]]
+    summary.setdefault('total', len(summary['succeeded']) + len(summary['failed']) + len(summary['not_started']))
+    summary.setdefault('succeeded_count', len(summary['succeeded']))
+    summary.setdefault('failed_count', len(summary['failed']))
+    summary.setdefault('not_started_count', len(summary['not_started']))
+    notes = [redact_text(str(note)) for note in getattr(error, '__notes__', ())]
+    summary['recovery_notes'] = list(dict.fromkeys([*summary.get('recovery_notes', []), *notes]))
+    _save_run_report(args, summary)
+    if summary.get('mode') in ('upload', 'upload-dry-run'):
+        from .cli_upload import _format_upload_summary
+        text = _format_upload_summary(summary, verify=bool(getattr(args, 'verify', True)), mode=getattr(args, 'mode', 'auto'))
+        text += f"\nResult: cancelled; {summary['not_started_count']} not started. Check current cloud progress before retrying."
+        for key in ('report_path', 'retry_file', 'progress_path'):
+            if summary.get(key):
+                text += '\n  ' + key + ': ' + redact_text(str(summary[key]))
+        text += ''.join('\n  ' + note for note in summary['recovery_notes'])
+    else:
+        text = _format_run_summary(summary)
+    emit_action_output(args, summary, text)
+    return 130
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments, dispatch the selected subcommand, and return a process exit code."""
     raw_tokens = list(sys.argv[1:] if argv is None else argv)
@@ -2804,8 +2850,21 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "explain_config", False):
         print_json(explain_config(parser, args, config, raw_tokens))
         return 0
+    import signal
+    import threading
+    previous_sigint = None
+    if threading.current_thread() is threading.main_thread():
+        previous_sigint = signal.getsignal(signal.SIGINT)
+        def cancel_handler(_signum, _frame):
+            from .cancellation import notify_cancel
+            error = KeyboardInterrupt()
+            notify_cancel(error)
+            raise error
+        signal.signal(signal.SIGINT, cancel_handler)
     try:
         return args.func(args)
+    except KeyboardInterrupt as error:
+        return _emit_cancelled(args, error)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
     except HiroError as error:
@@ -2814,6 +2873,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # boundary: report and fail cleanly
         _emit_cli_error(exc, json_mode=bool(getattr(args, 'json', False)))
         return 1
+    finally:
+        if previous_sigint is not None:
+            signal.signal(signal.SIGINT, previous_sigint)
 
 
 if __name__ == "__main__":
