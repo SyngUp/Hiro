@@ -16,6 +16,7 @@ from .media_pipeline import validate_concurrency
 from .radio import validate_radio_duration, validate_radio_track_limit, validate_subtitles_mode
 from .urls import (
     parse_track_selection,
+    read_utf8_file,
     validate_dir_template,
     validate_disc_dir_template,
     validate_name_template,
@@ -464,15 +465,28 @@ def load_config(
     cwd: Path | None = None,
 ) -> HiroConfig:
     """Load and validate configuration from --config or ./hiro.toml."""
-    target = resolve_config_path(explicit_path, cwd=cwd)
+    try:
+        target = resolve_config_path(explicit_path, cwd=cwd)
+    except OSError as exc:
+        raise ConfigError(
+            'cannot inspect config file; check the file path and read permissions',
+            path=str(explicit_path or DEFAULT_CONFIG_FILENAME),
+            code='input_read_failed', errno=exc.errno,
+        ) from exc
     if target is None:
         return HiroConfig(path=None)
 
     try:
-        text = target.read_text(encoding="utf-8")
+        text = read_utf8_file(target, label='config file')
         document = tomllib.loads(text)
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"failed to parse config file {target}: {exc}", path=str(target)) from exc
+    except tomllib.TOMLDecodeError as exc:
+        import re
+        location = re.search(r'\(at line (\d+), column (\d+)\)', str(exc))
+        line = getattr(exc, 'lineno', None) or (int(location[1]) if location else len(text.splitlines()) or 1)
+        raise ConfigError(
+            'failed to parse config file; correct the TOML syntax and retry',
+            path=str(target), line=line, code='config_syntax_invalid',
+        ) from exc
 
     if not isinstance(document, dict):
         raise ConfigError("config root must be a TOML table", path=str(target))

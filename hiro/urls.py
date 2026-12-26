@@ -75,7 +75,32 @@ class StoreLink:
         }
 
 
+class BatchURL(str):
+    """String-compatible manifest entry retaining its source location."""
+
+    def __new__(cls, value: str, path: Path, line: int):
+        entry = super().__new__(cls, value)
+        entry.source_path = str(path)
+        entry.source_line = line
+        return entry
+
+    def strip(self, chars: str | None = None) -> BatchURL:
+        return BatchURL(super().strip(chars), Path(self.source_path), self.source_line)
+
+
 def parse_link(url: str) -> StoreLink:
+    """Parse a link and preserve manifest location in any input error."""
+    try:
+        return _parse_link(url)
+    except (LinkError, ValueError) as exc:
+        if isinstance(url, BatchURL):
+            detail = dict(exc.detail) if isinstance(exc, LinkError) else {}
+            detail.update(path=url.source_path, line=url.source_line)
+            raise LinkError('invalid URL in batch file; correct this line and retry', **detail) from exc
+        raise
+
+
+def _parse_link(url: str) -> StoreLink:
     """Parse a store media URL into a ``StoreLink``, raising ``LinkError`` if invalid."""
     if not url or not isinstance(url, str):
         raise LinkError('empty link')
@@ -162,19 +187,36 @@ def select_tracks(items, spec: str | None) -> list:
     return selected
 
 
+def read_utf8_file(path: str | Path, *, label: str) -> str:
+    """Read user text as UTF-8 (with optional BOM), with actionable file errors."""
+    target = Path(path).expanduser()
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        raise ConfigError(
+            f'cannot read {label}; check the file path and read permissions',
+            path=str(target), code='input_read_failed', errno=exc.errno,
+        ) from exc
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError as exc:
+        prefix = exc.object[:exc.start].decode('utf-8', errors='ignore')
+        line = len(re.split(r'\r\n|\r|\n', prefix))
+        raise ConfigError(
+            f'{label} is not valid UTF-8; save the file as UTF-8 and retry',
+            path=str(target), line=line, code='input_encoding_invalid', encoding='utf-8',
+        ) from exc
+
+
 def read_batch_file(path: str | Path) -> list[str]:
     """Read non-empty, non-comment URLs from a batch manifest file."""
     target = Path(path).expanduser()
-    if not target.exists():
-        raise ConfigError('batch file not found', path=str(target))
-    if target.is_dir():
-        raise ConfigError('batch file path is a directory', path=str(target))
     urls: list[str] = []
-    for raw in target.read_text(encoding='utf-8').splitlines():
+    for line_number, raw in enumerate(read_utf8_file(target, label='batch file').splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
-        urls.append(line)
+        urls.append(BatchURL(line, target, line_number))
     if not urls:
         raise ConfigError('batch file contains no URLs', path=str(target))
     return urls

@@ -1,12 +1,64 @@
 import unittest
+import errno
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 
 from hiro.urls import parse_link
 from hiro.errors import LinkError
+from hiro.errors import ConfigError
+from hiro.urls import read_batch_file
 
 BASE = 'https://music.apple.com'
 
 
 class LinkTests(unittest.TestCase):
+    def test_batch_bom_comments_blanks_and_source_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'urls.txt'
+            source.write_text('# links\n\n' + BASE + '/us/song/demo/1\n', encoding='utf-8-sig')
+            self.assertEqual(read_batch_file(source), [BASE + '/us/song/demo/1'])
+            source.write_text('# links\n\ninvalid\n', encoding='utf-8-sig')
+            with self.assertRaises(LinkError) as caught:
+                parse_link(read_batch_file(source)[0].strip())
+            self.assertEqual(caught.exception.detail['line'], 3)
+            self.assertEqual(caught.exception.detail['path'], str(source))
+
+    def test_batch_encoding_and_permission_errors_are_structured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'urls.txt'
+            source.write_bytes(b'\xef\xbb\xbf# links\r\n\r\n\xff')
+            with self.assertRaises(ConfigError) as caught:
+                read_batch_file(source)
+            self.assertEqual(caught.exception.detail['line'], 3)
+            self.assertIn('UTF-8', str(caught.exception))
+            with patch.object(Path, 'read_bytes', side_effect=PermissionError(errno.EACCES, 'denied')):
+                with self.assertRaises(ConfigError) as denied:
+                    read_batch_file(source)
+            self.assertEqual(denied.exception.detail['code'], 'input_read_failed')
+            self.assertEqual(denied.exception.detail['path'], str(source))
+
+    def test_config_bom_and_encoding_error_location(self) -> None:
+        from hiro.config import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'options.toml'
+            source.write_text('[run]\nquality = "aac"\n', encoding='utf-8-sig')
+            self.assertEqual(load_config(source).values_for(('run',))['quality'], 'aac')
+            source.write_bytes(b'[run]\n# options\n\xff')
+            with self.assertRaises(ConfigError) as caught:
+                load_config(source)
+            self.assertEqual(caught.exception.detail['line'], 3)
+            self.assertEqual(caught.exception.detail['code'], 'input_encoding_invalid')
+            source.write_text('[run]\nquality = [\n', encoding='utf-8')
+            with self.assertRaises(ConfigError) as syntax:
+                load_config(source)
+            self.assertEqual(syntax.exception.detail['code'], 'config_syntax_invalid')
+            self.assertGreaterEqual(syntax.exception.detail['line'], 2)
+            with patch.object(Path, 'read_bytes', side_effect=PermissionError(errno.EACCES, 'denied')):
+                with self.assertRaises(ConfigError) as denied:
+                    load_config(source)
+            self.assertEqual(denied.exception.detail['code'], 'input_read_failed')
+
     def test_album(self) -> None:
         link = parse_link(BASE + '/us/album/whenever-you-need-somebody/1624945511')
         self.assertEqual((link.kind, link.resource_id), ('album', '1624945511'))
