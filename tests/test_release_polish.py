@@ -63,6 +63,15 @@ class SingleSourceVersionTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), f'hiro {expected}')
 
+    def test_package_version_matches_latest_released_changelog_entry(self) -> None:
+        import re
+
+        text = (REPO / 'CHANGELOG.md').read_text(encoding='utf-8')
+        self.assertIn('## [Unreleased]', text)
+        released = re.search(r'^## \[([0-9]+\.[0-9]+\.[0-9]+)\] - \d{4}-\d{2}-\d{2}$', text, re.MULTILINE)
+        self.assertIsNotNone(released)
+        self.assertEqual(hiro._read_pyproject_version(REPO / 'pyproject.toml'), released.group(1))
+
     def test_resolve_version_falls_back_to_pyproject_when_not_installed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pp = Path(tmp) / 'pyproject.toml'
