@@ -2541,6 +2541,33 @@ def _cli_has_out_flag(argv: list[str]) -> bool:
     return False
 
 
+def _json_requested(tokens: list[str], default: bool = False) -> bool:
+    enabled = default
+    for token in tokens:
+        if token == '--':
+            break
+        if token in ('--json', '--no-json'):
+            enabled = token == '--json'
+    return enabled
+
+
+def _emit_cli_error(error: Exception, *, json_mode: bool) -> None:
+    """Keep failure output machine-readable without exposing raw error details."""
+    _log.error('{}', error)
+    if not json_mode:
+        return
+    detail = error.detail if isinstance(error, HiroError) else {}
+    stage = str(getattr(error, 'stage', 'unknown'))
+    steps = {'config': 'Check the named option or file, then retry. Use --help for valid options.', 'link': 'Check the source link and any batch-file line reported.', 'net': 'Check the network or proxy, then retry.', 'identity': 'Check the selected device and session with hiro session show.'}
+    payload = {'ok': False, 'status': 'failed', 'error': {
+        'code': redact_text(str(detail.get('code') or type(error).__name__)),
+        'stage': stage, 'message': redact_text(str(error)),
+        'retryable': bool(detail.get('retryable', stage == 'net')),
+        'next_step': redact_text(str(detail.get('next_step') or steps.get(stage, 'Keep the error and retained output information; retry only after checking the cause.'))),
+    }}
+    print_json(payload)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments, dispatch the selected subcommand, and return a process exit code."""
     raw_tokens = list(sys.argv[1:] if argv is None else argv)
@@ -2555,10 +2582,29 @@ def main(argv: list[str] | None = None) -> int:
         config = HiroConfig() if '--no-config' in option_tokens else load_config(config_path)
     except HiroError as error:
         setup_logging(verbose=False, quiet=False)
-        _log.error("{}", error)
+        _emit_cli_error(error, json_mode=_json_requested(raw_tokens))
         return 2
-    parser = build_parser(config=config)
-    args = parser.parse_args(argv)
+    try:
+        parser = build_parser(config=config)
+    except HiroError as error:
+        setup_logging(verbose=False, quiet=False)
+        _emit_cli_error(error, json_mode=_json_requested(raw_tokens))
+        return 2
+    if _json_requested(raw_tokens):
+        import contextlib
+        import io
+        parse_errors = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(parse_errors):
+                args = parser.parse_args(argv)
+        except SystemExit as error:
+            if error.code != 2:
+                raise
+            setup_logging(verbose=False, quiet=False)
+            _emit_cli_error(ConfigError(parse_errors.getvalue().strip()), json_mode=True)
+            return 2
+    else:
+        args = parser.parse_args(argv)
     out_from_config = False
     if not config.is_empty:
         cmd_path: tuple[str, ...] = (args.command,)
@@ -2595,10 +2641,10 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 1
     except HiroError as error:
-        _log.error("{}", error)
+        _emit_cli_error(error, json_mode=bool(getattr(args, 'json', False)))
         return 2
     except Exception as exc:  # boundary: report and fail cleanly
-        _log.error("{}", exc)
+        _emit_cli_error(exc, json_mode=bool(getattr(args, 'json', False)))
         return 1
 
 

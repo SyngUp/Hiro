@@ -213,6 +213,24 @@ class OutputPolicyTests(unittest.TestCase):
             self.assertEqual(process.call_args.kwargs['stdin'], subprocess.DEVNULL)
             self.assertIn('-nostdin', process.call_args.args[0])
 
+    def test_json_errors_have_stable_structure_at_all_cli_boundaries(self) -> None:
+        from hiro.errors import ConfigError, NetError
+        scenarios = [(['--json', '--config', 'missing.toml', 'doctor'], None, 2), (['--json', 'run', '--unknown-option'], None, 2), (['--json', 'run', 'https://example.invalid/item/1'], NetError('offline token=synthetic-error-token'), 2), (['--json', 'run', 'https://example.invalid/item/1'], RuntimeError('synthetic failure'), 1)]
+        for argv, error, expected in scenarios:
+            with self.subTest(argv=argv, error=error), patch.object(Runtime, 'create') as create:
+                create.return_value.run.side_effect = error
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    rc = cli.main(['--no-config', *argv] if '--config' not in argv else argv)
+                self.assertEqual(rc, expected)
+                payload = json.loads(out.getvalue())
+                self.assertFalse(payload['ok'])
+                self.assertEqual(payload['status'], 'failed')
+                self.assertEqual(set(payload['error']), {'code', 'stage', 'message', 'retryable', 'next_step'})
+                self.assertNotIn('synthetic-error-token', out.getvalue())
+                self.assertTrue(payload['error']['next_step'])
+        self.assertFalse(cli._json_requested(['--json', '--no-json']))
+
     def test_login_summary_omits_credentials_and_includes_guid_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
