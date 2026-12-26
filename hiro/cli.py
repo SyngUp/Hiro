@@ -1440,7 +1440,13 @@ def _validate_media_inputs(args, urls: list[str] | None = None) -> None:
         from .radio import normalize_station_id
         normalize_station_id(args.station)
     validate_concurrency(args.concurrency)
-    validate_concurrency(args.song_concurrency)
+    try:
+        validate_concurrency(args.song_concurrency)
+    except ConfigError as exc:
+        raise ConfigError(
+            f'--song-concurrency must be between {MIN_CONCURRENCY} and {MAX_CONCURRENCY}',
+            song_concurrency=args.song_concurrency,
+        ) from exc
     if getattr(args, 'duration', None) is not None:
         validate_radio_duration(args.duration)
     if getattr(args, 'limit', None) is not None:

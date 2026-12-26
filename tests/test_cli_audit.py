@@ -89,7 +89,7 @@ class CliAuditTests(unittest.TestCase):
                 load_config(path)
         for value in ('nan', 'inf', '-1', '0'):
             with patch.object(Runtime, 'create') as create:
-                self.assertEqual(self.invoke(['run', 'one', '--timeout', value])[0], 2)
+                self.assertEqual(self.invoke(['run', f'https://{STORE_HOST}/us/song/1', '--timeout', value])[0], 2)
                 create.assert_not_called()
 
     def test_two_factor_command_has_bounded_wait_and_cleans_tree(self):
@@ -282,7 +282,8 @@ class CliAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / 'config.toml'
             config.write_text('json=true\n', encoding='utf-8')
-            for flags in (['--no-json', 'run', 'one'], ['run', 'one', '--no-json']):
+            url = f'https://{STORE_HOST}/us/song/1'
+            for flags in (['--no-json', 'run', url], ['run', url, '--no-json']):
                 with patch.object(Runtime, 'create', return_value=SimpleNamespace(run=Mock(return_value={'output': 'track.m4a'}))):
                     rc, out, _ = self.invoke(['--config', str(config), *flags])
                 self.assertEqual(rc, 0)
@@ -290,7 +291,7 @@ class CliAuditTests(unittest.TestCase):
 
     def test_quiet_retains_result_and_doctor_combines_checks(self):
         with patch.object(Runtime, 'create', return_value=SimpleNamespace(run=Mock(return_value={'output': 'track.m4a'}))):
-            rc, out, _ = self.invoke(['run', 'one', '-q'])
+            rc, out, _ = self.invoke(['run', f'https://{STORE_HOST}/us/song/1', '-q'])
         self.assertEqual(rc, 0)
         self.assertIn('track.m4a', out)
         with patch('hiro.doctor.build_doctor_report', return_value={'local': True}) as local, patch('hiro.doctor.probe_endpoints', return_value={'endpoint': {'ok': False}}) as net, patch('hiro.doctor.doctor_report_ok', return_value=False), patch('hiro.net.HttpClient'):

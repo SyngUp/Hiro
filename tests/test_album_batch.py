@@ -32,7 +32,7 @@ from hiro.live import (
 from tests._fixtures_mp4 import build_init, build_segment
 from hiro.net import DEFAULT_RETRIES
 from hiro.runtime import Runtime
-from hiro.urls import parse_track_selection, read_batch_file, select_tracks
+from hiro.urls import STORE_HOST, parse_track_selection, read_batch_file, select_tracks
 
 SPCK = bytes(range(1, 17))
 SEED = 11
@@ -965,15 +965,15 @@ class CliBatchAndNetOptionsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out_buf = io.StringIO()
             with patch.object(Runtime, 'run', fake_run), contextlib.redirect_stdout(out_buf):
-                rc = cli.main(['run', 'https://music.example/jp/album/9000', '--state', tmp])
+                rc = cli.main(['run', f'https://{STORE_HOST}/jp/album/9000', '--state', tmp])
         self.assertEqual(rc, 1)
 
     def test_cli_run_rejects_missing_urls_and_invalid_net_flags(self) -> None:
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             rc_no_url = cli.main(['run'])
-            rc_bad_timeout = cli.main(['run', 'https://music.example/song/1', '--timeout', '0'])
-            rc_bad_retries = cli.main(['run', 'https://music.example/song/1', '--retries', '-1'])
+            rc_bad_timeout = cli.main(['run', f'https://{STORE_HOST}/us/song/1', '--timeout', '0'])
+            rc_bad_retries = cli.main(['run', f'https://{STORE_HOST}/us/song/1', '--retries', '-1'])
         self.assertEqual(rc_no_url, 2)
         self.assertEqual(rc_bad_timeout, 2)
         self.assertEqual(rc_bad_retries, 2)

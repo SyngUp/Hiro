@@ -13,6 +13,7 @@ from unittest import mock
 
 from hiro import cli
 from hiro.runtime import Runtime
+from hiro.urls import STORE_HOST
 
 
 class CliStoreStateTests(unittest.TestCase):
@@ -136,11 +137,11 @@ class CliStoreStateTests(unittest.TestCase):
             store_dir = Path(tmp) / 'store'
             with patch.object(Runtime, 'run', fake_run), contextlib.redirect_stdout(io.StringIO()):
                 code1 = cli.main([
-                    'run', 'https://music.example/song/1',
+                    'run', f'https://{STORE_HOST}/us/song/1',
                     '--state', str(state_dir),
                 ])
                 code2 = cli.main([
-                    'run', 'https://music.example/song/2',
+                    'run', f'https://{STORE_HOST}/us/song/2',
                     '--quality', 'aac', '-o', 'out.m4a',
                     '--source', 'enhanced-hls',
                     '--state', str(state_dir),
@@ -149,8 +150,8 @@ class CliStoreStateTests(unittest.TestCase):
         self.assertEqual(code1, 0)
         self.assertEqual(code2, 0)
         self.assertEqual(calls, [
-            {'url': 'https://music.example/song/1', 'quality': 'alac', 'out': None, 'store_state': str(state_dir), 'source': 'subplayback'},
-            {'url': 'https://music.example/song/2', 'quality': 'aac', 'out': 'out.m4a', 'store_state': str(store_dir), 'source': 'enhanced-hls'},
+            {'url': f'https://{STORE_HOST}/us/song/1', 'quality': 'alac', 'out': None, 'store_state': str(state_dir), 'source': 'subplayback'},
+            {'url': f'https://{STORE_HOST}/us/song/2', 'quality': 'aac', 'out': 'out.m4a', 'store_state': str(store_dir), 'source': 'enhanced-hls'},
         ])
 
 class CliPackagingTests(unittest.TestCase):
@@ -174,13 +175,13 @@ class CliPackagingTests(unittest.TestCase):
 
         err = io.StringIO()
         with patch.object(Runtime, 'run', raise_hiro), contextlib.redirect_stderr(err):
-            rc1 = cli.main(['run', 'https://example.com/1'])
+            rc1 = cli.main(['run', f'https://{STORE_HOST}/us/song/1'])
         self.assertEqual(rc1, 2)
         self.assertIn('[ERROR] [config] missing state', err.getvalue())
 
         err2 = io.StringIO()
         with patch.object(Runtime, 'run', raise_other), contextlib.redirect_stderr(err2):
-            rc2 = cli.main(['run', 'https://example.com/1'])
+            rc2 = cli.main(['run', f'https://{STORE_HOST}/us/song/1'])
         self.assertEqual(rc2, 1)
         self.assertIn('[ERROR] unexpected failure', err2.getvalue())
 
@@ -263,7 +264,7 @@ class CliPackagingTests(unittest.TestCase):
                 err = io.StringIO()
                 runtime = SimpleNamespace(run=fake_run)
                 with patch.object(Runtime, 'create', return_value=runtime) as create, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    rc = cli.main(['run', 'https://example.com/song/1', '--json'])
+                    rc = cli.main(['run', f'https://{STORE_HOST}/us/song/1', '--json'])
                 create.assert_called_once()
                 self.assertEqual(rc, 0)
                 parsed = json.loads(out.getvalue())
