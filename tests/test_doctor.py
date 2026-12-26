@@ -10,7 +10,11 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
+import httpx
+
 from hiro import cli, doctor, runtime
+from hiro.errors import NetError
+from hiro.net import HttpClient
 from hiro.auth.adi_state import PROFILE_STORE
 from hiro.backends.port import STORE_BAG_URL, DeviceProfile
 from hiro.identity import build_identity
@@ -193,6 +197,62 @@ class DoctorTruthTests(unittest.TestCase):
             self.assertFalse(corrupt_report['state']['session']['valid'])
             self.assertFalse(corrupt_report['state']['fps_cert']['valid'])
             self.assertFalse(corrupt_report['state']['fps_cert']['ready'])
+
+    def test_network_defaults_bound_retry_waits_and_show_progress(self):
+        calls, waits = [], []
+        def fail(request):
+            calls.append(request)
+            raise httpx.ConnectTimeout("offline")
+        with HttpClient(retries=8) as http, httpx.Client(transport=httpx.MockTransport(fail)) as configured, mock.patch.object(http, "_client_for_url", return_value=configured), mock.patch.object(doctor.time, "sleep", side_effect=waits.append), mock.patch.object(doctor._log, "info") as progress:
+            report = doctor.probe_endpoints(http)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(sum(waits), 2.5)
+        self.assertEqual(len(waits), 5)
+        self.assertTrue(all(not entry["reachable"] for entry in report.values()))
+        messages = " ".join(str(call) for call in progress.call_args_list)
+        self.assertIn("attempt", messages)
+        self.assertIn("retry in", messages)
+        self.assertIn("Ctrl+C", messages)
+        self.assertIn("bag", messages)
+
+    def test_network_caps_explicit_retries_and_rejects_invalid_budget(self):
+        calls = []
+        def fail(request):
+            calls.append(request)
+            raise httpx.ConnectTimeout("offline")
+        with HttpClient(retries=8, backoff_base=0) as http, httpx.Client(transport=httpx.MockTransport(fail)) as configured, mock.patch.object(http, "_client_for_url", return_value=configured):
+            doctor.probe_endpoints(http, retries=100)
+        self.assertEqual(len(calls), 15)
+        from hiro.errors import ConfigError
+        for budget in (0, -1, float("nan"), float("inf")):
+            with self.subTest(budget=budget), self.assertRaises(ConfigError):
+                doctor.probe_endpoints(object(), budget=budget)
+
+    def test_network_total_budget_bounds_header_stall_and_marks_unstarted(self):
+        import threading
+        import time
+        release = threading.Event()
+        started = time.monotonic()
+        def stall(*args, **kwargs):
+            release.wait(1)
+            raise NetError("released")
+        try:
+            with mock.patch.object(doctor, "_probe_http", side_effect=stall) as probe:
+                report = doctor.probe_endpoints(object(), budget=0.02)
+            self.assertLess(time.monotonic() - started, 0.5)
+            self.assertEqual(probe.call_count, 1)
+            self.assertTrue(all("budget exhausted" in entry["error"] for entry in report.values()))
+        finally:
+            release.set()
+
+    def test_doctor_defaults_are_independent_from_download_retries(self):
+        from hiro.cli import build_parser
+        parser = build_parser()
+        diagnostic = parser.parse_args(["doctor"])
+        download = parser.parse_args(["run", "one"])
+        self.assertEqual(diagnostic.retries, 1)
+        self.assertEqual(download.retries, 8)
+        self.assertEqual(diagnostic.deadline, 30.0)
 
     def test_doctor_net_probes_all_five_endpoints_from_constants(self) -> None:
         class _Resp:

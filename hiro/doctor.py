@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
+import threading
 import socket
 import ssl
 import time
@@ -24,11 +26,16 @@ from .backends.port import (
 )
 from .errors import ConfigError, NetError
 from .live import FPS_CERT_URL, PLAY_HOST
-from .log import redact_text
+from .log import get_logger, redact_text
 from .urls import STORE_HOST
 
 GSA_LOOKUP = 'https://gsa.apple.com/grandslam/GsService2/lookup'
 AMP_WEB = f'https://{STORE_HOST}'
+DEFAULT_DOCTOR_TIMEOUT = 3.0
+DEFAULT_DOCTOR_RETRIES = 1
+DEFAULT_DOCTOR_BUDGET = 30.0
+MAX_DOCTOR_RETRIES = 2
+_log = get_logger("doctor")
 
 
 @dataclass(frozen=True)
@@ -78,7 +85,8 @@ def _response_tls(response, *, host: str, insecure: bool) -> dict:
     return result
 
 
-def _probe_http(http, url: str, timeout: float) -> tuple[int, int, dict]:
+def _probe_http(http, url: str, timeout: float, *, deadline: float | None = None,
+                retries: int | None = None, progress=None) -> tuple[int, int, dict]:
     """Use Hiro's selected client so GSA trust, proxies and CA options are preserved."""
     host = urlparse(url).hostname or ''
     insecure = getattr(http, '_insecure', False) is True
@@ -87,25 +95,40 @@ def _probe_http(http, url: str, timeout: float) -> tuple[int, int, dict]:
     if isinstance(client, httpx.Client):
         from .net import _is_retryable_error
 
-        retries = int(getattr(http, 'retries', 0))
-        backoff_base = float(getattr(http, 'backoff_base', 0.5))
+        retries = min(MAX_DOCTOR_RETRIES, int(getattr(http, 'retries', DEFAULT_DOCTOR_RETRIES)) if retries is None else retries)
+        backoff_base = min(0.5, float(getattr(http, 'backoff_base', 0.5)))
         attempt = 0
         while True:
+            remaining = timeout if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise NetError("diagnostic budget exhausted")
+            if progress is not None:
+                progress(attempt + 1, retries + 1, None)
             try:
                 # Inspect TLS before a nonpersistent connection is closed. Use
                 # the transport's GET retry policy, including its TLS exclusion.
                 with client.stream(
                     'GET', url, headers={'User-Agent': 'akd/1.0'},
-                    timeout=timeout, follow_redirects=True,
+                    timeout=min(timeout, remaining), follow_redirects=True,
                 ) as response:
                     tls = _response_tls(response, host=response.url.host, insecure=insecure)
-                    body = response.read()
-                    return response.status_code, len(body), tls
+                    size = 0
+                    for chunk in response.iter_bytes():
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise NetError("diagnostic budget exhausted")
+                        size += len(chunk)
+                    return response.status_code, size, tls
             except (httpx.HTTPError, ssl.SSLError, OSError) as error:
                 if attempt >= retries or not _is_retryable_error(error):
                     raise
-                delay = backoff_base * (2 ** attempt)
+                delay = min(1.0, backoff_base * (2 ** attempt))
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= delay:
+                        raise NetError("diagnostic budget exhausted") from None
                 attempt += 1
+                if progress is not None:
+                    progress(attempt, retries + 1, delay)
                 if delay > 0:
                     time.sleep(delay)
     response = http.get(url, headers={'User-Agent': 'akd/1.0'}, timeout=timeout)
@@ -113,13 +136,42 @@ def _probe_http(http, url: str, timeout: float) -> tuple[int, int, dict]:
     return response.status, len(response.body), tls
 
 
-def probe_endpoints(http, timeout: float = 15.0) -> dict:
+def _bounded_probe(http, url, timeout, deadline, retries, progress):
+    """Bound the caller even if a transport stalls before returning response headers."""
+    done = threading.Event()
+    outcome = []
+
+    def probe():
+        try:
+            outcome.append(_probe_http(http, url, timeout, deadline=deadline, retries=retries, progress=progress))
+        except BaseException as error:
+            outcome.append(error)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=probe, name="hiro-doctor-probe", daemon=True)
+    worker.start()
+    if not done.wait(max(0.0, deadline - time.monotonic())):
+        raise NetError("diagnostic total budget exhausted; press Ctrl+C to stop")
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def probe_endpoints(http, timeout: float = DEFAULT_DOCTOR_TIMEOUT, *,
+                    retries: int = DEFAULT_DOCTOR_RETRIES,
+                    budget: float = DEFAULT_DOCTOR_BUDGET) -> dict:
     """Probe endpoints over the configured HTTP/proxy/CA/insecure transport.
 
     ``reachable`` means an HTTP response arrived; ``http_success`` means 2xx.
     ``ok`` also accepts expected anonymous refusals from auth/play endpoints.
     TLS verification is reported separately and is unknown without transport evidence.
     """
+    if not math.isfinite(budget) or budget <= 0:
+        raise ConfigError("doctor deadline must be finite and > 0")
+    deadline = time.monotonic() + budget
+    retries = min(MAX_DOCTOR_RETRIES, max(0, retries))
     report = {}
     checks = {
         'bag': STORE_BAG_URL,
@@ -135,7 +187,16 @@ def probe_endpoints(http, timeout: float = 15.0) -> dict:
             'tls': {'host': host, 'verified': None, 'observed': False},
         }
         try:
-            status, size, tls = _probe_http(http, url, timeout)
+            if time.monotonic() >= deadline:
+                raise NetError("diagnostic total budget exhausted; endpoint not started")
+
+            def progress(attempt, total, delay, endpoint=name):
+                if delay is None:
+                    _log.info("doctor {}: attempt {}/{}; Ctrl+C to stop", endpoint, attempt, total)
+                else:
+                    _log.info("doctor {}: retry in {:.1f}s after attempt {}/{}; Ctrl+C to stop", endpoint, delay, attempt, total)
+
+            status, size, tls = _bounded_probe(http, url, timeout, deadline, retries, progress)
             entry.update(status=status, bytes=size, tls=tls, reachable=True)
             entry['http_success'] = 200 <= status < 300
             entry['expected_refusal'] = name in ('gsa_lookup', 'play') and status in (400, 401, 403, 404, 405)
@@ -147,6 +208,7 @@ def probe_endpoints(http, timeout: float = 15.0) -> dict:
                 entry['tls'].update(verified=False, verification='disabled')
             elif 'certificate' in str(error).lower() or isinstance(error, ssl.SSLError):
                 entry['tls']['verified'] = False
+        _log.info("doctor {}: {}; Ctrl+C to stop", name, "response received" if entry["reachable"] else entry.get("error", "failed"))
         report[name] = entry
     return report
 

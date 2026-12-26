@@ -23,6 +23,7 @@ from . import __version__
 from .query_output import emit_query_output
 from . import m3u8 as m3u8_mod
 from .config import HiroConfig, apply_config_to_parser, extract_config_flag, load_config
+from .doctor import DEFAULT_DOCTOR_TIMEOUT, DEFAULT_DOCTOR_RETRIES, DEFAULT_DOCTOR_BUDGET
 from .alac_repair import (
     format_alac_broken_tag,
     repair_alac_file,
@@ -1677,7 +1678,11 @@ def _doctor(args) -> int:
     from .doctor import build_doctor_report, doctor_report_ok, probe_endpoints
     from .net import HttpClient
 
-    timeout, retries = _validate_net_options(args, default_timeout=15.0)
+    timeout, retries = _validate_net_options(args, default_timeout=DEFAULT_DOCTOR_TIMEOUT)
+    budget = float(getattr(args, "deadline", DEFAULT_DOCTOR_BUDGET))
+    import math
+    if not math.isfinite(budget) or budget <= 0:
+        raise ConfigError("doctor --deadline must be finite and > 0")
     report = build_doctor_report(
         state_dir=getattr(args, 'state', str(DEFAULT_STATE)),
         cert_path=getattr(args, 'cert', None),
@@ -1687,7 +1692,7 @@ def _doctor(args) -> int:
         http = HttpClient(timeout=timeout, proxy=args.proxy, cafile=args.cacert,
                           insecure=args.insecure, retries=retries)
         try:
-            report['network'] = probe_endpoints(http, timeout=timeout)
+            report['network'] = probe_endpoints(http, timeout=timeout, retries=retries, budget=budget)
         finally:
             http.close()
     report['ok'] = doctor_report_ok(report)
@@ -2121,6 +2126,8 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     doctor.add_argument("--selftest", action="store_true", help="Run offline kotone SPC/GUID self-test checks.")
     doctor.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification.")
     doctor.add_argument("--strict", action="store_true", help="Exit 1 when a selected local, network, or self-test check fails.")
+    doctor.add_argument("--deadline", type=float, default=DEFAULT_DOCTOR_BUDGET,
+                        help="Total network diagnostic budget in seconds (default: 30); Ctrl+C stops probes.")
     doctor.set_defaults(func=_doctor)
 
     session_cmd = sub.add_parser(
@@ -2235,11 +2242,12 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     for sub_p in (login, run, radio, doctor, session_check):
         sub_p.add_argument(
             "--timeout", type=float, default=None,
-            help=f"HTTP request timeout in seconds (finite and > 0; default: {15.0 if sub_p in (doctor, session_check) else 30.0}).",
+            help=f"HTTP request timeout in seconds (finite and > 0; default: {DEFAULT_DOCTOR_TIMEOUT if sub_p is doctor else 15.0 if sub_p is session_check else 30.0}).",
         )
+        retry_default = DEFAULT_DOCTOR_RETRIES if sub_p is doctor else DEFAULT_RETRIES
         sub_p.add_argument(
-            "--retries", type=int, default=DEFAULT_RETRIES,
-            help=f"Max automatic retries for idempotent GET/HEAD connection/read-timeout errors (default: {DEFAULT_RETRIES}).",
+            "--retries", type=int, default=retry_default,
+            help=f"Max GET/HEAD retries (default: {retry_default}; doctor caps retries at 2 and uses --deadline).",
         )
     _share_radio_options(run, radio)
     _attach_logging_to_subparsers(parser)

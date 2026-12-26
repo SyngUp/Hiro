@@ -139,4 +139,9 @@ quality = "auto"
 # cacert = "/path/to/ca-bundle.pem"
 # insecure = false
 # timeout = 30.0
-# retries = 8            # Default for run/login/radio/doctor/session check; device slots/unbind default to 1
+# retries = 8            # run/login/radio/session check; doctor defaults to 1 and caps at 2
+
+[doctor]
+# timeout = 3.0          # Per-operation timeout for quick diagnostic probes
+# retries = 1            # Independent diagnostic retry count (maximum 2)
+# deadline = 30.0        # Total network diagnostic budget, including retry waits
