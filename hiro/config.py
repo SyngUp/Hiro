@@ -208,7 +208,8 @@ def _require_str(value: Any, *, key: str, path: Path, allow_empty: bool = True) 
         raise ConfigError(
             f"config key {key!r} must be a string",
             key=key,
-            value=value,
+            expected_type="string",
+            hint="Use a quoted string. For two_factor, use file:<path> or omit it for a prompt.",
             path=str(path),
         )
     if not allow_empty and not value.strip():

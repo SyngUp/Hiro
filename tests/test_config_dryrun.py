@@ -306,6 +306,25 @@ class ConfigLoaderTests(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 load_config(bad_toml)
 
+    def test_sensitive_config_type_errors_never_keep_original_values(self) -> None:
+        for value in ("867530", "[867530]", "true"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "bad.toml"
+                target.write_text("[login]\ntwo_factor = " + value + "\n", encoding="utf-8")
+                with self.assertRaises(ConfigError) as caught:
+                    load_config(target)
+                error = caught.exception
+                self.assertNotIn("867530", str(error))
+                self.assertNotIn("867530", repr(error.detail))
+                self.assertNotIn("value", error.detail)
+                self.assertEqual(error.detail["key"], "two_factor")
+                self.assertEqual(error.detail["expected_type"], "string")
+                self.assertIn("quoted", error.detail["hint"])
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(cli.main(["--config", str(target), "doctor"]), 2)
+                self.assertNotIn("867530", stderr.getvalue())
+
     def test_extract_config_flag_stops_after_double_dash(self) -> None:
         self.assertIsNone(extract_config_flag(["run", "--", "--config", "ignored.toml"]))
         self.assertEqual(extract_config_flag(["--config", "my.toml", "run", "--", "--config", "other.toml"]), "my.toml")
