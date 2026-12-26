@@ -444,6 +444,43 @@ class ConfigLoaderTests(unittest.TestCase):
 
 
 class DryRunAndListVariantsTests(unittest.TestCase):
+    def test_output_choices_match_dry_run_and_explain_final_interpretation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            config = root / 'options.toml'
+            config.write_text('[run]\nout = "configured-output"\n', encoding='utf-8')
+            cases = [('-o', 'new-output', 'directory', 'extensionless_directory'),
+                     ('--output-dir', 'folder.m4a', 'directory', 'explicit_directory'),
+                     ('--output-file', 'no-extension', 'file', 'explicit_file'),
+                     ('-o', 'song.m4a', 'file', 'filename_extension')]
+            for option, name, mode, reason in cases:
+                with self.subTest(option=option, name=name):
+                    out = root / name
+                    world = _InspectWorld()
+                    runtime = _make_fake_runtime(state, world)
+                    buf = io.StringIO()
+                    with patch.object(Runtime, 'create', return_value=runtime), contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                        rc = cli.main(['run', '--config', str(config), 'https://music.apple.com/us/song/1234', '--state', str(state), option, str(out), '--dry-run'])
+                    self.assertEqual(rc, 0)
+                    payload = json.loads(buf.getvalue())
+                    interpretation = payload['output_interpretation']
+                    self.assertEqual((interpretation['mode'], interpretation['reason']), (mode, reason))
+                    target = Path(payload['tracks'][0]['output'])
+                    self.assertEqual(target.parent if mode == 'directory' else target, out)
+                    self.assertEqual(payload['tracks'][0]['output_interpretation']['resolved_path'], str(target))
+                    self.assertFalse(out.exists())
+                    self.assertEqual(payload['media_request_count'], 0)
+
+    def test_explicit_file_rejects_collection_before_runtime_and_options_are_exclusive(self) -> None:
+        with patch.object(Runtime, 'create') as create, contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.main(['run', 'https://music.apple.com/us/album/demo/999', '--output-file', 'target', '--dry-run'])
+        self.assertEqual(rc, 2)
+        create.assert_not_called()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.build_parser().parse_args(['run', '--out', 'one', '--output-dir', 'two'])
+
     def test_dry_run_single_song_zero_media_requests_and_no_files_written(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

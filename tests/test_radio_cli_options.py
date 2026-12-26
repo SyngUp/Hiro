@@ -15,6 +15,22 @@ from hiro.runtime import MediaOutputs, Runtime
 
 
 class RadioOutputOptionsTests(unittest.TestCase):
+    def test_explicit_output_intent_is_preserved_in_station_previews(self):
+        from hiro.urls import OutputPath
+        with tempfile.TemporaryDirectory() as root, self.station_runtime(root, streaming=True) as (rt, _ctx):
+            exact = OutputPath(str(Path(root) / 'no-extension'), 'file')
+            preview = rt.run_radio('ra.123', out=exact, dry_run=True)
+            self.assertEqual(preview['planned_output'], str(exact))
+            self.assertEqual(preview['output_interpretation']['reason'], 'explicit_file')
+            self.assertFalse(Path(exact).exists())
+        with tempfile.TemporaryDirectory() as root, self.station_runtime(root) as (rt, _ctx):
+            out = OutputPath(str(Path(root) / 'folder.m4a'), 'directory')
+            preview = rt.run_radio('ra.123', out=out, dry_run=True)
+            self.assertEqual(preview['output_interpretation']['reason'], 'explicit_directory')
+            self.assertFalse(Path(out).exists())
+            with self.assertRaises(ConfigError):
+                rt.run_radio('ra.123', out=OutputPath(str(Path(root) / 'one'), 'file'), dry_run=True)
+
     @contextmanager
     def station_runtime(self, root, *, streaming=False):
         rt = Runtime.create(root)

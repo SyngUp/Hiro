@@ -10,11 +10,39 @@ from hiro.errors import ConfigError
 from hiro.urls import read_batch_file
 from hiro.urls import parse_track_ranges, parse_track_selection, select_tracks
 from hiro.urls import sanitize_filename, format_track_filename, append_filename_suffix
+from hiro.urls import OutputPath, interpret_output_path
 
 BASE = 'https://music.apple.com'
 
 
 class LinkTests(unittest.TestCase):
+    def test_output_intent_is_explicit_and_extensionless_default_is_stable(self) -> None:
+        from hiro.runtime import _resolve_single_output, _resolve_batch_output_dir
+        from hiro.cli import _plan_single_output_path
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / 'new-output'
+            self.assertEqual(interpret_output_path(str(directory))['reason'], 'extensionless_directory')
+            planned = _plan_single_output_path(str(directory), '1', 'song')
+            self.assertFalse(directory.exists())
+            self.assertEqual(planned, directory / '1.m4a')
+            self.assertEqual(_resolve_single_output(str(directory), '1', 'song'), planned)
+            self.assertEqual(_plan_single_output_path(str(directory), '1', 'song'), planned)
+            exact = OutputPath(str(root / 'no-extension'), 'file')
+            self.assertEqual(_resolve_single_output(exact, '1', 'song', default_dir_layout=True), Path(exact))
+            self.assertEqual(_plan_single_output_path(exact, '1', 'song', default_dir_layout=True), Path(exact))
+            Path(exact).touch()
+            with self.assertRaises(ConfigError):
+                interpret_output_path(str(exact))
+            self.assertEqual(interpret_output_path(exact)['mode'], 'file')
+            with self.assertRaises(ConfigError):
+                _resolve_batch_output_dir(exact)
+            with self.assertRaises(ConfigError):
+                interpret_output_path(OutputPath(str(directory), 'file'))
+            dotted = OutputPath(str(root / 'folder.m4a'), 'directory')
+            self.assertEqual(_plan_single_output_path(dotted, '1', 'song'), Path(dotted) / '1.m4a')
+            self.assertFalse(Path(dotted).exists())
+
     def test_windows_device_names_include_extensions_and_superscripts(self) -> None:
         for name in ('CON.txt', 'NUL .data', 'com\u00b9.log', 'LPT\u00b2', 'COM\u00b3.txt', 'CONIN$'):
             with self.subTest(name=name):

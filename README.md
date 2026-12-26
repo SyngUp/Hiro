@@ -160,6 +160,8 @@ Video radio episodes/streams that publish an HLS `SUBTITLES` rendition also save
 
 ### Output Naming and Metadata
 
+Use `--output-dir <directory>` for a directory or `--output-file <file>` for one exact file; these options are mutually exclusive with `-o/--out`. For one track, an extensionless `--out` path consistently means a directory, whether it exists yet or not. A filename extension means a file unless the path is an existing directory or ends in a separator. Use `--output-file` for an extensionless file and `--output-dir` for a directory containing a dot. Albums, playlists, and batches always require a directory. Dry runs include `output_interpretation` with the type and reason, and each planned entry includes its final path, without creating target directories.
+
 For batch or directory output, customize file naming with `--name-template` (default: `{disc}-{track:02d} {title}`). Available fields include `artist`, `title`, `album`, `album_artist`, `track`, `disc`, `year`, `adam_id`, `codec` (e.g. `ALAC`, `Atmos`, `AAC`), `quality` (e.g. `24-bit 96kHz`, `16-bit 44.1kHz`, `256kbps`), and `tag` (combined Apple Digital Master / Explicit / Clean badges such as `[M] [E]`, `[E]`, `[C]`, customizable via `--explicit-tag`, `--clean-tag`, `--apple-master-tag`). Playlist downloads instead use `--playlist-name-template` (default: `{playlist_index:02d}. {artist} - {title}`, where `playlist_index` is the 1-based track position and `playlist`/`playlist_artist` are also available) unless `--name-template` is given explicitly. Customize the album/artist directory layout with `--dir-template` (default: `{album_artist}/{album}`, also supporting album-level `{codec}`, `{quality}`, and `{tag}` so tracks with mixed bit depths, sample rates, or ratings stay in one folder); playlists are stored under `downloads/playlists/<playlist name>/` and single links stay flat under `downloads/`.
 
 ```bash
@@ -222,7 +224,9 @@ hiro run "<URL>" -o <out-dir>/ --dry-run
 
 | Option | Description |
 |---|---|
-| `-o, --out <path>` | Output file for a single track, or output directory for albums/playlists/batches (default directory: `downloads`) |
+| `-o, --out <path>` | Infer a file from a filename extension for one item; otherwise a directory (default directory: `downloads`) |
+| `--output-file <path>` | Exact output file for one item, including an extensionless filename |
+| `--output-dir <path>` | Explicit output directory, including a directory name containing a dot |
 | `--dir-template <tmpl>` | Subdirectory template for album/artist/single-track directory output (default: `{album_artist}/{album}`) |
 | `--playlist-dir-template <tmpl>` | Independent subdirectory template for playlists (default: `playlists/{playlist}`) |
 | `--disc-dir-template <tmpl>` | Optional multi-disc subfolder template when `disc_total > 1` (e.g. `CD{disc}`, `Disc {disc}`) |

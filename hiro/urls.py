@@ -92,6 +92,52 @@ class BatchURL(str):
         return BatchURL(super().strip(chars), Path(self.source_path), self.source_line)
 
 
+class OutputPath(str):
+    """An output path with an explicit file or directory interpretation."""
+
+    def __new__(cls, value: str, mode: str):
+        if mode not in ('file', 'directory'):
+            raise ConfigError('output mode must be file or directory')
+        target = super().__new__(cls, value)
+        target.output_mode = mode
+        return target
+
+
+def interpret_output_path(out: str | None, *, batch: bool = False) -> dict[str, str]:
+    """Explain output intent consistently without creating files or directories."""
+    requested = getattr(out, 'output_mode', 'auto')
+    if out is None:
+        return {'path': 'downloads', 'mode': 'directory', 'reason': 'default_directory', 'requested_mode': requested}
+    raw = str(out)
+    if not raw.strip():
+        raise ConfigError('output path must not be empty')
+    path = Path(raw).expanduser()
+    if requested == 'file':
+        if batch:
+            raise ConfigError('--output-file requires one item; use --output-dir for a collection or batch')
+        if raw.endswith(('/', chr(92))) or path.is_dir():
+            raise ConfigError('--output-file points to a directory; choose a file path', path=str(path))
+        mode, reason = 'file', 'explicit_file'
+    elif requested == 'directory':
+        mode, reason = 'directory', 'explicit_directory'
+    elif batch:
+        mode, reason = 'directory', 'collection_or_batch'
+    elif raw.endswith(('/', chr(92))):
+        mode, reason = 'directory', 'trailing_separator'
+    elif path.is_dir():
+        mode, reason = 'directory', 'existing_directory'
+    elif not path.suffix:
+        mode, reason = 'directory', 'extensionless_directory'
+    else:
+        mode, reason = 'file', 'filename_extension'
+    if mode == 'directory' and path.exists() and not path.is_dir():
+        raise ConfigError(
+            'output is interpreted as a directory but an existing file occupies it; use --output-file for a single file',
+            path=str(path), reason=reason, code='output_type_conflict',
+        )
+    return {'path': str(path), 'mode': mode, 'reason': reason, 'requested_mode': requested}
+
+
 def parse_link(url: str) -> StoreLink:
     """Parse a link and preserve manifest location in any input error."""
     try:

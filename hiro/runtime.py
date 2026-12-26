@@ -149,6 +149,7 @@ from .urls import (
     StoreLink,
     append_filename_suffix,
     fit_filename,
+    interpret_output_path,
     format_dir_name,
     format_disc_dir_name,
     format_track_filename,
@@ -3169,9 +3170,7 @@ class Runtime:
             ctx['normalized_source'],
         )
         single_meta: CatalogTrack | None = None
-        out_is_dir = _is_directory_output(out) or (
-            bool(default_dir_layout) and out is not None and not Path(str(out)).expanduser().suffix
-        )
+        out_is_dir = _is_directory_output(out)
         use_name_template = (out is None) or out_is_dir or (name_template is not None)
         if use_name_template or (dir_template is not None):
             single_meta = self._resolve_song_meta(ctx, link, adam_id)
@@ -3412,6 +3411,7 @@ class Runtime:
         # Tracks-based stations (personal, editorial, artistSeeded, query):
         # dynamically fetch upcoming songs via /v1/me/stations/next-tracks and run the normal track pipeline.
         if station_type == 'tracks':
+            interpret_output_path(out, batch=True)
             try:
                 tracks = fetch_station_next_tracks(
                     http,
@@ -3502,7 +3502,10 @@ class Runtime:
                         explicit_tag=explicit_tag, clean_tag=clean_tag,
                         apple_master_tag=apple_master_tag,
                     )
-                    planned_tracks.append({**track.to_dict(), 'planned_output': str(planned_target)})
+                    planned_tracks.append({
+                        **track.to_dict(), 'planned_output': str(planned_target),
+                        'output_interpretation': {**interpret_output_path(out, batch=True), 'resolved_path': str(planned_target)},
+                    })
                 return {
                     'mode': 'list-variants' if list_variants else 'dry-run',
                     'kind': 'station',
@@ -3513,6 +3516,7 @@ class Runtime:
                     'requested_quality': quality,
                     'track_limit': limit_val,
                     'planned_output_dir': str(planned_dir),
+                    'output_interpretation': interpret_output_path(out, batch=True),
                     'total': len(tracks),
                     'tracks': planned_tracks,
                     'precheck': ctx.get('precheck'),
@@ -3901,6 +3905,9 @@ class Runtime:
                     'describe': resolved.describe,
                     'uri': resolved.media_url,
                 }
+            output_interpretation = interpret_output_path(out)
+            if out is None:
+                output_interpretation['path'] = '.'
             result_inspect: dict[str, Any] = {
                 'mode': 'list-variants' if list_variants else 'dry-run',
                 'kind': 'station',
@@ -3921,6 +3928,7 @@ class Runtime:
                 'requested_video_quality': video_quality if is_video else None,
                 'duration_requested': planned_duration,
                 'planned_output': str(target),
+                'output_interpretation': {**output_interpretation, 'resolved_path': str(target)},
                 'selected_variant': selected_variant_dict,
                 'variants': serialized_variants,
                 'precheck': ctx.get('precheck'),
@@ -5290,9 +5298,7 @@ def _merge_catalog_tracks(primary: CatalogTrack | None, fallback: CatalogTrack |
 def _is_directory_output(out: str | None) -> bool:
     if out is None:
         return False
-    raw = str(out)
-    path = Path(raw).expanduser()
-    return raw.endswith(('/', '\\')) or path.is_dir()
+    return interpret_output_path(out)['mode'] == 'directory'
 
 
 def _track_filename(
@@ -5456,7 +5462,7 @@ def _resolve_single_output(
         )
     raw = str(out)
     path = Path(raw).expanduser()
-    as_dir = raw.endswith(('/', '\\')) or path.is_dir() or (bool(default_dir_layout) and not path.suffix)
+    as_dir = _is_directory_output(out)
     if as_dir:
         target_dir = _apply_single_subdir(path)
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -5468,6 +5474,7 @@ def _resolve_single_output(
 
 
 def _resolve_batch_output_dir(out: str | None) -> Path:
+    interpret_output_path(out, batch=True)
     target = Path('downloads') if out is None else Path(out).expanduser()
     if target.exists() and not target.is_dir():
         raise ConfigError(

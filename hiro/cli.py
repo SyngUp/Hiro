@@ -89,6 +89,8 @@ from .urls import (
     DEFAULT_PLAYLIST_DIR_TEMPLATE,
     DEFAULT_PLAYLIST_NAME_TEMPLATE,
     SUPPORTED_QUALITIES,
+    OutputPath,
+    interpret_output_path,
     NAME_TEMPLATE_FIELDS,
     DIR_TEMPLATE_FIELDS,
     SUPPORTED_VIDEO_QUALITIES,
@@ -580,7 +582,7 @@ def _plan_single_output_path(
         )
     raw = str(out)
     path = Path(raw).expanduser()
-    as_dir = _is_directory_output(out) or (bool(default_dir_layout) and not path.suffix)
+    as_dir = _is_directory_output(out)
     if as_dir:
         target_dir = _apply_single_subdir(path)
         return target_dir / _track_filename(
@@ -931,6 +933,7 @@ def _run_inspect(
 
     out_dir: Path | None = None
     if not list_variants and is_collection_or_batch:
+        interpret_output_path(args.out, batch=True)
         out_dir = Path('downloads') if args.out is None else Path(args.out).expanduser()
         if out_dir.exists() and not out_dir.is_dir():
             raise ConfigError(
@@ -1248,9 +1251,7 @@ def _run_inspect(
                     apple_master_tag=apple_master_tag,
                 )
             else:
-                out_is_dir = _is_directory_output(args.out) or (
-                    bool(default_dir_layout) and args.out is not None and not Path(str(args.out)).expanduser().suffix
-                )
+                out_is_dir = _is_directory_output(args.out)
                 use_name_template = (args.out is None) or out_is_dir or (name_template is not None)
                 target = _plan_single_output_path(
                     args.out, adam_id, track_link.kind, track=merged,
@@ -1394,6 +1395,12 @@ def _run_inspect(
             'control_requests': ctx['control_requests'],
             'media_request_count': ctx['stats']['media_request_count'],
         }
+    if not list_variants:
+        interpretation = interpret_output_path(args.out, batch=is_collection_or_batch)
+        summary['output_interpretation'] = interpretation
+        for entry in entries:
+            if entry.get('output'):
+                entry['output_interpretation'] = {**interpretation, 'resolved_path': entry['output']}
     emit_query_output(args, summary)
     return 1 if failed else 0
 
@@ -1430,8 +1437,24 @@ def _validate_media_inputs(args, urls: list[str] | None = None) -> None:
             validate_template_tag(value, option=key)
 
 
+def _add_output_options(parser: argparse.ArgumentParser) -> None:
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('-o', '--out', default=None, help='Output path: a filename extension means file; no extension means directory. Use explicit output options to override.')
+    output.add_argument('--output-file', default=None, help='Exact output file for one item, including a filename without an extension.')
+    output.add_argument('--output-dir', default=None, help='Output directory, including a directory name with an extension.')
+
+
+def _normalize_output_options(args) -> None:
+    if getattr(args, 'output_file', None) is not None:
+        args.out = OutputPath(args.output_file, 'file')
+    elif getattr(args, 'output_dir', None) is not None:
+        args.out = OutputPath(args.output_dir, 'directory')
+    interpret_output_path(args.out)
+
+
 def _run(args) -> int:
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
+    _normalize_output_options(args)
     urls = list(getattr(args, 'urls', ()) or ())
     batch_file = getattr(args, 'batch_file', None)
     if batch_file:
@@ -1439,6 +1462,14 @@ def _run(args) -> int:
     if not urls:
         raise ConfigError('provide at least one URL or --batch-file <path>')
     _validate_media_inputs(args, urls)
+    if getattr(args.out, 'output_mode', None) == 'file':
+        collection_output = bool(batch_file or len(urls) > 1)
+        if not collection_output:
+            try:
+                collection_output = _is_collection_link(parse_link(urls[0]))
+            except LinkError:
+                pass
+        interpret_output_path(args.out, batch=collection_output)
     if len(urls) == 1 and not getattr(args, '_quality_explicit', False):
         try:
             if parse_link(urls[0]).kind == 'station':
@@ -1595,6 +1626,7 @@ def _run(args) -> int:
 def _radio(args) -> int:
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
     _validate_media_inputs(args)
+    _normalize_output_options(args)
     raw_duration = getattr(args, 'duration', None)
     duration = validate_radio_duration(raw_duration) if raw_duration is not None else None
     track_limit = validate_radio_track_limit(getattr(args, 'limit', DEFAULT_RADIO_TRACK_LIMIT))
@@ -2018,7 +2050,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
         default="subplayback",
         help="Playback dispatch source (default: subplayback; music videos prefer enhanced-hls HLS and fall back to Classic).",
     )
-    run.add_argument("-o", "--out", help="Output file path (single track) or directory (album/playlist/batch; default dir: downloads).")
+    _add_output_options(run)
     run.add_argument("--overwrite", action="store_true", help="Overwrite existing output files instead of refusing.")
     run.add_argument("--state", default=str(DEFAULT_STATE), help="Account state directory (default: state).")
     run.add_argument(
@@ -2101,7 +2133,7 @@ def build_parser(*, config: HiroConfig | None = None) -> argparse.ArgumentParser
     radio.add_argument("--video-quality", choices=SUPPORTED_VIDEO_QUALITIES, default="best", help="Preferred video quality for video radio episodes/streams (default: best).")
     radio.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help=f"Concurrent segment downloads ({MIN_CONCURRENCY}-{MAX_CONCURRENCY}, default: {DEFAULT_CONCURRENCY}).")
     radio.add_argument("--storefront", default=None, help="Optional two-letter catalog storefront code (defaults to session storefront).")
-    radio.add_argument("-o", "--out", default=None, help="Output file path (.m4a/.mp4) or target directory.")
+    _add_output_options(radio)
     radio.add_argument("--name-template", type=validate_name_template, default=None, help=f"Filename template for tracks-based station downloads (default: {DEFAULT_NAME_TEMPLATE}).")
     radio.add_argument("--playlist-name-template", type=validate_name_template, default=None, help=f"Filename template for ordered playlist-style station downloads (default: {DEFAULT_PLAYLIST_NAME_TEMPLATE}).")
     radio.add_argument("--dir-template", type=validate_dir_template, default=None, help=f"Subdirectory template for collection output (default: {DEFAULT_DIR_TEMPLATE}).")
@@ -2635,7 +2667,7 @@ def _cli_has_out_flag(argv: list[str]) -> bool:
     for token in argv:
         if token == '--':
             break
-        if token in ('-o', '--out') or token.startswith('--out='):
+        if token in ('-o', '--out', '--output-file', '--output-dir') or token.startswith(('--out=', '--output-file=', '--output-dir=')):
             return True
         if token.startswith('-o') and not token.startswith('--') and len(token) > 2:
             return True
