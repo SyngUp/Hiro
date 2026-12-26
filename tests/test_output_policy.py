@@ -46,7 +46,7 @@ class OutputPolicyTests(unittest.TestCase):
         out = io.StringIO()
         err = io.StringIO()
         with patch.object(Runtime, "run", fake_run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = cli.main(["run", "https://example.com/song/1"])
+            rc = cli.main(["run", f"https://{STORE_HOST}/us/song/1"])
         self.assertEqual(rc, 0)
         text = out.getvalue().strip()
         self.assertFalse(text.startswith("{"))
@@ -59,14 +59,14 @@ class OutputPolicyTests(unittest.TestCase):
 
         out_json = io.StringIO()
         with patch.object(Runtime, "run", fake_run), contextlib.redirect_stdout(out_json), contextlib.redirect_stderr(io.StringIO()):
-            rc_json = cli.main(["run", "https://example.com/song/1", "--json"])
+            rc_json = cli.main(["run", f"https://{STORE_HOST}/us/song/1", "--json"])
         self.assertEqual(rc_json, 0)
         self.assertEqual(json.loads(out_json.getvalue())["output"], "out/01 - Track.m4a")
 
         out_q = io.StringIO()
         err_q = io.StringIO()
         with patch.object(Runtime, "run", fake_run), contextlib.redirect_stdout(out_q), contextlib.redirect_stderr(err_q):
-            rc_q = cli.main(["run", "https://example.com/song/1", "-q"])
+            rc_q = cli.main(["run", f"https://{STORE_HOST}/us/song/1", "-q"])
         self.assertEqual(rc_q, 0)
         self.assertIn("out/01 - Track.m4a", out_q.getvalue())
         self.assertEqual(err_q.getvalue(), "")
@@ -99,7 +99,7 @@ class OutputPolicyTests(unittest.TestCase):
         with patch.object(Runtime, "run_batch", return_value=batch_result):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = cli.main(["run", "https://example.com/song/1", "https://example.com/song/2"])
+                rc = cli.main(["run", f"https://{STORE_HOST}/us/song/1", "https://example.com/song/2"])
         self.assertEqual(rc, 1)
         text = out.getvalue()
         self.assertIn("1/2 succeeded, 1 failed", text)
@@ -192,7 +192,7 @@ class OutputPolicyTests(unittest.TestCase):
                 sample['output'] = 'synthetic.m4a'
                 create.return_value.run.return_value = sample
                 out = io.StringIO()
-                args = ['--no-config', 'run', 'https://example.invalid/item/1', '-q']
+                args = ['--no-config', 'run', f'https://{STORE_HOST}/us/song/1', '-q']
                 if strict:
                     args.append('--ffmpeg-verify')
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -215,7 +215,7 @@ class OutputPolicyTests(unittest.TestCase):
 
     def test_json_errors_have_stable_structure_at_all_cli_boundaries(self) -> None:
         from hiro.errors import ConfigError, NetError
-        scenarios = [(['--json', '--config', 'missing.toml', 'doctor'], None, 2), (['--json', 'run', '--unknown-option'], None, 2), (['--json', 'run', 'https://example.invalid/item/1'], NetError('offline token=synthetic-error-token'), 2), (['--json', 'run', 'https://example.invalid/item/1'], RuntimeError('synthetic failure'), 1)]
+        scenarios = [(['--json', '--config', 'missing.toml', 'doctor'], None, 2), (['--json', 'run', '--unknown-option'], None, 2), (['--json', 'run', f'https://{STORE_HOST}/us/song/1'], NetError('offline token=synthetic-error-token'), 2), (['--json', 'run', f'https://{STORE_HOST}/us/song/1'], RuntimeError('synthetic failure'), 1)]
         for argv, error, expected in scenarios:
             with self.subTest(argv=argv, error=error), patch.object(Runtime, 'create') as create:
                 create.return_value.run.side_effect = error
@@ -247,6 +247,25 @@ class OutputPolicyTests(unittest.TestCase):
             self.assertEqual(len(retries), 8)
             self.assertNotIn('https://example.invalid/us/song/99', retries)
             self.assertIn('i=8', retries[-1])
+
+    def test_local_input_errors_precede_runtime_or_password_side_effects(self) -> None:
+        cases = [['run', 'not-a-link'], ['run', f'https://{STORE_HOST}/us/song/1', '--duration', 'nan'], ['run', f'https://{STORE_HOST}/us/song/1', '--concurrency', '0'], ['run', f'https://{STORE_HOST}/us/song/1', '--tracks', '²'], ['login', '--email', '  '], ['radio', 'invalid-station'] ]
+        for argv in cases:
+            with self.subTest(argv=argv), patch.object(Runtime, 'create') as create, patch.object(cli, '_read_secret') as secret:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main(['--no-config', *argv]), 2)
+                create.assert_not_called()
+                secret.assert_not_called()
+
+    def test_explicit_missing_device_directory_has_actionable_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / 'missing'
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli.main(['--no-config', '--json', 'device', 'list', '--state', str(missing)])
+            self.assertEqual(rc, 2)
+            self.assertIn('directory does not exist', json.loads(out.getvalue())['error']['message'])
+            self.assertFalse(missing.exists())
 
     def test_login_summary_omits_credentials_and_includes_guid_shape(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

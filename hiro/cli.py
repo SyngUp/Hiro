@@ -418,6 +418,9 @@ def _validate_net_options(args, *, default_timeout: float) -> tuple[float, int]:
 
 
 def _login(args) -> int:
+    if not isinstance(args.email, str) or not args.email.strip():
+        raise ConfigError("account email must not be empty; use --email with your account address")
+    args.email = args.email.strip()
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
     runtime = Runtime.create(args.state, proxy=args.proxy, cafile=args.cacert,
                              insecure=args.insecure,
@@ -1364,6 +1367,38 @@ def _run_inspect(
     return 1 if failed else 0
 
 
+def _validate_media_inputs(args, urls: list[str] | None = None) -> None:
+    """Reject local input mistakes before creating state or requesting credentials."""
+    if urls is not None and len(urls) == 1:
+        parse_link(urls[0])
+    if getattr(args, 'station', None):
+        from .radio import normalize_station_id
+        normalize_station_id(args.station)
+    validate_concurrency(args.concurrency)
+    validate_concurrency(args.song_concurrency)
+    if getattr(args, 'duration', None) is not None:
+        validate_radio_duration(args.duration)
+    if getattr(args, 'limit', None) is not None:
+        validate_radio_track_limit(args.limit)
+    validate_subtitles_mode(args.subtitles)
+    if getattr(args, 'tracks', None):
+        parse_track_ranges(args.tracks)
+    for key in ('name_template', 'playlist_name_template'):
+        value = getattr(args, key, None)
+        if value is not None:
+            validate_name_template(value)
+    for key in ('dir_template', 'playlist_dir_template'):
+        value = getattr(args, key, None)
+        if value is not None:
+            validate_dir_template(value)
+    if getattr(args, 'disc_dir_template', None) is not None:
+        validate_disc_dir_template(args.disc_dir_template)
+    for key in ('explicit_tag', 'clean_tag', 'apple_master_tag'):
+        value = getattr(args, key, None)
+        if value is not None:
+            validate_template_tag(value, option=key)
+
+
 def _run(args) -> int:
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
     urls = list(getattr(args, 'urls', ()) or ())
@@ -1372,6 +1407,7 @@ def _run(args) -> int:
         urls.extend(read_batch_file(batch_file))
     if not urls:
         raise ConfigError('provide at least one URL or --batch-file <path>')
+    _validate_media_inputs(args, urls)
     if len(urls) == 1 and not getattr(args, '_quality_explicit', False):
         try:
             if parse_link(urls[0]).kind == 'station':
@@ -1527,6 +1563,7 @@ def _run(args) -> int:
 
 def _radio(args) -> int:
     timeout, retries = _validate_net_options(args, default_timeout=30.0)
+    _validate_media_inputs(args)
     raw_duration = getattr(args, 'duration', None)
     duration = validate_radio_duration(raw_duration) if raw_duration is not None else None
     track_limit = validate_radio_track_limit(getattr(args, 'limit', DEFAULT_RADIO_TRACK_LIMIT))
@@ -2656,6 +2693,7 @@ def main(argv: list[str] | None = None) -> int:
         'quality' in config.values_for(command_path)
         or any(t == '--quality' or t.startswith('--quality=') for t in option_tokens)
     )
+    args._state_explicit = (getattr(args, "directory", None) is not None or any(token == "--state" or token.startswith("--state=") for token in option_tokens) or "state" in config.values_for(command_path))
     formats = [token for token in option_tokens if token in ('--json', '--no-json', '--human')]
     args._query_human = (formats[-1] != '--json') if formats else ('json' in config.values_for(command_path) and not args.json)
     if args._query_human:

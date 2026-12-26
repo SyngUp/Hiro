@@ -115,8 +115,14 @@ def _device_migrate_wrapper(args) -> int:
 
 def _device_list(args) -> int:
     root = _resolve_target(args)
+    exists = Path(root).expanduser().exists()
+    if not exists and getattr(args, "_state_explicit", False):
+        raise ConfigError("device directory does not exist; check --state or the selected directory", path=str(root))
     devices = list_devices(root)
-    emit_query_output(args, {"state_root": str(root), "count": len(devices), "devices": devices})
+    result = {"state_root": str(root), "count": len(devices), "devices": devices}
+    if not exists:
+        result["guidance"] = "No default device directory yet. Use hiro device new --help to create one, or --state to select an existing directory."
+    emit_query_output(args, result)
     return 0
 
 def _device_show(args) -> int:
