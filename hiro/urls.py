@@ -144,31 +144,61 @@ def _parse_link(url: str) -> StoreLink:
     )
 
 
-def parse_track_selection(spec: str) -> frozenset[int]:
-    """Parse a 1-based track selector like '1,3,5-7' into a set of indices."""
+def parse_track_ranges(spec: str) -> tuple[tuple[int, int], ...]:
+    """Validate a selector without expanding it; return merged inclusive ranges."""
     if not isinstance(spec, str) or not spec.strip():
         raise ConfigError('empty --tracks specification')
-    selected: set[int] = set()
+    if len(spec) > 16384:
+        raise ConfigError('--tracks specification is too long', code='tracks_spec_too_large')
+    ranges: list[tuple[int, int]] = []
     for raw_part in spec.split(','):
         part = raw_part.strip()
-        if not part:
-            raise ConfigError('invalid --tracks specification', tracks=spec)
-        if '-' in part:
-            bounds = part.split('-')
-            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
-                raise ConfigError('invalid --tracks range', part=part, tracks=spec)
-            start, end = int(bounds[0].strip()), int(bounds[1].strip())
-            if start <= 0 or end < start:
-                raise ConfigError('invalid --tracks range', part=part, tracks=spec)
-            selected.update(range(start, end + 1))
+        match = re.fullmatch(r'([0-9]+)(?:\s*-\s*([0-9]+))?', part)
+        if match is None:
+            raise ConfigError('invalid --tracks index or range; use positive decimal indices', part=part)
+        numbers = []
+        for raw_number in (match[1], match[2] or match[1]):
+            normalized = raw_number.lstrip('0') or '0'
+            if len(normalized) > 19:
+                raise ConfigError('--tracks index is too large', code='tracks_index_too_large')
+            number = int(normalized)
+            if number < 1 or number > 9223372036854775807:
+                raise ConfigError('track indices must be between 1 and 9223372036854775807')
+            numbers.append(number)
+        start, end = numbers
+        if end < start:
+            raise ConfigError('invalid --tracks range; end must be >= start', part=part)
+        ranges.append((start, end))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
         else:
-            if not part.isdigit():
-                raise ConfigError('invalid --tracks index', part=part, tracks=spec)
-            idx = int(part)
-            if idx <= 0:
-                raise ConfigError('track indices must be >= 1', part=part, tracks=spec)
-            selected.add(idx)
-    return frozenset(selected)
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def parse_track_selection(spec: str, *, total: int | None = None) -> frozenset[int]:
+    """Expand a bounded selector; use parse_track_ranges for syntax-only validation."""
+    ranges = parse_track_ranges(spec)
+    if total is not None:
+        _validate_track_ranges(ranges, total)
+    if sum(end - start + 1 for start, end in ranges) > 100000:
+        raise ConfigError(
+            '--tracks selects too many indices to expand; use select_tracks with the actual collection',
+            code='tracks_selection_too_large',
+        )
+    return frozenset(index for start, end in ranges for index in range(start, end + 1))
+
+
+def _validate_track_ranges(ranges: tuple[tuple[int, int], ...], total: int) -> None:
+    if ranges[-1][1] > total:
+        first_start = next(start for start, end in ranges if end > total)
+        raise ConfigError(
+            f'--tracks contains an index outside the available range (available: 1-{total})',
+            total=total, first_out_of_range=max(total + 1, first_start),
+            code='tracks_out_of_range',
+        )
 
 
 def select_tracks(items, spec: str | None) -> list:
@@ -176,14 +206,17 @@ def select_tracks(items, spec: str | None) -> list:
     ordered = list(items)
     if spec is None:
         return ordered
-    indices = parse_track_selection(spec)
-    selected = [item for idx, item in enumerate(ordered, 1) if idx in indices]
-    if not selected:
-        raise ConfigError(
-            f'--tracks {spec!r} matched no tracks (available: 1-{len(ordered)})',
-            tracks=spec,
-            total=len(ordered),
-        )
+    ranges = parse_track_ranges(spec)
+    _validate_track_ranges(ranges, len(ordered))
+    selected = []
+    range_index = 0
+    for index, item in enumerate(ordered, 1):
+        while range_index < len(ranges) and ranges[range_index][1] < index:
+            range_index += 1
+        if range_index == len(ranges):
+            break
+        if ranges[range_index][0] <= index:
+            selected.append(item)
     return selected
 
 

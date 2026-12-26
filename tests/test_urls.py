@@ -8,11 +8,31 @@ from hiro.urls import parse_link
 from hiro.errors import LinkError
 from hiro.errors import ConfigError
 from hiro.urls import read_batch_file
+from hiro.urls import parse_track_ranges, parse_track_selection, select_tracks
 
 BASE = 'https://music.apple.com'
 
 
 class LinkTests(unittest.TestCase):
+    def test_track_selection_validates_actual_bounds_without_expanding(self) -> None:
+        self.assertEqual(parse_track_ranges('4,1-2,2-3'), ((1, 4),))
+        self.assertEqual(parse_track_selection('1-3,2', total=3), frozenset({1, 2, 3}))
+        self.assertEqual(select_tracks(['a', 'b', 'c'], '3,1'), ['a', 'c'])
+        for spec in ('1,99', '1-9223372036854775807'):
+            with self.subTest(spec=spec), self.assertRaises(ConfigError) as caught:
+                select_tracks(['a', 'b'], spec)
+            self.assertEqual(caught.exception.detail['code'], 'tracks_out_of_range')
+        self.assertEqual(parse_track_ranges('1-9223372036854775807'), ((1, 9223372036854775807),))
+        with self.assertRaises(ConfigError):
+            parse_track_selection('1-9223372036854775807')
+        with self.assertRaises(ConfigError):
+            select_tracks([], '1')
+
+    def test_track_selection_rejects_exceptional_numbers_as_input_errors(self) -> None:
+        for spec in ('²', '١', '1-²', 'NaN', 'inf', '0', '-1', '9' * 5000, '1,' * 9000):
+            with self.subTest(spec=spec[:20]), self.assertRaises(ConfigError):
+                parse_track_ranges(spec)
+
     def test_batch_bom_comments_blanks_and_source_line(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'urls.txt'

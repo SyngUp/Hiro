@@ -15,7 +15,7 @@ from .live import validate_artwork_format, validate_language
 from .media_pipeline import validate_concurrency
 from .radio import validate_radio_duration, validate_radio_track_limit, validate_subtitles_mode
 from .urls import (
-    parse_track_selection,
+    parse_track_ranges,
     read_utf8_file,
     validate_dir_template,
     validate_disc_dir_template,
@@ -351,7 +351,7 @@ def _validate_section_entries(raw: dict[str, Any], *, path: Path, section: str) 
 
         if key == "tracks":
             raw_tracks = _require_str(value, key=raw_key, path=path, allow_empty=False)
-            parse_track_selection(raw_tracks)
+            parse_track_ranges(raw_tracks)
             parsed["tracks"] = raw_tracks.strip()
             continue
 

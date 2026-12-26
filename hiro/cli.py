@@ -95,7 +95,7 @@ from .urls import (
     format_dir_name,
     format_disc_dir_name,
     parse_link,
-    parse_track_selection,
+    parse_track_ranges,
     read_batch_file,
     select_collection_stream_tags,
     select_tracks,
@@ -691,7 +691,7 @@ def _run_inspect(
     video_quality = validate_video_quality(getattr(args, 'video_quality', 'best') or 'best')
     tracks_spec = kwargs.get('tracks')
     if tracks_spec is not None:
-        parse_track_selection(tracks_spec)
+        parse_track_ranges(tracks_spec)
     name_template = kwargs.get('name_template')
     if name_template is not None:
         validate_name_template(name_template)

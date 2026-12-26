@@ -148,7 +148,7 @@ from .urls import (
     format_disc_dir_name,
     format_track_filename,
     parse_link,
-    parse_track_selection,
+    parse_track_ranges,
     sanitize_filename,
     select_collection_stream_tags,
     select_tracks,
@@ -2849,7 +2849,7 @@ class Runtime:
 
         if _is_collection_link(link):
             if tracks is not None:
-                parse_track_selection(tracks)
+                parse_track_ranges(tracks)
             out_dir = _resolve_batch_output_dir(out)
             _log.info(
                 'link: kind={} id={} quality={} source={} (collection)',
@@ -4169,7 +4169,7 @@ class Runtime:
         if not url_list:
             raise ConfigError('at least one URL is required for batch run')
         if tracks is not None:
-            parse_track_selection(tracks)
+            parse_track_ranges(tracks)
         out_dir = _resolve_batch_output_dir(out)
         is_default_layout = (out is None) if default_dir_layout is None else bool(default_dir_layout)
         ctx = self._prepare_run_context(
