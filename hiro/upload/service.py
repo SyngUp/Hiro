@@ -358,16 +358,27 @@ class CloudLibrary:
 
     def declare(self, track):
         """Declare a track and return its cloud identifier and upload work session."""
-        start = self.post("request-update", self.bag.get("cloud-library-update-request"), dict(self.common, **{"num-tracks": 1}))
-        if "update-id" not in start or "url" not in start:
-            raise LibraryError("Update request did not return a task")
+        saved = getattr(self, "_checkpoint", None)
+        start = saved.get("update-task") if isinstance(saved, dict) else None
+        if not start:
+            start = self.post("request-update", self.bag.get("cloud-library-update-request"), dict(self.common, **{"num-tracks": 1}))
+            if "update-id" not in start or "url" not in start:
+                raise LibraryError("Update request did not return a task")
+            if isinstance(saved, dict):
+                saved["update-task"] = {key: start[key] for key in ("update-id", "url", "cuid", "troveid") if key in start}
+                self._save()
         update_id = start["update-id"]
         for key in ("cuid", "troveid"):
             if key in start:
                 self.common[key] = start[key]
-        submitted = self.post("update-library", start["url"], dict(self.common, itre=0, tracks=[track], **{"persistent-library-id": self.cache["library-id"]}))
-        self.wait(submitted.get("retry-in-ms", 5000))
-        cloud_id, metadata_written = None, False
+        if not isinstance(saved, dict) or not saved.get("declaration-submitted"):
+            if isinstance(saved, dict):
+                saved["declaration-submitted"] = True
+                self._save()
+            submitted = self.post("update-library", start["url"], dict(self.common, itre=0, tracks=[track], **{"persistent-library-id": self.cache["library-id"]}))
+            self.wait(submitted.get("retry-in-ms", 5000))
+        cloud_id = saved.get("cloud-id") if isinstance(saved, dict) else None
+        metadata_written = bool(saved.get("metadata-written")) if isinstance(saved, dict) else False
         while True:
             info = self.post("check-update", self.bag.get("cloud-library-update-check"), dict(self.common, **{"update-id": update_id}), allowed=(0, 4001))
             if "additional-fields-url" in info and cloud_id is None:
@@ -379,11 +390,18 @@ class CloudLibrary:
                     cloud_id = matches[0].get("cloud-id")
                     if type(cloud_id) is not int or cloud_id <= 0:
                         raise LibraryError("Invalid cloud track identifier")
+                    if isinstance(saved, dict):
+                        saved.update({"cloud-id": cloud_id, "phase": "declared"})
+                        self.item_result["cloud_id"] = cloud_id
+                        self._save()
             if cloud_id is not None and not metadata_written:
                 payload = integer("mstc", int(time.time()) & 0xFFFFFFFF) + integer("mlid", self.mlid) + integer("musr", self.musr) + integer("mikd", 2, 1) + tlv("mlcl", metadata_item(track, cloud_id))
                 edited = self.daap("/databases/1/edit", tlv("mebs", payload))
                 self.musr = number(edited, "musr")
                 metadata_written = True
+                if isinstance(saved, dict):
+                    saved["metadata-written"] = True
+                    self._save()
                 self.emit("metadata-written")
             if cloud_id is not None and all(key in info for key in ("download-requests-url", "upload-responses-url", "session-id")):
                 for key in ("download-requests-url", "upload-responses-url"):
@@ -429,6 +447,7 @@ class CloudLibrary:
         self.item_result = {"stage": "lookup", "work_completed": False, "library_verified": False, "media_verified": False}
         key = hashlib.sha256((identity_hash + json.dumps(metadata, sort_keys=True, ensure_ascii=False)).encode()).hexdigest()
         saved = self.cache["tracks"].setdefault(key, {"persistent-id": uuid.uuid4().hex[:16].upper()})
+        self._checkpoint = saved
         self._save()
         track = self.track(metadata, saved["persistent-id"])
         before, before_puts = self.uploaded_bytes, self.blob_requests
@@ -439,13 +458,28 @@ class CloudLibrary:
         if reused:
             result = SimpleNamespace(all_work_completed=True, actions=0)
             self.emit("library-item-reused")
+        elif saved.get("phase") in ("transferred", "pending-verification") or (readback.get("found") and not saved.get("work-info") and not saved.get("update-task")):
+            self.item_result.update({"work_completed": True, "stage": "library-verification"})
+            raise LibraryError("Upload already transferred; library availability is pending. Retry verification later")
         else:
             self.item_result["stage"] = "declare"
-            cloud_id, info = self.declare(track)
+            info = saved.get("work-info")
+            if type(cloud_id) is not int or cloud_id <= 0 or not isinstance(info, dict):
+                if saved.get("phase") == "completed" and not readback.get("found"):
+                    for field_name in ("update-task", "declaration-submitted", "metadata-written", "cloud-id", "work-info"):
+                        saved.pop(field_name, None)
+                cloud_id, info = self.declare(track)
+                saved.update({"cloud-id": cloud_id, "phase": "declared", "work-info": {key: info[key] for key in ("session-id", "download-requests-url", "upload-responses-url", "upload-responses-limit") if key in info}})
+                self._save()
             self.item_result.update({"cloud_id": cloud_id, "stage": "transfer"})
+            saved["phase"] = "transferring"
+            self._save()
             loop = _UploadWork(self.common, info, {cloud_id: TrackMedia(path, int(track["duration"]))}, lambda kind, body: self.post(kind, info["download-requests-url" if kind == "downloadRequests" else "upload-responses-url"], body), self.blob, fingerprint_provider=provider, mode=self.options.mode, fingerprint_document=document)
             result = loop.run(max_requests=250, deadline=self.deadline)
             self.item_result.update({"work_completed": bool(result.all_work_completed), "stage": "library-verification"})
+            if result.all_work_completed:
+                saved["phase"] = "transferred"
+                self._save()
             readback = self.readback(cloud_id)
         if not result.all_work_completed:
             raise LibraryError("Upload work session did not complete")
@@ -456,6 +490,8 @@ class CloudLibrary:
         output["matched"] = readback["match_status"] == 2
         output["reused"] = reused
         self.item_result.update(output)
+        saved.update({"cloud-id": cloud_id, "universal-id": readback["universal_id"], "phase": "pending-verification", "library-verified": True})
+        self._save()
         if self.options.mode != "fingerprint" and _digest(path).lower() != identity_hash.lower():
             raise LibraryError("Source changed during upload; verify it before retrying")
         if self.options.verify and self.options.mode != "fingerprint" and not output["matched"]:
@@ -469,7 +505,9 @@ class CloudLibrary:
             output["media_verified"] = media["media_verified"]
             output["sha256"] = media["sha256"]
         output["verification"] = "library-only" if self.options.mode == "fingerprint" or output["matched"] else ("media" if output["media_verified"] else "library")
-        saved.update({"cloud-id": cloud_id, "universal-id": readback["universal_id"]})
+        saved.update({"phase": "completed", "media-verified": output["media_verified"], "verification": output["verification"]})
+        saved.pop("work-info", None)
+        saved.pop("update-task", None)
         self._save()
         return output
 
