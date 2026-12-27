@@ -1252,9 +1252,9 @@ def _parse_amp_track_entry(
 
 
 def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
-                             developer_token: str, *, max_pages: int = 20,
+                             developer_token: str, *, max_pages: int | None = None,
                              language: str | None = None) -> CatalogCollection:
-    """Fetch ordered album or playlist tracks from the AMP web catalog API."""
+    """Fetch ordered tracks, following playlists to the end unless explicitly capped."""
     collection_map = {'album': 'albums', 'playlist': 'playlists'}
     collection_path = collection_map.get(kind)
     if not collection_path:
@@ -1265,10 +1265,20 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
         'collection': collection_path,
         'resource_id': resource_id,
     }
+    page_include: dict[str, tuple[str, ...]]
     if kind == 'album':
+        if max_pages is None:
+            max_pages = 20
+        page_include = {'include': ('artists',)}
         url = _ensure_query_csv_tokens(base_url, {'include': ('tracks', 'artists'), 'include[songs]': ('artists',)})
     else:
-        url = _ensure_query_csv_tokens(base_url, {'include': ('tracks',), 'include[songs]': ('albums', 'artists')})
+        # Unscoped includes on /tracks expand nested relationships and can
+        # turn a single page into tens of MB. Use the same scope on every page.
+        page_include = {
+            'include[songs]': ('albums', 'artists'),
+            'include[music-videos]': ('albums', 'artists'),
+        }
+        url = _ensure_query_csv_tokens(base_url, {'include': ('tracks',), **page_include})
     headers = {
         'Authorization': 'Bearer ' + developer_token,
         'Origin': AMP_WEB,
@@ -1309,18 +1319,26 @@ def fetch_amp_catalog_tracks(http, kind: str, resource_id: str, storefront: str,
         if parsed is not None:
             tracks.append(parsed)
     next_path = tracks_rel.get('next')
-    page_include = {'include': ('artists',)} if kind == 'album' else {'include': ('albums', 'artists')}
+    seen_pages: set[str] = set()
     pages = 1
-    while isinstance(next_path, str) and next_path and pages < max_pages:
-        next_url = _ensure_query_csv_tokens(urljoin(AMP_API_HOST + '/', next_path), page_include)
-        next_resp = http(_with_catalog_language(next_url, language), b'', headers, 'GET')
+    while isinstance(next_path, str) and next_path and (max_pages is None or pages < max_pages):
+        next_url = urljoin(AMP_API_HOST + '/', next_path)
+        if not next_url.startswith(AMP_API_HOST + '/'):
+            raise PlaylistError('unexpected catalog page origin', kind=kind, id=resource_id)
+        next_url = _with_catalog_language(_ensure_query_csv_tokens(next_url, page_include), language)
+        if next_url in seen_pages:
+            raise PlaylistError('repeated catalog page', kind=kind, id=resource_id, page=pages + 1)
+        seen_pages.add(next_url)
+        next_resp = http(next_url, b'', headers, 'GET')
         if next_resp.status != 200:
             raise PlaylistError('amp catalog page HTTP %d' % next_resp.status, kind=kind, id=resource_id)
         try:
             page_doc = _json(next_resp.body)
         except Exception as exc:
             raise PlaylistError('amp catalog page returned invalid JSON', kind=kind, id=resource_id) from exc
-        for item in (page_doc.get('data') or []):
+        if not isinstance(page_doc, dict) or not isinstance(page_doc.get('data'), list):
+            raise PlaylistError('invalid catalog page data', kind=kind, id=resource_id, page=pages + 1)
+        for item in page_doc['data']:
             parsed = _parse_amp_track_entry(
                 item,
                 collection_attrs=collection_fallback,

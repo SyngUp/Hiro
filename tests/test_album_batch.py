@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -334,6 +335,58 @@ class CatalogResolutionTests(unittest.TestCase):
         self.assertEqual(col.title, 'Paginated List')
         self.assertEqual(col.source, 'amp-catalog')
         self.assertEqual([t.adam_id for t in col.tracks], ['3001', '3002', '3003'])
+
+    def test_large_playlist_scopes_includes_and_keeps_order_past_page_twenty(self) -> None:
+        offsets = []
+
+        def handler(url, body, headers, method):
+            query = parse_qs(urlsplit(url).query)
+            offset = int(query.get('offset', ['0'])[0])
+            offsets.append(offset)
+            self.assertEqual(query['include[songs]'], ['albums,artists'])
+            self.assertEqual(query['include[music-videos]'], ['albums,artists'])
+            self.assertEqual(query.get('include'), None if offset else ['tracks'])
+            self.assertEqual(query['l'], ['en-US'])
+            page = {'data': [
+                {'id': str(1000 + i % 2000), 'type': 'songs', 'attributes': {'name': str(i)}}
+                for i in range(offset, min(offset + 100, 2103))
+            ]}
+            if offset < 2100:
+                page['next'] = f'/v1/catalog/us/playlists/pl.large/tracks?offset={offset + 100}'
+            if offset == 100:
+                page['data'][0].update(type='music-videos', relationships={
+                    'artists': {'data': [{'id': '555', 'type': 'artists'}]},
+                })
+            if not offset:
+                return FakeResponse(200, json.dumps({'data': [{'relationships': {'tracks': page}}]}).encode())
+            return FakeResponse(200, json.dumps(page).encode())
+
+        col = fetch_amp_catalog_tracks(handler, 'playlist', 'pl.large', 'us', 'tok', language='en-US')
+        self.assertEqual(offsets, list(range(0, 2103, 100)))
+        self.assertEqual(col.tracks[100].artist_id, '555')
+        self.assertEqual([t.adam_id for t in col.tracks], [str(1000 + i % 2000) for i in range(2103)])
+        offsets.clear()
+        limited = fetch_amp_catalog_tracks(handler, 'playlist', 'pl.large', 'us', 'tok',
+                                           language='en-US', max_pages=2)
+        self.assertEqual(offsets, [0, 100])
+        self.assertEqual(limited.tracks, col.tracks[:200])
+
+    def test_playlist_rejects_bad_continuations_instead_of_returning_partial_results(self) -> None:
+        next_path = '/v1/catalog/us/playlists/pl.1/tracks?offset=1'
+        first = {'data': [{'id': '123', 'type': 'songs'}], 'next': next_path}
+        for page, message in [
+            (first, 'repeated catalog page'),
+            ({'data': [], 'next': 'https://example.org/tracks'}, 'unexpected catalog page origin'),
+            ({'errors': []}, 'invalid catalog page data'),
+        ]:
+            with self.subTest(message=message):
+                replies = iter([{'data': [{'relationships': {'tracks': first}}]}, page])
+
+                def handler(url, body, headers, method):
+                    return FakeResponse(200, json.dumps(next(replies)).encode())
+
+                with self.assertRaisesRegex(PlaylistError, message):
+                    fetch_amp_catalog_tracks(handler, 'playlist', 'pl.1', 'us', 'tok')
 
     def test_itunes_lookup_sorts_by_disc_and_track(self) -> None:
         def handler(url, body, headers, method):
