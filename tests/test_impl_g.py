@@ -7,10 +7,13 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 from hiro.errors import PlaylistError
 from hiro.live import (
     fetch_amp_artist_collection,
+    fetch_amp_artist_songs,
+    fetch_amp_song_metadata,
     resolve_storefront_language,
     search_isrc,
     storefront_language,
@@ -98,12 +101,96 @@ class ArtistAndIsrcTests(unittest.TestCase):
     def test_search_isrc(self) -> None:
         def handler(url: str):
             self.assertIn('filter[isrc]=USUM71703861', url)
+            query = parse_qs(urlsplit(url).query)
+            self.assertEqual(query.get('include[songs]'), ['albums,artists'])
+            self.assertNotIn('include', query)
             payload = {'data': [{'id': '44', 'type': 'songs', 'attributes': {'name': 'Hit'}}]}
             return _FakeResponse(200, json.dumps(payload).encode())
 
         col = search_isrc(_FakeHttp(handler), 'USUM71703861', 'us', 'dev')
         self.assertEqual(col.kind, 'isrc')
         self.assertEqual([t.adam_id for t in col.tracks], ['44'])
+
+    def test_artist_songs_and_isrc_scope_includes_across_pages(self) -> None:
+        cases = [
+            (
+                'artist_songs',
+                '/v1/catalog/jp/artists/77/songs?offset=1',
+                lambda http: fetch_amp_artist_songs(http, '77', 'jp', 'dev', language='en-US'),
+            ),
+            (
+                'isrc',
+                '/v1/catalog/jp/songs?filter[isrc]=USUM71703861&offset=1',
+                lambda http: list(search_isrc(http, 'USUM71703861', 'jp', 'dev', language='en-US').tracks),
+            ),
+        ]
+        for label, next_path, runner in cases:
+            with self.subTest(label=label):
+                seen_urls: list[str] = []
+                replies = iter([
+                    {
+                        'data': [{'id': '101', 'type': 'songs', 'attributes': {'name': 'One'}}],
+                        'next': next_path,
+                    },
+                    {
+                        'data': [{
+                            'id': '102',
+                            'type': 'songs',
+                            'attributes': {'name': 'Two'},
+                            'relationships': {
+                                'albums': {'data': [{'id': '900', 'type': 'albums', 'attributes': {'trackCount': 10}}]},
+                                'artists': {'data': [{'id': '555', 'type': 'artists', 'attributes': {'name': 'Art'}}]},
+                            },
+                        }],
+                    },
+                ])
+
+                def handler(url: str):
+                    seen_urls.append(url)
+                    query = parse_qs(urlsplit(url).query)
+                    self.assertEqual(query.get('include[songs]'), ['albums,artists'])
+                    self.assertNotIn('include', query)
+                    self.assertEqual(query.get('l'), ['en-US'])
+                    return _FakeResponse(200, json.dumps(next(replies)).encode())
+
+                tracks = runner(_FakeHttp(handler))
+                self.assertEqual(len(seen_urls), 2)
+                self.assertEqual([t.adam_id for t in tracks], ['101', '102'])
+                self.assertEqual(tracks[1].album_id, '900')
+                self.assertEqual(tracks[1].artist_id, '555')
+
+    def test_paged_catalog_rejects_bad_continuations(self) -> None:
+        next_path = '/v1/catalog/jp/artists/77/songs?offset=1'
+        first = {'data': [{'id': '101', 'type': 'songs'}], 'next': next_path}
+        for page, message in [
+            (first, 'repeated catalog page'),
+            ({'data': [], 'next': 'https://example.org/songs'}, 'unexpected catalog page origin'),
+            ({'errors': []}, 'invalid catalog page data'),
+        ]:
+            with self.subTest(message=message):
+                replies = iter([first, page])
+
+                def handler(url: str):
+                    return _FakeResponse(200, json.dumps(next(replies)).encode())
+
+                with self.assertRaisesRegex(PlaylistError, message):
+                    fetch_amp_artist_songs(_FakeHttp(handler), '77', 'jp', 'dev')
+
+    def test_song_and_mv_metadata_use_scoped_includes(self) -> None:
+        for kind, expected_key in [('songs', 'include[songs]'), ('music-video', 'include[music-videos]')]:
+            with self.subTest(kind=kind):
+                seen: list[str] = []
+
+                def handler(url: str, body=b'', headers=None, method='GET'):
+                    seen.append(url)
+                    return _FakeResponse(200, json.dumps({
+                        'data': [{'id': '123', 'type': 'songs', 'attributes': {'name': 'Item'}}],
+                    }).encode())
+
+                fetch_amp_song_metadata(handler, '123', 'jp', 'dev', kind=kind)
+                query = parse_qs(urlsplit(seen[0]).query)
+                self.assertEqual(query.get(expected_key), ['albums,artists'])
+                self.assertNotIn('include', query)
 
 
 class UrlAndConfigTests(unittest.TestCase):

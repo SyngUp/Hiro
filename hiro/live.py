@@ -1135,7 +1135,7 @@ def _ensure_query_csv_tokens(url: str, tokens_by_key: Mapping[str, Sequence[str]
     for key, tokens in tokens_by_key.items():
         if key not in seen_keys and tokens:
             updated.append((key, ','.join(tokens)))
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(updated, safe=','), parts.fragment))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(updated, safe=',[]'), parts.fragment))
 
 
 def _parse_amp_track_entry(
@@ -1417,12 +1417,22 @@ def fetch_amp_artist_info(http, resource_id: str, storefront: str, developer_tok
 
 
 def _iter_amp_paged(http, url: str, headers: dict, *, kind: str, resource_id: str,
-                    max_pages: int, language: str | None = None):
+                    max_pages: int, language: str | None = None,
+                    page_include: Mapping[str, Sequence[str]] | None = None):
     """Yield every item across a paginated AMP catalog relationship collection."""
     next_url: str | None = url
+    seen_pages: set[str] = set()
     pages = 0
     while isinstance(next_url, str) and next_url and pages < max_pages:
-        response = http(_with_catalog_language(next_url, language), b'', headers, 'GET')
+        if pages > 0 and not next_url.startswith(AMP_API_HOST + '/'):
+            raise PlaylistError('unexpected catalog page origin', kind=kind, id=resource_id)
+        if page_include:
+            next_url = _ensure_query_csv_tokens(next_url, page_include)
+        req_url = _with_catalog_language(next_url, language)
+        if req_url in seen_pages:
+            raise PlaylistError('repeated catalog page', kind=kind, id=resource_id, page=pages + 1)
+        seen_pages.add(req_url)
+        response = http(req_url, b'', headers, 'GET')
         if response.status != 200:
             raise PlaylistError(
                 'amp %s page HTTP %d' % (kind, response.status),
@@ -1432,9 +1442,15 @@ def _iter_amp_paged(http, url: str, headers: dict, *, kind: str, resource_id: st
             doc = _json(response.body)
         except Exception as exc:
             raise PlaylistError('amp %s page returned invalid JSON' % kind, kind=kind, id=resource_id) from exc
-        for item in _as_list(doc.get('data') if isinstance(doc, dict) else None):
+        if (
+            not isinstance(doc, dict)
+            or (pages > 0 and not isinstance(doc.get('data'), list))
+            or ('data' in doc and not isinstance(doc.get('data'), list))
+        ):
+            raise PlaylistError('invalid catalog page data', kind=kind, id=resource_id, page=pages + 1)
+        for item in _as_list(doc.get('data')):
             yield item
-        raw_next = doc.get('next') if isinstance(doc, dict) else None
+        raw_next = doc.get('next')
         next_url = urljoin(AMP_API_HOST + '/', raw_next) if isinstance(raw_next, str) and raw_next else None
         pages += 1
 
@@ -1469,9 +1485,10 @@ def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_to
                            max_pages: int = 20, language: str | None = None) -> list[CatalogTrack]:
     """Return ``CatalogTrack`` entries for an artist participating-songs catalog."""
     sf = storefront_country_code(storefront)
+    page_include = {'include[songs]': ('albums', 'artists')}
     url = _ensure_query_csv_tokens(
         AMP_ARTIST_SONGS_URL % {'storefront': sf, 'resource_id': resource_id},
-        {'include': ('albums', 'artists')},
+        page_include,
     )
     headers = {
         'Authorization': 'Bearer ' + developer_token,
@@ -1481,7 +1498,7 @@ def fetch_amp_artist_songs(http, resource_id: str, storefront: str, developer_to
     tracks: list[CatalogTrack] = []
     seen: set[str] = set()
     for item in _iter_amp_paged(http, url, headers, kind='artist', resource_id=resource_id, max_pages=max_pages,
-                                language=language):
+                                language=language, page_include=page_include):
         parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
         if parsed is not None and parsed.adam_id not in seen:
             seen.add(parsed.adam_id)
@@ -1552,7 +1569,11 @@ def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *
     code = str(resource_id).strip().upper()
     if code.lower().startswith('isrc:'):
         code = code[5:]
-    url = (AMP_ISRC_URL % {'storefront': sf}) + '?filter[isrc]=' + code + '&limit=50&include=albums,artists'
+    page_include = {'include[songs]': ('albums', 'artists')}
+    url = _ensure_query_csv_tokens(
+        (AMP_ISRC_URL % {'storefront': sf}) + '?filter[isrc]=' + code + '&limit=50',
+        page_include,
+    )
     headers = {
         'Authorization': 'Bearer ' + developer_token,
         'Origin': AMP_WEB,
@@ -1561,7 +1582,7 @@ def search_isrc(http, resource_id: str, storefront: str, developer_token: str, *
     tracks: list[CatalogTrack] = []
     seen: set[str] = set()
     for item in _iter_amp_paged(http, url, headers, kind='isrc', resource_id=code, max_pages=max_pages,
-                                language=language):
+                                language=language, page_include=page_include):
         parsed = _parse_amp_track_entry(item) if isinstance(item, dict) else None
         if parsed is not None and parsed.adam_id not in seen:
             seen.add(parsed.adam_id)
@@ -1750,9 +1771,10 @@ def fetch_amp_song_metadata(http, adam_id: str, storefront: str, developer_token
                             language: str | None = None, kind: str = 'songs') -> CatalogTrack:
     """Fetch song or music video metadata and artwork template from the AMP web catalog API."""
     sf = storefront_country_code(storefront)
+    track_kind = _catalog_track_kind(kind)
     url = _ensure_query_csv_tokens(
-        AMP_CATALOG_URL % {'storefront': sf, 'collection': _catalog_track_kind(kind), 'resource_id': adam_id},
-        {'include': ('albums', 'artists')},
+        AMP_CATALOG_URL % {'storefront': sf, 'collection': track_kind, 'resource_id': adam_id},
+        {f'include[{track_kind}]': ('albums', 'artists')},
     )
     headers = {
         'Authorization': 'Bearer ' + developer_token,

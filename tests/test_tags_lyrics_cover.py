@@ -335,7 +335,8 @@ class Mp4ExtendedTagTests(unittest.TestCase):
         self.assertIn(('com.apple.iTunes', 'ALBUMARTISTS', ['Penthouse', 'Guest Band']), freeforms)
 
         song = fetch_amp_song_metadata(fake_http, '6788200543', 'jp', 'tok')
-        self.assertIn('include=albums,artists', seen_urls[1])
+        self.assertIn('include[songs]=albums,artists', seen_urls[1])
+        self.assertNotIn('include=albums,artists', seen_urls[1])
         self.assertEqual(song.copyright, '℗ 2026 Victor Entertainment')
         self.assertEqual(song.record_label, 'Victor Entertainment')
         self.assertEqual(song.upc, '4988002999999')
